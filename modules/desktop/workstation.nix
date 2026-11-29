@@ -274,8 +274,9 @@ in
           ExecStart = pkgs.writeShellScript "desktop-health" ''
             export PATH=${
               lib.makeBinPath [
-                pkgs.systemd
+                pkgs.glib
                 pkgs.libnotify
+                pkgs.systemd
               ]
             }
             exec ${pkgs.python3}/bin/python3 ${../../scripts/desktop/health.py} \

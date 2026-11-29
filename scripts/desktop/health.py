@@ -72,14 +72,64 @@ def main():
         if current["backup"] and current["backup"] != previous.get("backup"):
             subprocess.run(["notify-send", "-u", "critical", "备份需要检查",
                             "\n".join(current["backup"]) + "\n运行 backup-status 查看详情。"], check=False)
+    previous_notify_ids = previous.get("notifyIds") if isinstance(previous.get("notifyIds"), dict) else {}
+    notify_ids = {}
     for scope in ("system", "user"):
-        command = ["systemctl", *(["--user"] if scope == "user" else []), "list-units", "--failed", "--plain", "--no-legend", "--no-pager"]
+        prev_id = previous_notify_ids.get(scope)
+        if isinstance(prev_id, bool) or not isinstance(prev_id, int) or prev_id <= 0:
+            prev_id = None
+        command = [
+            "systemctl",
+            *(["--user"] if scope == "user" else []),
+            "list-units", "--failed", "--plain", "--no-legend", "--no-pager",
+        ]
         result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode == 0:
             units = sorted(line.split()[0] for line in result.stdout.splitlines() if line.strip())
             current[scope] = units
-            if units and units != previous.get(scope):
-                subprocess.run(["notify-send", "-u", "critical", "服务运行异常", f"{scope}: {len(units)} 个失败单元。请用 systemctl --failed 查看。"], check=False)
+            prev_units = previous.get(scope) if isinstance(previous.get(scope), list) else []
+            if units:
+                if set(units) - set(prev_units):
+                    shown = [html.escape(unit, quote=False) for unit in units[:8]]
+                    more = f"\n…等共 {len(units)} 个失败单元" if len(units) > len(shown) else ""
+                    inspect_cmd = "systemctl --user --failed" if scope == "user" else "systemctl --failed"
+                    body = f"{scope} ({len(units)}):\n" + "\n".join(shown) + more + f"\n运行 {inspect_cmd} 查看详情。"
+                    notify_cmd = [
+                        "notify-send", "-u", "critical", "-p",
+                        *(["-r", str(prev_id)] if prev_id else []),
+                        "服务运行异常", body,
+                    ]
+                    sent = subprocess.run(notify_cmd, capture_output=True, text=True, check=False)
+                    try:
+                        new_id = int(sent.stdout.strip())
+                    except ValueError:
+                        new_id = None
+                    if new_id and new_id > 0:
+                        notify_ids[scope] = new_id
+                    elif prev_id:
+                        notify_ids[scope] = prev_id
+                elif prev_id:
+                    notify_ids[scope] = prev_id
+            elif prev_id:
+                subprocess.run(
+                    [
+                        "gdbus", "call", "--session",
+                        "--dest", "org.freedesktop.Notifications",
+                        "--object-path", "/org/freedesktop/Notifications",
+                        "--method", "org.freedesktop.Notifications.CloseNotification",
+                        str(prev_id),
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+        else:
+            if isinstance(previous.get(scope), list):
+                current[scope] = previous[scope]
+            if prev_id:
+                notify_ids[scope] = prev_id
+    if notify_ids:
+        current["notifyIds"] = notify_ids
     temporary = state.with_suffix(".tmp")
     temporary.write_text(json.dumps(current))
     os.replace(temporary, state)
