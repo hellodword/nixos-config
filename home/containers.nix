@@ -311,14 +311,6 @@ let
     '';
   };
 
-  devcDryBin = pkgs.writeShellApplication {
-    name = "devc-dry";
-    runtimeInputs = [ devcBin ];
-    text = ''
-      exec devc --dry-run "$@"
-    '';
-  };
-
   devcSuite =
     pkgs.runCommand "devc-suite"
       {
@@ -327,19 +319,110 @@ let
       ''
         mkdir -p "$out/bin" "$out/share/bash-completion/completions"
         ln -s ${devcBin}/bin/devc "$out/bin/devc"
-        ln -s ${devcDryBin}/bin/devc-dry "$out/bin/devc-dry"
 
         cat > "$out/share/bash-completion/completions/devc" <<'EOF'
         _devc_complete() {
-          local cur="''${COMP_WORDS[COMP_CWORD]}"
-          if [[ "$cur" == -* ]]; then
-            mapfile -t COMPREPLY < <(compgen -W "--android --dry-run --pull=always --pull=missing --pull=never -e --env -p --publish -v --volume --network" -- "$cur")
+          if ! declare -F __docker_process_completion_results >/dev/null 2>&1; then
+            # shellcheck disable=SC1091
+            source "${pkgs.docker}/share/bash-completion/completions/docker.bash"
           fi
+
+          # shellcheck disable=SC2034
+          local cur prev words cword split
+          COMPREPLY=()
+
+          if declare -F _init_completion >/dev/null 2>&1; then
+            _init_completion -n =: || return
+          else
+            __docker_init_completion -n =: || return
+          fi
+
+          words=("''${words[@]:0:$cword+1}")
+
+          local prev_args=() has_android=0 has_dry_run=0 i
+          for ((i = 1; i < cword; i++)); do
+            case "''${words[i]}" in
+              --android) has_android=1 ;;
+              --dry-run) has_dry_run=1 ;;
+              *) prev_args+=("''${words[i]}") ;;
+            esac
+          done
+
+          local suppress_files=0
+          if [[ $(type -t compopt) == builtin ]]; then
+            suppress_files=1
+          fi
+
+          if [[ "$cur" == --android=* || "$cur" == --dry-run=* ]]; then
+            ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
+            return
+          fi
+
+          local awaiting_arg=0 probe_err=""
+          if ((''${#prev_args[@]} > 0)); then
+            local last_prev="''${prev_args[''${#prev_args[@]}-1]}"
+            if [[ "$last_prev" == -* && "$last_prev" != -- && "$last_prev" != *=* ]]; then
+              probe_err="$(${pkgs.docker}/bin/docker __complete run "''${prev_args[@]}" -- 2>&1 >/dev/null)"
+              if [[ "$probe_err" == *"flag needs an argument:"* ]]; then
+                awaiting_arg=1
+              elif [[ "$probe_err" == *"unknown flag:"* ]]; then
+                ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
+                return
+              fi
+            fi
+          fi
+
+          if [[ "$cur" != -* ]] && ((awaiting_arg == 0)); then
+            ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
+            return
+          fi
+
+          # shellcheck disable=SC2034
+          local raw_out out directive
+          raw_out="$(${pkgs.docker}/bin/docker __complete run "''${prev_args[@]}" "$cur" 2>/dev/null)"
+          directive="''${raw_out##*:}"
+          out="''${raw_out%:*}"
+          if [[ "$directive" == "$raw_out" ]]; then
+            directive=0
+          fi
+
+          if [[ "$cur" == -*=* ]]; then
+            cur="''${cur#*=}"
+          elif ((awaiting_arg == 0)); then
+            local nl=$'\n' at_option_slot=0
+            if ((''${#prev_args[@]} == 0)); then
+              at_option_slot=1
+            elif [[ "$out" == -* || "$out" == *"$nl"-* ]]; then
+              at_option_slot=1
+            else
+              local probe_out
+              probe_out="$(${pkgs.docker}/bin/docker __complete run "''${prev_args[@]}" -- 2>/dev/null)"
+              [[ "$probe_out" == --* ]] && at_option_slot=1
+            fi
+            if ((at_option_slot)); then
+              local extra=() extra_str
+              ((has_android == 0)) && [[ --android == "$cur"* ]] && extra+=($'--android\tEnable USB debugging and read-only adbkey mounts')
+              ((has_dry_run == 0)) && [[ --dry-run == "$cur"* ]] && extra+=($'--dry-run\tPrint docker run command without starting container')
+              if ((''${#extra[@]} > 0)); then
+                if [[ -n "$out" && "$out" != *"$nl" ]]; then
+                  out+="$nl"
+                fi
+                printf -v extra_str '%s\n' "''${extra[@]}"
+                out+="''${extra_str%"$nl"}"
+              fi
+            fi
+          fi
+
+          __docker_process_completion_results
         }
-        complete -o default -F _devc_complete devc devc-dry
+
+        if [[ $(type -t compopt) == builtin ]]; then
+          complete -o default -F _devc_complete devc
+        else
+          complete -o default -o nospace -F _devc_complete devc
+        fi
         EOF
         shellcheck --shell=bash "$out/share/bash-completion/completions/devc"
-        ln -s devc "$out/share/bash-completion/completions/devc-dry"
       '';
 
   portForwardBin = pkgs.writeShellApplication {
