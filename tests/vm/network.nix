@@ -808,7 +808,7 @@ in
             (client, "network-journal", "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager"),
             (client, "udp-state", "ss -uanp; ${pkgs.conntrack-tools}/bin/conntrack -L -p udp --dst 192.0.2.30"),
             (peer, "traffic", "systemctl status exit-continuous --no-pager; cat /run/continuous/*.json"),
-            (target, "observations", "flock --shared /run/observations.jsonl cat /run/observations.jsonl"),
+            (target, "observations", "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl"),
             (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
         ]):
       ''
@@ -1117,45 +1117,52 @@ in
         obs_offset = [0]
         obs_by_phase: dict[str, Counter[tuple[str, str, str, str]]] = {}
         exit_continuous = False
+        obs_sync_file = Path(target.shared_dir) / "obs-sync.json"
 
         def sync_observations(timeout):
+            obs_sync_file.unlink(missing_ok=True)
             reader = "\n".join([
-                "import os, sys",
+                "import json, os",
                 "p = '/run/observations.jsonl'",
                 f"off = {obs_offset[0]}",
-                'data = b""',
+                "counts = {}",
                 "if os.path.exists(p):",
                 "    with open(p, 'rb') as f:",
-                "        f.seek(0, os.SEEK_END)",
-                "        if f.tell() < off:",
-                "            off = 0",
                 "        f.seek(off)",
                 "        chunk = f.read()",
                 "        end = chunk.rfind(b'\\n')",
                 "        if end >= 0:",
-                "            data = chunk[:end + 1]",
+                "            for raw in chunk[:end + 1].split(b'\\n'):",
+                "                if not raw:",
+                "                    continue",
+                "                data = json.loads(raw)['data']",
+                "                if not data.startswith('/continuous/'):",
+                "                    continue",
+                "                _, _, policy, family, protocol, instance, _conn, row_phase, _seq = data.strip().split('/')",
+                "                origin = instance.split('-', 1)[0]",
+                "                phase_counts = counts.setdefault(row_phase, {})",
+                "                key = f'{origin}/{policy}/{family}/{protocol}'",
+                "                phase_counts[key] = phase_counts.get(key, 0) + 1",
                 "            off += end + 1",
-                "sys.stdout.write(f'{off}\\n')",
-                "sys.stdout.flush()",
-                "sys.stdout.buffer.write(data)",
+                "tmp = '/tmp/shared/.obs-sync.tmp'",
+                "with open(tmp, 'w', encoding='utf-8') as out:",
+                "    json.dump({'offset': off, 'counts': counts}, out)",
+                "os.replace(tmp, '/tmp/shared/obs-sync.json')",
             ])
             code, output = target.execute(
                 "flock --shared /run/observations.jsonl python3 -c " + shlex.quote(reader),
                 timeout=timeout,
             )
-            if code != 0 or not output:
+            if code == 124:
                 return
-            header, _, body = output.partition("\n")
-            obs_offset[0] = int(header.strip())
-            for line in body.splitlines():
-                if not line:
-                    continue
-                row = json.loads(line)
-                if not row.get("data", "").startswith("/continuous/"):
-                    continue
-                _, _, policy, family, protocol, instance, _connection, row_phase, _sequence = row["data"].strip().split("/")
+            assert code == 0, (code, output)
+            payload = json.loads(obs_sync_file.read_text(encoding="utf-8"))
+            obs_offset[0] = int(payload["offset"])
+            for row_phase, phase_counts in payload["counts"].items():
                 counter = obs_by_phase.setdefault(row_phase, Counter())
-                counter[instance.split("-", 1)[0], policy, family, protocol] += 1
+                for flow_key, count in phase_counts.items():
+                    origin, policy, family, protocol = flow_key.split("/")
+                    counter[origin, policy, family, protocol] += int(count)
 
         def traffic_checkpoint(checkpoint_mode):
             phase = f"phase-{len(traffic_phases)}-{checkpoint_mode}"
