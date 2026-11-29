@@ -119,17 +119,44 @@ rec {
     inherit pkgs userName;
     config = laptop.config;
   };
-  vm-desktop = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/desktop.nix { inherit inputs; }
+  vm-network-dns = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/network.nix {
+      inherit inputs;
+      mode = "dns";
+    }
   );
-  vm-applications = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/applications.nix { inherit inputs; }
+  vm-network = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/network.nix {
+      inherit inputs;
+      mode = "lockdown";
+    }
+  );
+  vm-desktop-sway = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/desktop.nix {
+      inherit inputs;
+      session = "sway";
+    }
+  );
+  vm-desktop-plasma = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/desktop.nix {
+      inherit inputs;
+      session = "plasma";
+    }
+  );
+  vm-applications-sway = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/applications.nix {
+      inherit inputs;
+      session = "sway";
+    }
+  );
+  vm-applications-plasma = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/applications.nix {
+      inherit inputs;
+      session = "plasma";
+    }
   );
   vm-backup = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/backup.nix { inherit inputs; }
-  );
-  vm-network = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network.nix { inherit inputs; }
   );
   vm-files = inputs.infra.lib.testing.mkTest pkgs (import ../tests/vm/files.nix { inherit inputs; });
   e2e = pkgs.linkFarm "nixos-vm-tests" (
@@ -138,19 +165,25 @@ rec {
         inherit name;
         path = builtins.getAttr name {
           inherit
-            vm-desktop
-            vm-applications
-            vm-backup
+            vm-network-dns
             vm-network
+            vm-desktop-sway
+            vm-desktop-plasma
+            vm-applications-sway
+            vm-applications-plasma
+            vm-backup
             vm-files
             vm-vps
             ;
         };
       })
       [
+        "vm-network-dns"
         "vm-network"
-        "vm-desktop"
-        "vm-applications"
+        "vm-desktop-sway"
+        "vm-desktop-plasma"
+        "vm-applications-sway"
+        "vm-applications-plasma"
         "vm-backup"
         "vm-files"
         "vm-vps"

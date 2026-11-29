@@ -118,6 +118,7 @@ let
   );
   fixture = "${pkgs.coreutils}/bin/env PYTHONPATH=${source} ${python}/bin/python3";
   testNetwork = {
+    boot.loader.timeout = lib.mkForce 0;
     security.pki.certificateFiles = [ tls.ca.cert ];
     services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
   };
@@ -481,6 +482,7 @@ in
                 subprocess.run(["${pkgs.qemu_test}/bin/qemu-img", "create", "-f", "qcow2", "-F", "raw", "-b", image,
                                 str(machine.state_dir / "root.qcow2"), "10G"], check=True)
                 machine.start()
+            for machine in (edge, west):
                 address = addresses[machine.name]
                 scan = f"ssh-keyscan -p {ssh_ports[machine.name]} -t ed25519 {address} > /root/.ssh/{machine.name}.pub"
                 controller.wait_until_succeeds(scan, timeout=120)
@@ -512,16 +514,21 @@ in
             controller.succeed("test -s /run/vps/v1/workers/subscriptions/wrangler.json && test -s /run/vps/v1/workers/certificates/secrets.json")
             controller.succeed("runuser -u publisher -- ${python}/bin/python3 ${source}/tests/integration/wrangler.py", timeout=120)
         def deploy(release, goal, target="edge,west"):
-            for name in target.split(","):
-                status, output = controller.execute(f"VPS_RELEASE={release} colmena -f ${hive} apply {goal} --on {name} --parallel 1 --no-substitute < /dev/null", timeout=300)
-                if status:
-                    for command in ("free -m; df -h / /nix/store; journalctl -b -u nix-daemon -u systemd-oomd --no-pager; dmesg | tail -n 40",
-                                    remote({"edge": edge, "west": west}[name], "journalctl -b -u site-vps-proxy -u site-vps-certificate -u nginx --no-pager -n 80")):
-                        try:
-                            print(controller.execute(command, timeout=10)[1])
-                        except Exception as error:
-                            print("Deployment diagnostics:", error)
-                    raise RuntimeError(f"{name}: Colmena {goal} exited {status}: {output}")
+            status, output = controller.execute(
+                f"VPS_RELEASE={release} colmena -f ${hive} apply {goal} --on {target} --eval-node-limit 1 --parallel 2 --no-substitute < /dev/null",
+                timeout=300,
+            )
+            if status:
+                try:
+                    print(controller.execute("free -m; df -h / /nix/store; journalctl -b -u nix-daemon -u systemd-oomd --no-pager; dmesg | tail -n 40", timeout=10)[1])
+                except Exception as error:
+                    print("Controller deployment diagnostics:", error)
+                for node_name in target.split(","):
+                    try:
+                        print(controller.execute(remote({"edge": edge, "west": west}[node_name], "journalctl -b -u site-vps-proxy -u site-vps-certificate -u nginx --no-pager -n 80"), timeout=10)[1])
+                    except Exception as error:
+                        print(f"Deployment diagnostics ({node_name}):", error)
+                raise RuntimeError(f"{target}: Colmena {goal} exited {status}: {output}")
         with subtest("Colmena deploys through SSH aliases, identities, ports and a SOCKS proxy"):
             deploy("v1", "switch")
         for machine in (edge, west):
@@ -611,28 +618,40 @@ in
             controller.succeed("python3 -c " + shlex.quote(textwrap.dedent(websocket)))
 
         with subtest("Cloudflare source restrictions cover IPv4 and IPv6 TCP and UDP"):
-            probe = """
-        import socket, sys
-        source, target, protocol, port, allowed = sys.argv[1:]
-        family = socket.AF_INET6 if ':' in target else socket.AF_INET
-        with socket.socket(family, socket.SOCK_STREAM if protocol == 'tcp' else socket.SOCK_DGRAM) as connection:
-            connection.settimeout(3)
-            connection.bind((source, 0))
-            try:
-                connection.connect((target, int(port)))
-                if protocol == 'udp':
-                    connection.send(b'port probe')
-                    assert connection.recv(100) == b'port probe'
-            except TimeoutError:
-                assert allowed == 'false', (source, target, protocol, port)
-            else:
-                assert allowed == 'true', (source, target, protocol, port)
+            probe_cases = [
+                (source, target, protocol, port, expected)
+                for target, regular, cloudflare in (("192.0.2.11", "192.0.2.30", "192.0.2.32"),
+                                                    ("2001:db8:1::11", "2001:db8:1::30", "2001:db8:1::32"))
+                for source, allowed in ((regular, True), (cloudflare, False))
+                for protocol, port, expected in (("tcp", 80, not allowed), ("tcp", 443, allowed), ("udp", 443, allowed))
+            ]
+            probe_batch = """
+        import json, socket, sys
+        from concurrent.futures import ThreadPoolExecutor
+
+        cases = json.loads(sys.argv[1])
+
+        def check_one(item):
+            source, target, protocol, port, allowed = item
+            family = socket.AF_INET6 if ':' in target else socket.AF_INET
+            with socket.socket(family, socket.SOCK_STREAM if protocol == 'tcp' else socket.SOCK_DGRAM) as connection:
+                connection.settimeout(3)
+                connection.bind((source, 0))
+                try:
+                    connection.connect((target, int(port)))
+                    if protocol == 'udp':
+                        connection.send(b'port probe')
+                        assert connection.recv(100) == b'port probe'
+                except TimeoutError:
+                    assert not allowed, item
+                else:
+                    assert allowed, item
+
+        with ThreadPoolExecutor(max_workers=len(cases)) as pool:
+            for future in [pool.submit(check_one, item) for item in cases]:
+                future.result()
         """
-            for target, regular, cloudflare in (("192.0.2.11", "192.0.2.30", "192.0.2.32"),
-                                                ("2001:db8:1::11", "2001:db8:1::30", "2001:db8:1::32")):
-                for source, allowed in ((regular, True), (cloudflare, False)):
-                    for protocol, port, expected in (("tcp", 80, not allowed), ("tcp", 443, allowed), ("udp", 443, allowed)):
-                        controller.succeed(shlex.join(["python3", "-c", textwrap.dedent(probe), source, target, protocol, str(port), str(expected).lower()]))
+            controller.succeed(shlex.join(["python3", "-c", textwrap.dedent(probe_batch), json.dumps(probe_cases)]), timeout=30)
 
         def request(path, expected, domain="origin.fixture.example", front=None):
             node = path | {"tls": path["tls"] | {"certificate_path": "${tls.ca.cert}"}}
@@ -645,6 +664,7 @@ in
             assert result == expected, (path["tag"], result, expected)
         with subtest("Each entry reaches native and userspace exits through both protocols"):
             expected = {"edge-native": "192.0.2.10", "west-native": "192.0.2.11", "us": "198.51.100.30", "west-wg": "10.88.0.2", "west-openvpn": "10.89.0.2"}
+            matrix = []
             for entry in ("edge", "west"):
                 for exit_id, address in expected.items():
                     carriers = ["edge", "west"] if exit_id == "us" else ["edge" if exit_id == "edge-native" else "west"]
@@ -655,7 +675,52 @@ in
                             path = next(p for p in provider["outbounds"] if p["tag"] in paths
                                         and p["server"] == addresses[entry]
                                         and p["tls"]["server_name"] == f"{carrier}.test.nix")
-                            request(path, address)
+                            matrix.append((path, address))
+            matrix_config = {
+                "inbounds": [
+                    {"type": "socks", "tag": f"in-{idx}", "listen": "127.0.0.1", "listen_port": 12000 + idx}
+                    for idx in range(len(matrix))
+                ],
+                "outbounds": [
+                    path | {"tag": f"out-{idx}", "tls": path["tls"] | {"certificate_path": "${tls.ca.cert}"}}
+                    for idx, (path, _) in enumerate(matrix)
+                ],
+                "route": {
+                    "rules": [
+                        {"inbound": f"in-{idx}", "action": "route", "outbound": f"out-{idx}"}
+                        for idx in range(len(matrix))
+                    ]
+                },
+            }
+            controller.succeed("printf %s " + shlex.quote(json.dumps(matrix_config)) + " > /run/matrix.json")
+            controller.succeed("systemctl stop vps-matrix.service || true; systemd-run --unit=vps-matrix --collect sing-box run -c /run/matrix.json")
+            try:
+                controller.wait_for_open_port(12000)
+                controller.wait_for_open_port(12000 + len(matrix) - 1)
+                matrix_runner = """
+        import json, subprocess, sys
+        from concurrent.futures import ThreadPoolExecutor
+
+        checks = json.loads(sys.argv[1])
+
+        def verify_one(item):
+            port, tag, expected_addr = item
+            out = subprocess.check_output([
+                'curl', '--retry', '5', '--retry-all-errors', '--retry-delay', '1',
+                '--max-time', '10', '--fail', '-sS',
+                '--socks5-hostname', f'127.0.0.1:{port}',
+                'http://origin.fixture.example:18080/',
+            ], text=True).strip()
+            assert out == expected_addr, (tag, out, expected_addr)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for future in [pool.submit(verify_one, item) for item in checks]:
+                future.result()
+        """
+                matrix_checks = [(12000 + idx, path["tag"], address) for idx, (path, address) in enumerate(matrix)]
+                controller.succeed(shlex.join(["python3", "-c", textwrap.dedent(matrix_runner), json.dumps(matrix_checks)]), timeout=180)
+            finally:
+                controller.execute("systemctl stop vps-matrix.service", timeout=30)
         with subtest("Local CHAIN dials the Trojan entry and the carrier supplies the exit"):
             front = {"inbounds": [{"type": "socks", "tag": "front", "listen": "127.0.0.1", "listen_port": 11081}],
                      "outbounds": [{"type": "direct", "tag": "direct"}]}

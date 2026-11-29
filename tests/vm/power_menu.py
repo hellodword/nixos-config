@@ -78,7 +78,7 @@ def open_action(machine, user, visible, action, *, shortcut=False):
     ready(machine, visible, "Session", ("Log out", "Reboot", "Power off"))
     user(machine, "fcitx5-remote -c")
     # Rofi can receive keyboard events without creating an input-method context.
-    machine.wait_until_succeeds(machine.session_command(
+    machine.wait_until_succeeds(machine.session_query(
         'state=$(fcitx5-remote --check) && case "$state" in 0|1) true;; *) false;; esac'
     ), timeout=30)
     machine.send_chars(action, delay=KEY_DELAY)
@@ -111,5 +111,6 @@ def confirm(machine, user, visible, action, *, shortcut=False):
         open_action(machine, user, visible, action, shortcut=shortcut)
         ready(machine, visible, action, ("Cancel", re.escape(action)))
         machine.resume_idle()
+        machine.invalidate_session_env()
         machine.send_key("down", delay=KEY_DELAY)
         machine.send_key("ret", delay=KEY_DELAY)

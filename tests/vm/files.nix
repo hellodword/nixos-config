@@ -188,9 +188,19 @@ in
 
         with subtest("HTTPS diagnostics describe the completed request"):
             body = "x" * 5000
+            cursor_out = server.succeed("journalctl -u site-files-web -n 0 --show-cursor --no-pager").strip()
+            cursor = next(
+                (
+                    line.removeprefix("-- cursor: ").strip()
+                    for line in cursor_out.splitlines()
+                    if line.startswith("-- cursor: ")
+                ),
+                "",
+            )
+            after_arg = (" --after-cursor=" + shlex.quote(cursor)) if cursor else ""
             request("-u admin:admin-test-password -X PUT -H 'Content-Type: text/plain' -H 'X-Trace: files-vm' --data " + shlex.quote(body), "/logged.txt?probe=1")
-            server.wait_until_succeeds("journalctl -u site-files-web -o cat --no-pager | grep -F '/logged.txt?probe=1'")
-            events = [json.loads(line)["MESSAGE"] for line in server.succeed("journalctl -u site-files-web --all -o json --no-pager").splitlines()]
+            server.wait_until_succeeds("journalctl -u site-files-web" + after_arg + " -o cat --no-pager | grep -F '/logged.txt?probe=1'")
+            events = [json.loads(line)["MESSAGE"] for line in server.succeed("journalctl -u site-files-web --all -o json --no-pager" + after_arg).splitlines()]
             records = [json.loads(message) for message in events if message.startswith('{')]
             event = next(event for event in reversed(records) if event.get("method") == "PUT" and event.get("path") == "/logged.txt")
             assert event["url"].endswith("?probe=1") and int(event["status"]) in (200, 201), event

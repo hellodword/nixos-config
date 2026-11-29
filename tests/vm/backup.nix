@@ -128,9 +128,9 @@ in
         import time
 
         upstream.start()
+        machine.start()
         upstream.wait_for_unit("restic-rest-server.service")
         upstream.wait_for_open_port(8000)
-        machine.start()
         machine.wait_for_unit("multi-user.target")
         machine.succeed(
             "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
@@ -256,9 +256,9 @@ in
             ]
             for target in ("first", "second", "third"):
                 notification_checks.append(f"test -z \"$(find /var/lib/site-backup-{target} -name '*-pending.json' -print -quit)\"")
-            # One deadline covers the five-minute retry timer, its scheduling accuracy
+            # One deadline covers the retry timer, its scheduling accuracy
             # and the bounded delivery attempts for the latest persisted results.
-            machine.wait_until_succeeds(" && ".join(notification_checks), timeout=480)
+            machine.wait_until_succeeds(" && ".join(notification_checks), timeout=180)
         except Exception as error:
             capture_notification_diagnostics(runtime, error, [
                 (machine, "backup-state", "find /var/lib/site-backup-* -maxdepth 1 -name '*.json' -print -exec cat {} +"),

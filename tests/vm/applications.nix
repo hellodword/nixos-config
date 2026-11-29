@@ -1,7 +1,11 @@
-{ inputs }:
-{ lib, ... }:
+{ inputs, session }:
+assert session == "sway" || session == "plasma";
+{ hostPkgs, lib, ... }:
+let
+  isSway = session == "sway";
+in
 {
-  name = "desktop-application-workflows";
+  name = "desktop-applications-${session}";
   enableOCR = true;
   globalTimeout = 1800;
   qemu.forceAccel = true;
@@ -80,33 +84,37 @@
         };
       };
     };
-  nodes = {
-    sway =
-      { pkgs, ... }:
-      let
-        image = import ../fixtures/applications/container.nix { inherit pkgs; };
-      in
+  nodes =
+    if isSway then
       {
-        imports = [ ../../modules/services/containers.nix ];
-        services.displayManager.defaultSession = lib.mkForce "sway";
-        virtualisation = {
-          memorySize = lib.mkForce 6144;
-          emptyDiskImages = lib.mkForce [ 8192 ];
+        sway =
+          { pkgs, ... }:
+          let
+            image = import ../fixtures/applications/container.nix { inherit pkgs; };
+          in
+          {
+            imports = [ ../../modules/services/containers.nix ];
+            services.displayManager.defaultSession = lib.mkForce "sway";
+            virtualisation = {
+              memorySize = lib.mkForce 6144;
+              emptyDiskImages = lib.mkForce [ 8192 ];
+            };
+            site.containers.enable = true;
+            environment.etc."application-fixtures/container.tar.gz".source = image;
+          };
+      }
+    else
+      {
+        plasma = {
+          services.displayManager.defaultSession = lib.mkForce "plasma";
         };
-        site.containers.enable = true;
-        environment.etc."application-fixtures/container.tar.gz".source = image;
       };
-    plasma = {
-      services.displayManager.defaultSession = lib.mkForce "plasma";
-    };
-  };
   testScript = ''
     import json
     import re
     import runpy
     import shlex
     import tempfile
-    import struct
     import sys
     import time
     import traceback
@@ -121,15 +129,8 @@
     visible, login = gui["visible"], gui["login"]
     power_menu = runpy.run_path("${./power_menu.py}")
 
-    def user_command(command, timeout=60):
-        return ("runuser -u desktop -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemd-run --user --quiet --wait --pipe --collect "
-                + f"--property=RuntimeMaxSec={timeout}s --property=TimeoutStopSec=5s sh -c " + shlex.quote(command))
-
     def user(machine, command, timeout=60):
-        return machine.succeed(user_command(command, timeout), timeout=timedelta(seconds=timeout + 10))
-
-    def user_status(command):
-        return "runuser -u desktop -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus sh -c " + shlex.quote(command)
+        return machine.succeed(machine.session_query(command), timeout=timedelta(seconds=timeout + 10))
 
     def input_json(machine, name, value):
         path = "/home/desktop/application-workspace/" + name
@@ -175,7 +176,7 @@
             try:
                 with machine.action(deadline):
                     while time.monotonic() < deadline:
-                        focused: str = gui["focused_window"](machine, user_command, deadline)
+                        focused: str = gui["focused_window"](machine, machine.session_query, deadline)
                         last = focused
                         if re.search(window, focused, re.I):
                             break
@@ -188,7 +189,7 @@
                             power_menu["blocked"](machine, user, visible, "Log out", action["powerGuard"])
                         elif "pinyin" in action:
                             event("activating", action=index)
-                            state = gui["input_method"](machine, user_command, True, deadline)
+                            state = gui["input_method"](machine, machine.session_query, True, deadline)
                             event("activated", **state)
                             machine.send_chars(action["pinyin"], delay=key_delay)
                             if observe is None:
@@ -198,11 +199,11 @@
                             machine.send_chars(" ", delay=key_delay)
                             received(index, "committed")
                             event("deactivating")
-                            state = gui["input_method"](machine, user_command, False, deadline)
+                            state = gui["input_method"](machine, machine.session_query, False, deadline)
                             event("deactivated", **state)
                         else:
                             event("english", action=index)
-                            gui["input_method"](machine, user_command, False, deadline)
+                            gui["input_method"](machine, machine.session_query, False, deadline)
                             if "key" in action:
                                 machine.send_key(action["key"], delay=key_delay)
                             else:
@@ -214,7 +215,7 @@
                 details = {"observed": last}
                 with machine.action(time.monotonic() + 60):
                     runtime["collect_failure"](error, [
-                        (machine, "input-context", user_status("busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 DebugInfo")),
+                        (machine, "input-context", machine.session_query("busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 DebugInfo")),
                         (machine, "input-journal", "journalctl _UID=1000 -n 60 --no-pager"),
                     ], [machine])
                 try:
@@ -249,29 +250,66 @@
                 detail = json.loads(state).get("failure") if status == 0 else None
                 raise AssertionError(application + " failed: " + json.dumps(detail or receipt, ensure_ascii=False))
 
+        poll_script = (
+            "${hostPkgs.python3}/bin/python3 -c "
+            + shlex.quote(
+                "import json, pathlib, subprocess\n"
+                f"exit_p = pathlib.Path({exit_file!r})\n"
+                f"req_p = pathlib.Path({(root + '/input-request.json')!r})\n"
+                "def read_opt(p):\n"
+                "    try:\n"
+                "        return p.read_text()\n"
+                "    except FileNotFoundError:\n"
+                "        return None\n"
+                "exit_txt = read_opt(exit_p)\n"
+                "active = True\n"
+                "req = None\n"
+                "if exit_txt is None:\n"
+                f"    proc = subprocess.run(['systemctl', '--user', 'is-active', {unit + '.service'!r}], capture_output=True, text=True)\n"
+                "    active = proc.returncode == 0\n"
+                "    state = proc.stdout.strip()\n"
+                "    if not active:\n"
+                "        exit_txt = read_opt(exit_p)\n"
+                "    else:\n"
+                "        raw_req = read_opt(req_p)\n"
+                "        if raw_req is not None:\n"
+                "            req = json.loads(raw_req)\n"
+                "else:\n"
+                "    state = 'done'\n"
+                "print(json.dumps({'exit': exit_txt, 'active': active, 'state': state, 'request': req}))\n"
+            )
+        )
+
         try:
-            user(machine, "systemd-run --user --collect --property=RemainAfterExit=yes --property=TimeoutStopSec=15s --property=RuntimeMaxSec=660s --unit=" + unit + " sh -c " + shlex.quote(command))
+            machine.succeed(
+                machine.session_command(
+                    "systemd-run --user --collect --property=RemainAfterExit=yes --property=TimeoutStopSec=15s --property=RuntimeMaxSec=660s --unit="
+                    + unit
+                    + " sh -c "
+                    + shlex.quote(command),
+                    timeout=60,
+                ),
+                timeout=timedelta(seconds=70),
+            )
             deadline = time.monotonic() + 600
             handled = None
             while time.monotonic() < deadline:
-                status, result = machine.execute("test -f " + exit_file + " && cat " + exit_file, timeout=min(30, max(1, deadline - time.monotonic())))
-                if status == 0:
-                    completed(result)
+                poll_out = machine.succeed(machine.session_query(poll_script), timeout=min(30, max(1, deadline - time.monotonic())))
+                snapshot = json.loads(poll_out)
+                if snapshot["exit"] is not None:
+                    completed(snapshot["exit"])
                     return
-                active, state = machine.execute(user_status("systemctl --user is-active " + unit + ".service"), timeout=min(30, max(1, deadline - time.monotonic())))
-                if active != 0:
+                if not snapshot["active"]:
                     status, result = machine.execute("test -f " + exit_file + " && cat " + exit_file, timeout=10)
                     if status == 0:
                         completed(result)
                         return
-                    raise AssertionError(application + " stopped before producing its result: " + state.strip())
-                status, request = machine.execute("test -f " + root + "/input-request.json && cat " + root + "/input-request.json", timeout=min(30, max(1, deadline - time.monotonic())))
-                if status == 0:
-                    request = json.loads(request)
-                    if request["id"] != handled:
-                        if input_actions(machine, request["actions"], request["window"], request_id=request["id"]):
-                            machine.succeed("printf '%s' " + shlex.quote(request["id"]) + " > " + root + "/input-complete.pending; mv " + root + "/input-complete.pending " + root + "/input-complete", timeout=10)
-                        handled = request["id"]
+                    raise AssertionError(application + " stopped before producing its result: " + snapshot["state"])
+                request = snapshot["request"]
+                if request is not None and request["id"] != handled:
+                    if input_actions(machine, request["actions"], request["window"], request_id=request["id"]):
+                        machine.succeed("printf '%s' " + shlex.quote(request["id"]) + " > " + root + "/input-complete.pending; mv " + root + "/input-complete.pending " + root + "/input-complete", timeout=10)
+                    handled = request["id"]
                 time.sleep(0.5)
             raise AssertionError(application + " workflow timed out")
         except Exception as error:
@@ -304,7 +342,7 @@
                 if gui_unit and gui_unit not in units:
                     units.insert(0, gui_unit)
                 for name in units:
-                    status, loaded = machine.execute(user_status("systemctl --user show " + shlex.quote(name) + " -p LoadState --value"), timeout=10)
+                    status, loaded = machine.execute(machine.session_query("systemctl --user show " + shlex.quote(name) + " -p LoadState --value"), timeout=10)
                     if loaded.strip() != "not-found":
                         assert status == 0, "Reading application unit: " + loaded
                         user(machine, "systemctl --user stop " + shlex.quote(name), timeout=30)
@@ -343,7 +381,7 @@
             focused = 'kdotool getwindowclassname "$(kdotool getactivewindow)" | grep -iw kitty'
         else:
             focused = "swaymsg -t get_tree | jq -e " + shlex.quote('first(.. | objects | select(.focused? == true) | (.app_id // .window_properties.class // "") | ascii_downcase | select(. == "kitty"))')
-        machine.wait_until_succeeds(user_command(focused), timeout=60)
+        machine.wait_until_succeeds(machine.session_query(focused), timeout=60)
         machine.screenshot(machine.name + "-kitty-prompt")
         input_actions(machine, [{"text": "printf ready > ~/application-workspace/terminal-ready; IFS= read -r -n 2 value; printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt\n"}], "kitty")
         machine.wait_until_succeeds("test -f /home/desktop/application-workspace/terminal-ready", timeout=30)
@@ -365,7 +403,7 @@
                 try:
                     user(machine, "systemd-run --user --collect --unit=rofi-command-clipboard --property=Type=forking desktop-copy " + shlex.quote(command))
                     machine.wait_until_succeeds(
-                        user_command('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)), timeout=10)
+                        machine.session_query('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)), timeout=10)
                     machine.send_key("ctrl-v", delay=key_delay)
                     visible(machine, r"run:?\s+" + re.escape(command), region=power_menu["REGION"])
                     machine.send_key("ctrl-ret", delay=key_delay)
@@ -395,86 +433,102 @@
 
     failures = []
     outcomes = []
-    for machine, session in ((plasma, "KDE"), (sway, "sway")):
-        machine = gui["Desktop"](machine)
-        try:
-            machine.start()
-            login(machine)
-            machine.wait_for_unit("home-manager-desktop.service")
+    raw_machine, session = (${session}, ${builtins.toJSON (if isSway then "sway" else "KDE")})
+    machine = gui["Desktop"](raw_machine)
+    try:
+        machine.start()
+        login(machine)
+        machine.wait_for_unit("home-manager-desktop.service")
+        machine.succeed(
+            "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
+            "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
+            "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
+        )
+        if session == "sway":
+            machine.wait_for_unit("docker.service")
             machine.succeed(
-                "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
-                "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
-                "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
+                "systemd-run --no-block --unit=preload-devcontainer-fixture "
+                "--property=Type=oneshot --property=RemainAfterExit=yes "
+                "--property=Nice=19 --property=IOSchedulingClass=idle "
+                "docker load -i /etc/application-fixtures/container.tar.gz"
             )
+        else:
+            machine.fail("systemctl is-enabled docker.service")
+        gui["wait_for_session"](machine, session, machine.session_command)
+        if session == "KDE":
+            machine.wait_until_fails("pgrep -u 1000 -f '^([^ ]*/)?ksplashqml( |$)'", timeout=90)
+        user(machine, "fcitx5-remote -c; mkdir -p ~/application-workspace/artifacts")
+        user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 SetConfig sv fcitx://config/addon/classicui 'a{sv}' 2 Theme s catppuccin-mocha-pink DarkTheme s catppuccin-mocha-pink")
+        user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Save")
+        machine.wait_until_succeeds(machine.session_query("busctl --user status org.freedesktop.secrets"), timeout=60)
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / "resolution.ppm"
+            machine.capture_ppm(raw)
+            assert gui["ppm_dimensions"](raw) == (1920, 1080), "Application tests require a 1920x1080 desktop"
+        # Hold native idle inhibition while keyboard workflows are active.
+        machine.inhibit_idle()
+
+        def run_vscode():
             if session == "sway":
-                machine.wait_for_unit("docker.service")
-            else:
-                machine.fail("systemctl is-enabled docker.service")
-            gui["wait_for_session"](machine, session, user_command)
-            if session == "KDE":
-                machine.wait_until_fails("pgrep -u 1000 -f '^([^ ]*/)?ksplashqml( |$)'", timeout=90)
-            user(machine, "fcitx5-remote -c; mkdir -p ~/application-workspace/artifacts")
-            user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 SetConfig sv fcitx://config/addon/classicui 'a{sv}' 2 Theme s catppuccin-mocha-pink DarkTheme s catppuccin-mocha-pink")
-            user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Save")
-            machine.wait_until_succeeds(user_command("busctl --user status org.freedesktop.secrets"), timeout=60)
-            with tempfile.TemporaryDirectory() as directory:
-                frame = Path(directory) / "resolution.png"
-                machine.screenshot(str(frame))
-                assert struct.unpack(">II", frame.read_bytes()[16:24]) == (1920, 1080), "Application tests require a 1920x1080 desktop"
-            # Hold native idle inhibition while keyboard workflows are active.
-            machine.inhibit_idle()
-            if session == "sway":
-                user(machine, "docker load -i /etc/application-fixtures/container.tar.gz", timeout=300)
-            blocked = None
-            for name, action in (
-                ("firejail", lambda: exercise_firejail(machine)),
-                ("rofi-kitty", lambda: exercise_launchers(machine, session)),
-                ("firefox", lambda: exercise_application(machine, "firefox")),
-                ("vscode", lambda: exercise_application(machine, "vscode", full=session == "sway")),
-            ):
-                if blocked:
-                    outcomes.append({"session": session, "application": name, "result": "not-run", "reason": blocked})
-                    continue
-                try:
-                    with subtest(session + ": " + name):
-                        action()
-                        machine.screenshot(machine.name + "-" + name)
-                    outcomes.append({"session": session, "application": name, "result": "passed"})
-                except Exception as error:
-                    failures.append((session, name, str(error)))
-                    outcomes.append({"session": session, "application": name, "result": "failed", "error": str(error), "notes": getattr(error, "__notes__", [])})
-                    traceback.print_exc()
-                    if name == "rofi-kitty":
-                        runtime["collect_failure"](error, [
-                            (machine, "launchers", "journalctl -b _UID=1000 -n 100 --no-pager"),
-                        ], [machine])
-                        blocked = "Desktop launcher setup failed: " + str(error)
-                    elif machine.name in cleanup_failures:
-                        blocked = "Application cleanup failed: " + cleanup_failures[machine.name]
-                finally:
-                    machine.execute("pkill -u 1000 -x rofi", timeout=10)
+                machine.wait_until_succeeds(
+                    'state=$(systemctl show preload-devcontainer-fixture.service -p ActiveState -p SubState -p ExecMainStatus) && '
+                    'printf "%s\\n" "$state" | grep -Fx "ActiveState=active" && '
+                    'printf "%s\\n" "$state" | grep -Fx "SubState=exited" && '
+                    'printf "%s\\n" "$state" | grep -Fx "ExecMainStatus=0"',
+                    timeout=300,
+                )
+            exercise_application(machine, "vscode", full=session == "sway")
+
+        blocked = None
+        for name, action in (
+            ("firejail", lambda: exercise_firejail(machine)),
+            ("rofi-kitty", lambda: exercise_launchers(machine, session)),
+            ("firefox", lambda: exercise_application(machine, "firefox")),
+            ("vscode", run_vscode),
+        ):
+            if blocked:
+                outcomes.append({"session": session, "application": name, "result": "not-run", "reason": blocked})
+                continue
+            try:
+                with subtest(session + ": " + name):
+                    action()
+                    machine.screenshot(machine.name + "-" + name)
+                outcomes.append({"session": session, "application": name, "result": "passed"})
+            except Exception as error:
+                failures.append((session, name, str(error)))
+                outcomes.append({"session": session, "application": name, "result": "failed", "error": str(error), "notes": getattr(error, "__notes__", [])})
+                traceback.print_exc()
+                if name == "rofi-kitty":
+                    runtime["collect_failure"](error, [
+                        (machine, "launchers", "journalctl -b _UID=1000 -n 100 --no-pager"),
+                    ], [machine])
+                    blocked = "Desktop launcher setup failed: " + str(error)
+                elif machine.name in cleanup_failures:
+                    blocked = "Application cleanup failed: " + cleanup_failures[machine.name]
+            finally:
+                machine.execute("pkill -u 1000 -x rofi", timeout=10)
+    except Exception as error:
+        failures.append((session, "session", str(error)))
+        outcomes.append({"session": session, "result": "failed", "error": str(error), "remainingApplications": "not-run"})
+        traceback.print_exc()
+        runtime["collect_failure"](error, [
+            (machine, "login", "journalctl -b -u display-manager -n 60 --no-pager"),
+        ], [machine])
+    finally:
+        try:
+            machine.resume_idle()
         except Exception as error:
-            failures.append((session, "session", str(error)))
-            outcomes.append({"session": session, "result": "failed", "error": str(error), "remainingApplications": "not-run"})
-            traceback.print_exc()
-            runtime["collect_failure"](error, [
-                (machine, "login", "journalctl -b -u display-manager -n 60 --no-pager"),
-            ], [machine])
+            failures.append((session, "idle control", str(error)))
+        try:
+            machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "applications-" + machine.name)
+        except Exception as error:
+            failures.append((session, "evidence", str(error)))
         finally:
             try:
-                machine.resume_idle()
+                machine.shutdown()
             except Exception as error:
-                failures.append((session, "idle control", str(error)))
-            try:
-                machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "applications-" + machine.name)
-            except Exception as error:
-                failures.append((session, "evidence", str(error)))
-            finally:
-                try:
-                    machine.shutdown()
-                except Exception as error:
-                    failures.append((session, "shutdown", str(error)))
-        (Path(machine.out_dir) / "application-results.json").write_text(json.dumps(outcomes, ensure_ascii=False, indent=2))
+                failures.append((session, "shutdown", str(error)))
+    (Path(machine.out_dir) / "application-results.json").write_text(json.dumps(outcomes, ensure_ascii=False, indent=2))
     print(json.dumps(outcomes, ensure_ascii=False), flush=True)
     assert not failures, failures
   '';
