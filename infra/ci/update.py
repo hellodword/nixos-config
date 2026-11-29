@@ -10,17 +10,13 @@ import time
 from urllib.parse import urlparse
 
 try:
-    from .evaluate import default_system, sanitized_nixpkgs_env
+    from .evaluate import default_system, manifest_expression, sanitized_nixpkgs_env
 except ImportError:
-    from evaluate import default_system, sanitized_nixpkgs_env
+    from evaluate import default_system, manifest_expression, sanitized_nixpkgs_env
 
 
 def run(command, **kwargs):
     return subprocess.check_output(command, text=True, **kwargs).strip()
-
-
-def nix_string_literal(value):
-    return json.dumps(value, ensure_ascii=False).replace("${", r"\${")
 
 
 def load_update_policy(project_dir, manifest_rel="nix/ci.nix", select_obj=None, system=None):
@@ -30,22 +26,7 @@ def load_update_policy(project_dir, manifest_rel="nix/ci.nix", select_obj=None, 
     manifest_path = project_dir / manifest_rel
     if not manifest_path.exists():
         raise RuntimeError(f"CI manifest not found: {manifest_path}")
-    scheme = "git+file://" if (project_dir / ".git").exists() else "path:"
-    project_str = nix_string_literal(str(project_dir))
-    scheme_str = nix_string_literal(scheme)
-    manifest_str = nix_string_literal(str(manifest_rel))
-    select_str = nix_string_literal(json.dumps(select_obj, ensure_ascii=False))
-    system_str = nix_string_literal(system)
-    expr = (
-        f"let"
-        f" projectDir = {project_str};"
-        f" flake = builtins.getFlake ({scheme_str} + projectDir);"
-        f" in (import (projectDir + \"/\" + {manifest_str}) {{"
-        f"   inherit flake;"
-        f"   system = {system_str};"
-        f"   select = builtins.fromJSON {select_str};"
-        f" }}).update or null"
-    )
+    expr = manifest_expression(project_dir, manifest_rel, select_obj, system) + "update or null"
     with sanitized_nixpkgs_env() as eval_env:
         policy = json.loads(
             run(

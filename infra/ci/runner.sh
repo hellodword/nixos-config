@@ -320,7 +320,7 @@ cmd_run_builds() {
         --env ORANC_SIGNING_KEY \
         -- sleep infinity
     docker exec "$NIX_CI_PUBLISHER" bash -euo pipefail -c \
-      'export PATH="$(cat /ci/tools)/bin" PYTHONNOUSERSITE=1; nix-ci cache start --project-dir /workspace --state /ci'
+      'export PATH="$(cat /ci/tools)/bin" PYTHONNOUSERSITE=1; nix-ci cache start --state /ci'
   fi
 
   docker exec -i \

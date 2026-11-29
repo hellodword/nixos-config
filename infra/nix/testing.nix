@@ -1,12 +1,18 @@
 # Reusable NixOS QEMU VM test constructors, container host fixture, and offline Sway + VS Code fixture.
 let
+  runtimePy = builtins.path {
+    path = ../testing/runtime.py;
+    name = "infra-testing-runtime.py";
+  };
+  guiPy = builtins.path {
+    path = ../testing/gui.py;
+    name = "infra-testing-gui.py";
+  };
   testingDir = builtins.path {
     path = ../testing;
-    name = "infra-testing";
+    name = "infra-testing-cdp";
+    filter = path: type: type == "regular" && baseNameOf path == "vscode_cdp.py";
   };
-  runtimePy = "${testingDir}/runtime.py";
-  guiPy = "${testingDir}/gui.py";
-  vscodeCdpPy = "${testingDir}/vscode_cdp.py";
 
   mkTest =
     pkgs: testModule:
@@ -42,7 +48,7 @@ let
       users.users.${user} = {
         isNormalUser = true;
         inherit uid;
-        group = lib.mkDefault (if user != "users" then user else "users");
+        group = lib.mkDefault user;
         extraGroups = [
           "docker"
           "wheel"
@@ -225,7 +231,7 @@ let
       users.users.${user} = {
         isNormalUser = true;
         inherit uid;
-        group = lib.mkDefault (if user != "users" then user else "users");
+        group = lib.mkDefault user;
         extraGroups = [
           "video"
           "render"
@@ -262,8 +268,5 @@ in
     testingDir
     runtimePy
     guiPy
-    vscodeCdpPy
     ;
-  containerHostModule = mkContainerHostModule { };
-  swayEditorModule = mkSwayEditorModule { };
 }

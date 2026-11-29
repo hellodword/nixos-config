@@ -8,13 +8,7 @@ let
   python = pkgs.python3.withPackages (p: [ p.cryptography ]);
   source = lib.fileset.toSource {
     inherit root;
-    fileset = lib.fileset.unions (
-      map lib.fileset.maybeMissing [
-        (root + "/ci")
-        (root + "/nix")
-        (root + "/scripts")
-      ]
-    );
+    fileset = root + "/ci";
   };
   runtimeTools = [
     python

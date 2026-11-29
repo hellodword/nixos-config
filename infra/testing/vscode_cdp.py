@@ -326,17 +326,38 @@ def reopen_in_devcontainer(
     """Trigger Reopen in Container, wait for the container to start, and verify remote status bar attachment."""
     workspace = Path(workspace)
     reopen_btn = page.get_by_role("button", name="Reopen in Container", exact=True)
-    try:
-        reopen_btn.click(timeout=20000)
-    except PlaywrightError:
-        # Trigger via Command Palette when notification toast is suppressed or delayed.
-        page.keyboard.press("F1")
-        palette = page.locator(".quick-input-widget input.input")
-        palette.wait_for(timeout=15000)
-        palette.fill(">Dev Containers: Reopen in Container")
-        page.locator(".quick-input-list .monaco-list-row", has_text="Reopen in Container").first.click(
-            timeout=15000
-        )
+    palette = page.locator(".quick-input-widget input.input")
+    command_row = page.locator(
+        ".quick-input-list .monaco-list-row",
+        has_text=re.compile(r"^Dev Containers: Reopen in Container\b"),
+    ).first
+    trigger_deadline = time.monotonic() + min(45, timeout)
+    triggered = False
+    while time.monotonic() < trigger_deadline:
+        try:
+            if reopen_btn.is_visible():
+                reopen_btn.click(timeout=5000)
+                triggered = True
+                break
+            if not palette.is_visible():
+                page.locator(".monaco-workbench").click(position={"x": 8, "y": 8}, timeout=5000)
+                page.keyboard.press("F1")
+                palette.wait_for(state="visible", timeout=5000)
+            palette.fill(">")
+            palette.fill(">Dev Containers: Reopen in Container")
+            command_row.wait_for(state="visible", timeout=1500)
+            command_row.click(timeout=5000)
+            triggered = True
+            break
+        except PlaywrightError:
+            try:
+                if palette.is_visible():
+                    page.keyboard.press("Escape")
+            except PlaywrightError:
+                pass
+            time.sleep(0.5)
+    if not triggered:
+        raise AssertionError("Timed out waiting for 'Dev Containers: Reopen in Container' action")
 
     container_id = wait_for(
         lambda: subprocess.run(
@@ -368,25 +389,20 @@ def reopen_in_devcontainer(
 
 
 def open_integrated_terminal(page, timeout=30000):
-    """Open and focus the VS Code integrated terminal textbox."""
+    """Open and focus a newly created VS Code integrated terminal textbox."""
+    pattern = re.compile(r"^Terminal \d+\b")
+    all_terminals = page.get_by_role("textbox", name=pattern, include_hidden=True)
+    before = all_terminals.count()
     page.keyboard.press("Control+Shift+Backquote")
-    terminal_input = page.get_by_role("textbox", name=re.compile(r"^Terminal \d+,"))
+    deadline = time.monotonic() + timeout / 1000
+    while all_terminals.count() <= before:
+        if time.monotonic() >= deadline:
+            raise AssertionError(
+                f"Timed out opening integrated terminal (count stayed at {all_terminals.count()}, before={before})"
+            )
+        time.sleep(0.1)
+    terminal_input = page.get_by_role("textbox", name=pattern).last
     terminal_input.wait_for(timeout=timeout)
     terminal_input.focus()
     expect(terminal_input).to_be_focused(timeout=timeout)
     return terminal_input
-
-
-def run_integrated_terminal_command(page, command, result_file, *, timeout=60):
-    """Execute a shell command in the focused integrated terminal and wait for its sentinel output file."""
-    result_file = Path(result_file)
-    result_file.unlink(missing_ok=True)
-    terminal_input = page.get_by_role("textbox", name=re.compile(r"^Terminal \d+,"))
-    if not terminal_input.is_visible():
-        terminal_input = open_integrated_terminal(page)
-    else:
-        terminal_input.focus()
-        expect(terminal_input).to_be_focused(timeout=15000)
-    page.keyboard.type(command + "\n", delay=15)
-    wait_for(lambda: result_file.exists(), f"terminal command output {result_file}", timeout=timeout)
-    return result_file.read_text()

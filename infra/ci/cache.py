@@ -801,7 +801,6 @@ def run_cache_command(
     *,
     operation,
     state,
-    project_dir=None,
     phase="publication",
     finish=False,
     no_ssl=False,
@@ -852,7 +851,6 @@ def main(argv=None):
         choices=["configure-client", "start", "serve", "checkpoint", "stop", "publish"],
     )
     parser.add_argument("--state", type=Path, required=True)
-    parser.add_argument("--project-dir", type=Path, default=Path("."))
     parser.add_argument("--phase", default="publication")
     parser.add_argument("--finish", action="store_true")
     parser.add_argument("--no-ssl", action="store_true")
@@ -861,7 +859,6 @@ def main(argv=None):
     run_cache_command(
         operation=args.operation,
         state=args.state,
-        project_dir=args.project_dir,
         phase=args.phase,
         finish=args.finish,
         no_ssl=args.no_ssl,

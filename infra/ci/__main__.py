@@ -20,35 +20,37 @@ else:
     from .update import merge as update_merge, prepare as update_prepare
 
 
-def add_common_arguments(parser, *, state_required=True, include_default=True):
-    default_or_suppress = (lambda val: val) if include_default else (lambda _: argparse.SUPPRESS)
-    parser.add_argument(
-        "--project-dir",
-        type=Path,
-        default=default_or_suppress(Path(".")),
-        help="Consumer repository directory (default: current directory)",
-    )
-    parser.add_argument(
-        "--manifest",
-        default=default_or_suppress("nix/ci.nix"),
-        help="Relative path to the CI manifest inside --project-dir (default: nix/ci.nix)",
-    )
-    parser.add_argument(
-        "--select",
-        default=default_or_suppress("{}"),
-        help="JSON selection object passed to the manifest (default: {})",
-    )
-    parser.add_argument(
-        "--system",
-        default=default_or_suppress(None),
-        help="Nix system identifier (default: host platform)",
-    )
+def add_state_argument(parser, *, state_required=False):
     parser.add_argument(
         "--state",
         type=Path,
         required=state_required,
         default=argparse.SUPPRESS if not state_required else None,
         help="State and diagnostics directory",
+    )
+
+
+def add_eval_arguments(parser):
+    parser.add_argument(
+        "--project-dir",
+        type=Path,
+        default=Path("."),
+        help="Consumer repository directory (default: current directory)",
+    )
+    parser.add_argument(
+        "--manifest",
+        default="nix/ci.nix",
+        help="Relative path to the CI manifest inside --project-dir (default: nix/ci.nix)",
+    )
+    parser.add_argument(
+        "--select",
+        default="{}",
+        help="JSON selection object passed to the manifest (default: {})",
+    )
+    parser.add_argument(
+        "--system",
+        default=None,
+        help="Nix system identifier (default: host platform)",
     )
 
 
@@ -67,16 +69,17 @@ def build_parser():
         prog="nix-ci",
         description="Evaluate manifests, build groups, publish signed caches, render reports, and manage flake updates.",
     )
-    add_common_arguments(parser, state_required=False, include_default=True)
+    add_state_argument(parser, state_required=False)
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     # 1. evaluate
     eval_parser = subparsers.add_parser("evaluate", help="Evaluate manifest jobs and write manifest.json")
-    add_common_arguments(eval_parser, state_required=False, include_default=False)
+    add_state_argument(eval_parser, state_required=False)
+    add_eval_arguments(eval_parser)
 
     # 2. build
     bld_parser = subparsers.add_parser("build", help="Build an evaluated execution group")
-    add_common_arguments(bld_parser, state_required=False, include_default=False)
+    add_state_argument(bld_parser, state_required=False)
     bld_parser.add_argument("--group", required=True, help="Execution group name from manifest.json")
     bld_parser.add_argument("--pass-name", default="candidate", help="Verification pass label")
     bld_parser.add_argument("--jobs", type=int, help="Override Nix --max-jobs concurrency")
@@ -87,7 +90,7 @@ def build_parser():
         "run-groups",
         help="Execute all manifest groups, link /ci/jobs outputs, verify targets, and finish incremental cache",
     )
-    add_common_arguments(groups_parser, state_required=False, include_default=False)
+    add_state_argument(groups_parser, state_required=False)
     groups_parser.add_argument("--pass-name", default="candidate", help="Verification pass label")
     groups_parser.add_argument("--publish", action="store_true", help="Run incremental cache checkpoints")
     groups_parser.add_argument("--build-tmp", type=Path, default=None, help="Temporary build directory cleaned after VM groups")
@@ -95,7 +98,7 @@ def build_parser():
 
     # 3. cache
     cache_parser = subparsers.add_parser("cache", help="Configure substituters or publish signed cache paths")
-    add_common_arguments(cache_parser, state_required=False, include_default=False)
+    add_state_argument(cache_parser, state_required=False)
     cache_parser.add_argument(
         "operation",
         choices=["configure-client", "start", "serve", "checkpoint", "stop", "publish"],
@@ -108,25 +111,26 @@ def build_parser():
 
     # 4. report
     report_parser = subparsers.add_parser("report", help="Sample resources, verify required targets, or render Markdown")
-    add_common_arguments(report_parser, state_required=False, include_default=False)
+    add_state_argument(report_parser, state_required=False)
     report_sub = report_parser.add_subparsers(dest="operation", required=True)
 
     for op in ("monitor", "sample", "verify", "summary"):
         op_parser = report_sub.add_parser(op)
-        add_common_arguments(op_parser, state_required=False, include_default=False)
+        add_state_argument(op_parser, state_required=False)
         if op in ("monitor", "sample"):
             op_parser.add_argument("--container-pid", type=int, default=None)
         if op == "verify":
             op_parser.add_argument("--pass-name", default="candidate")
 
     run_parser = report_sub.add_parser("run", help="Record wall time and exit status of a command")
-    add_common_arguments(run_parser, state_required=False, include_default=False)
+    add_state_argument(run_parser, state_required=False)
     run_parser.add_argument("--phase", required=True)
     run_parser.add_argument("command", nargs=argparse.REMAINDER)
 
     # 5. update
     update_parser = subparsers.add_parser("update", help="Prepare or merge verified flake lockfile updates")
-    add_common_arguments(update_parser, state_required=False, include_default=False)
+    add_state_argument(update_parser, state_required=False)
+    add_eval_arguments(update_parser)
     update_parser.add_argument("operation", choices=["prepare", "merge"])
     update_parser.add_argument(
         "--update-locks",
@@ -148,13 +152,12 @@ def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
     state = require_state(parser, args)
-    select_obj = parse_select(args.select)
 
     if args.subcommand == "evaluate":
         evaluate_manifest(
             project_dir=args.project_dir,
             manifest_rel=args.manifest,
-            select_obj=select_obj,
+            select_obj=parse_select(args.select),
             state=state,
             system=args.system,
         )
@@ -188,7 +191,6 @@ def main(argv=None):
         run_cache_command(
             operation=args.operation,
             state=state,
-            project_dir=args.project_dir,
             phase=args.phase,
             finish=args.finish,
             no_ssl=args.no_ssl,
@@ -220,7 +222,7 @@ def main(argv=None):
             update_prepare(
                 project_dir=args.project_dir,
                 manifest_rel=args.manifest,
-                select_obj=select_obj,
+                select_obj=parse_select(args.select),
                 state=state,
                 system=args.system,
                 update_locks=args.update_locks,

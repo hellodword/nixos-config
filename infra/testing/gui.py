@@ -1,8 +1,10 @@
 """QMP pointer/keyboard control, screendump capture, Tesseract OCR, and desktop session helpers."""
 
 from contextlib import contextmanager
+import base64
 import csv
 from datetime import timedelta
+import hashlib
 import io
 import json
 import os
@@ -10,11 +12,45 @@ from pathlib import Path
 import re
 import shlex
 import shutil
-import struct
 import subprocess
 import tempfile
 import threading
 import time
+
+TRANSIENT_SESSION_VARS = frozenset({
+    "INVOCATION_ID",
+    "JOURNAL_STREAM",
+    "PWD",
+    "SHLVL",
+    "SYSTEMD_EXEC_PID",
+    "_",
+})
+
+
+def ppm_dimensions(path):
+    """Read (width, height) from a binary Netpbm P6 header without loading pixel data."""
+    with Path(path).open("rb") as stream:
+        tokens = []
+        while len(tokens) < 4:
+            byte = stream.read(1)
+            if not byte:
+                raise ValueError(f"Truncated PPM header: {path}")
+            if byte == b"#":
+                stream.readline()
+            elif not byte.isspace():
+                chunk = bytearray(byte)
+                while True:
+                    nxt = stream.read(1)
+                    if not nxt or nxt.isspace():
+                        break
+                    if nxt == b"#":
+                        stream.readline()
+                        break
+                    chunk.extend(nxt)
+                tokens.append(chunk.decode("ascii"))
+    if tokens[0] != "P6":
+        raise ValueError(f"Expected binary P6 PPM header in {path}, got {tokens[0]!r}")
+    return int(tokens[1]), int(tokens[2])
 
 
 class Desktop:
@@ -28,6 +64,7 @@ class Desktop:
         self.idle_inhibited = False
         self.deadline = None
         self.input_error = None
+        self.session_env = None
 
     def __getattr__(self, name):
         return getattr(self.machine, name)
@@ -108,6 +145,17 @@ class Desktop:
                 time.sleep(0.15)
                 send([{"type": "btn", "data": {"button": "left", "down": False}}])
 
+    def capture_ppm(self, destination, timeout=None):
+        deadline = self.deadline or time.monotonic() + 30
+        if timeout is not None:
+            deadline = min(deadline, time.monotonic() + timeout)
+        destination = Path(destination)
+        if not destination.is_absolute():
+            destination = Path(self.machine.out_dir) / destination
+        with self.input_lock:
+            self.send_monitor_command(f"screendump {destination}", timeout=remaining(deadline))
+        return destination
+
     def screenshot(self, filename, timeout=None):
         deadline = self.deadline or time.monotonic() + 30
         if timeout is not None:
@@ -117,7 +165,7 @@ class Desktop:
             destination = Path(self.machine.out_dir) / destination
         with self.input_lock, tempfile.TemporaryDirectory() as temporary:
             raw = Path(temporary) / "screen.ppm"
-            self.send_monitor_command(f"screendump {raw}", timeout=remaining(deadline))
+            self.capture_ppm(raw, timeout=remaining(deadline))
             with destination.open("wb") as stream:
                 subprocess.run(
                     ["pnmtopng", str(raw)],
@@ -137,11 +185,43 @@ class Desktop:
             + shlex.quote(command)
         )
 
+    def invalidate_session_env(self):
+        self.session_env = None
+
+    def refresh_session_env(self, timeout=30):
+        encoded = self.machine.succeed(
+            self.session_command("env -0 | base64 -w0", timeout=timeout),
+            timeout=timeout,
+        ).strip()
+        parsed = {}
+        for entry in base64.b64decode(encoded).split(b"\0"):
+            if b"=" in entry:
+                key, value = entry.decode("utf-8").split("=", 1)
+                if key and key not in TRANSIENT_SESSION_VARS:
+                    parsed[key] = value
+        self.session_env = parsed
+        return parsed
+
+    def session_query(self, command):
+        runtime_dir = f"/run/user/{self.uid}"
+        base_env = {
+            "HOME": f"/home/{self.user}",
+            "USER": self.user,
+            "LOGNAME": self.user,
+            "XDG_RUNTIME_DIR": runtime_dir,
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path={runtime_dir}/bus",
+            "PATH": f"/etc/profiles/per-user/{self.user}/bin:/run/current-system/sw/bin",
+        }
+        merged = base_env | (self.session_env or {})
+        assignments = " ".join(f"{key}={shlex.quote(val)}" for key, val in sorted(merged.items()))
+        return f"runuser -u {shlex.quote(self.user)} -- env -i {assignments} sh -c {shlex.quote(command)}"
+
     def inhibit_idle(self):
         if self.idle_inhibited:
             return
+        runner = self.session_query if self.session_env else self.session_command
         self.session = self.machine.succeed(
-            self.session_command('printf %s "$XDG_CURRENT_DESKTOP"'), timeout=30
+            runner('printf %s "$XDG_CURRENT_DESKTOP"'), timeout=30
         )
         if "sway" in self.session:
             command = "systemctl --user stop swayidle.service || true"
@@ -178,6 +258,7 @@ class Desktop:
                 self.inhibit_idle()
 
     def shutdown(self):
+        self.invalidate_session_env()
         if not self.machine.booted:
             return
         try:
@@ -206,6 +287,7 @@ class Desktop:
             raise
 
     def crash(self):
+        self.invalidate_session_env()
         if self.machine.booted:
             self.send_monitor_command("quit")
             self.machine.wait_for_shutdown(timeout=timedelta(seconds=10))
@@ -213,6 +295,7 @@ class Desktop:
 
     def reboot(self):
         self.resume_idle()
+        self.invalidate_session_env()
         self.machine.succeed("systemctl reboot --no-block", timeout=timedelta(seconds=10))
         self.machine.connected = False
 
@@ -254,6 +337,9 @@ def focused_window(machine, user_command, deadline=None):
 
 
 def wait_for_session(machine, session, user_command, *, target_unit=None, require_fcitx=True):
+    owner = machine if isinstance(machine, Desktop) else getattr(user_command, "__self__", None)
+    if owner is not None and hasattr(owner, "invalidate_session_env"):
+        owner.invalidate_session_env()
     default_targets = {
         "sway": "site-sway.target",
         "KDE": "plasma-workspace.target",
@@ -269,6 +355,8 @@ def wait_for_session(machine, session, user_command, *, target_unit=None, requir
         machine.wait_until_succeeds(
             user_command("busctl --user status org.fcitx.Fcitx5"), timeout=60
         )
+    if owner is not None and hasattr(owner, "refresh_session_env"):
+        owner.refresh_session_env()
 
 
 def ocr_lines(tsv, scale=2):
@@ -327,10 +415,10 @@ def visible(
         deadline = started + timeout
         if machine.deadline is not None:
             deadline = min(deadline, machine.deadline)
-        frame = Path(directory) / "frame.png"
         raw = Path(directory) / "frame.ppm"
         cropped = Path(directory) / "region.ppm"
         prepared = Path(directory) / "text.ppm"
+        ocr_cache = {}
         details = {
             "pattern": pattern,
             "region": region,
@@ -346,8 +434,15 @@ def visible(
             details.update(status=status, seconds=time.monotonic() - started)
             evidence.mkdir(parents=True, exist_ok=True)
             (evidence / "ocr.json").write_text(json.dumps(details, indent=2))
-            if frame.exists():
-                shutil.copyfile(frame, evidence / "frame.png")
+            if raw.exists():
+                with (evidence / "frame.png").open("wb") as stream:
+                    subprocess.run(
+                        ["pnmtopng", str(raw)],
+                        stdout=stream,
+                        stderr=subprocess.PIPE,
+                        timeout=10,
+                        check=True,
+                    )
             if cropped.exists():
                 with (evidence / "region.png").open("wb") as stream:
                     subprocess.run(
@@ -357,36 +452,48 @@ def visible(
                         timeout=10,
                         check=True,
                     )
+            elif (evidence / "frame.png").exists():
+                shutil.copyfile(evidence / "frame.png", evidence / "region.png")
             print("OCR evidence:", evidence)
 
         streak = 0
         try:
             while time.monotonic() < deadline:
-                machine.screenshot(str(frame), timeout=remaining(deadline))
-                with raw.open("wb") as stream:
+                if hasattr(machine, "capture_ppm"):
+                    machine.capture_ppm(raw, timeout=remaining(deadline))
+                else:
+                    png = Path(directory) / "raw.png"
+                    machine.screenshot(str(png))
+                    with raw.open("wb") as stream:
+                        subprocess.run(
+                            ["pngtopnm", str(png)],
+                            stdout=stream,
+                            stderr=subprocess.PIPE,
+                            check=True,
+                            timeout=remaining(deadline),
+                        )
+                cropped.unlink(missing_ok=True)
+                if region is None and not rotation:
+                    source = raw
+                else:
+                    transform = ["-rotate", str(rotation)] if rotation else []
+                    if region is not None:
+                        width, height = ppm_dimensions(raw)
+                        if rotation % 180:
+                            width, height = height, width
+                        x, y, w, h = (
+                            round(value * extent)
+                            for value, extent in zip(region, (width, height, width, height))
+                        )
+                        transform += ["-crop", f"{w}x{h}+{x}+{y}", "+repage"]
                     subprocess.run(
-                        ["pngtopnm", str(frame)],
-                        stdout=stream,
-                        stderr=subprocess.PIPE,
+                        ["magick", str(raw), *transform, str(cropped)],
                         check=True,
+                        capture_output=True,
                         timeout=remaining(deadline),
                     )
-                transform = ["-rotate", str(rotation)] if rotation else []
-                if region is not None:
-                    width, height = struct.unpack(">II", frame.read_bytes()[16:24])
-                    if rotation % 180:
-                        width, height = height, width
-                    x, y, w, h = (
-                        round(value * extent)
-                        for value, extent in zip(region, (width, height, width, height))
-                    )
-                    transform += ["-crop", f"{w}x{h}+{x}+{y}", "+repage"]
-                subprocess.run(
-                    ["magick", str(raw), *transform, str(cropped)],
-                    check=True,
-                    capture_output=True,
-                    timeout=remaining(deadline),
-                )
+                    source = cropped
+                frame_digest = hashlib.sha256(source.read_bytes()).hexdigest()
                 matched = False
                 for contrast, options, mode in (
                     ("grayscale", [], layout),
@@ -394,15 +501,32 @@ def visible(
                 ):
                     if time.monotonic() >= deadline:
                         break
+                    ocr_start = time.monotonic()
+                    page_mode = page_modes[mode]
+                    cache_key = (frame_digest, contrast, page_mode)
+                    if cache_key in ocr_cache:
+                        lines, text = ocr_cache[cache_key]
+                        matched = bool(check(lines) if check else re.search(pattern, text))
+                        details["passes"].append({
+                            "frameSeconds": ocr_start - started,
+                            "contrast": contrast,
+                            "psm": page_mode,
+                            "seconds": 0.0,
+                            "cached": True,
+                            "status": "matched" if matched else "unmatched",
+                            "text": text,
+                        })
+                        if matched:
+                            break
+                        continue
                     subprocess.run(
-                        ["magick", str(cropped), "-resize", "200%", "-colorspace", "Gray", *options, str(prepared)],
+                        ["magick", str(source), "-resize", "200%", "-colorspace", "Gray", *options, str(prepared)],
                         check=True,
                         capture_output=True,
                         timeout=remaining(deadline),
                     )
                     ocr_start = time.monotonic()
                     budget = min(8, remaining(deadline))
-                    page_mode = page_modes[mode]
                     observation = {
                         "frameSeconds": ocr_start - started,
                         "contrast": contrast,
@@ -426,6 +550,7 @@ def visible(
                         break
                     lines = ocr_lines(result.stdout)
                     text = " ".join(line["text"] for line in lines)
+                    ocr_cache[cache_key] = (lines, text)
                     matched = bool(check(lines) if check else re.search(pattern, text))
                     observation.update(
                         seconds=time.monotonic() - ocr_start,
