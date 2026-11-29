@@ -1,30 +1,20 @@
 """Mullvad daemon routing, packet mark and exclusion contract constants."""
 
-INTERFACE = "wg0-mullvad"
-TUNNEL_TABLE = 1836018789  # 0x6d6f6c65
-MARK_HEX = "0x6d6f6c65"
-CT_MARK_HEX = "0xf41"
-EXCLUSION_CGROUP = "/mullvad-exclusions"
-SETTINGS_VERSION = 17
+import json
+from pathlib import Path
 
-PEER_PORT = 51820
-CLIENT4 = "10.67.0.2"
-CLIENT6 = "fd66:105::2"
-GATE4 = "10.67.0.1"
-GATE6 = "fd66:105::1"
+_CONTRACT = json.loads(Path(__file__).with_name("mullvad_contract.json").read_text(encoding="utf-8"))
+_PEER = _CONTRACT["peer"]
 
-CONTRACT = {
-    "interface": INTERFACE,
-    "table": TUNNEL_TABLE,
-    "mark": MARK_HEX,
-    "ctMark": CT_MARK_HEX,
-    "exclusionCgroup": EXCLUSION_CGROUP,
-    "settingsVersion": SETTINGS_VERSION,
-    "peer": {
-        "port": PEER_PORT,
-        "clientIPv4": CLIENT4,
-        "clientIPv6": CLIENT6,
-        "gatewayIPv4": GATE4,
-        "gatewayIPv6": GATE6,
-    },
-}
+INTERFACE = _CONTRACT["interface"]
+TUNNEL_TABLE = _CONTRACT["table"]
+MARK_HEX = _CONTRACT["mark"]
+CT_MARK_HEX = _CONTRACT["ctMark"]
+EXCLUSION_CGROUP = _CONTRACT["exclusionCgroup"]
+SETTINGS_VERSION = _CONTRACT["settingsVersion"]
+
+PEER_PORT = _PEER["port"]
+CLIENT4 = _PEER["clientIPv4"]
+CLIENT6 = _PEER["clientIPv6"]
+GATE4 = _PEER["gatewayIPv4"]
+GATE6 = _PEER["gatewayIPv6"]

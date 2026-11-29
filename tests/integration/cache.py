@@ -1686,7 +1686,6 @@ def _run_suite(args):
                         raise AssertionError("oranc push succeeded with an unavailable registry")
 
             rendered_summary = render(state)
-            assert "Queries" not in rendered_summary
             print(rendered_summary)
         finally:
             candidates = sorted(

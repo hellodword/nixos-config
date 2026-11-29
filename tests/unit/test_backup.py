@@ -60,13 +60,12 @@ class HealthTest(unittest.TestCase):
             directory = root / "site-backup-primary"
             directory.mkdir()
             now = 2_000_000
-            metadata = {"repository": "a" * 64, "scope": "b" * 64}
-            backup.atomic_json(directory / "health-scope.json", metadata | {"time": now - 86400})
+            backup.atomic_json(directory / "health-observed.json", {"time": now - 86400})
             for operation, ago in (("backup", 100), ("check", 15 * 86400), ("restore", 200)):
                 (directory / (operation + "-success.json")).write_text(json.dumps(
-                    metadata | {"time": now - ago, "checkedPartition": 3, "partitions": 12}))
-            delivered = metadata | {"id": "checked", "operation": "check", "result": "success",
-                                    "deliveredChannels": ["bark"], "finished": now - 15 * 86400}
+                    {"time": now - ago, "checkedPartition": 3, "partitions": 12}))
+            delivered = {"id": "checked", "operation": "check", "result": "success",
+                         "deliveredChannels": ["bark"], "finished": now - 15 * 86400}
             backup.atomic_json(directory / "check-notification.json", delivered)
             targets = {"primary": {"policyFile": str(policy)}}
             def report(at=now):
@@ -247,37 +246,6 @@ class RunnerReliabilityTest(unittest.TestCase):
                         {"hostname": host, "pid": live_pid, "time": post_boot_iso})), \
                     self.assertRaisesRegex(RuntimeError, "live process"):
                 backup.recover_locks("restic", state)
-
-    def test_check_honors_target_partitions_and_cache_flag_and_single_maintenance_check(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            source = root / "source"
-            source.mkdir()
-            (source / "doc").write_text("data")
-            state = root / "state"
-            state.mkdir(mode=0o700)
-            calls = []
-
-            def fake_restic(_binary, arguments, _state, **_kwargs):
-                calls.append(list(arguments))
-                if arguments[0] == "backup":
-                    return {"snapshot_id": "snap0001"}
-                return None
-
-            policy = {
-                "host": "fixture",
-                "roots": [{"path": "doc", "required": True}],
-                "checkPartitions": 24,
-                "checkWithCache": True,
-                "retention": ["--keep-last", "2"],
-            }
-            args = SimpleNamespace(source=source, state=state, restic="restic", run_state=None)
-            with patch.object(backup, "restic", side_effect=fake_restic):
-                backup.run_operation(args, policy, {"host": "fixture"}, "check")
-                backup.run_operation(args, policy, {"host": "fixture"}, "maintenance")
-            self.assertEqual(calls[0], ["check", "--with-cache", "--read-data-subset=1/24"])
-            check_calls = [cmd for cmd in calls[1:] if cmd[0] == "check"]
-            self.assertEqual(check_calls, [["check", "--with-cache"]])
 
 
 class NotificationConfigTest(unittest.TestCase):

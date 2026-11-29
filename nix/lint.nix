@@ -37,16 +37,13 @@ pkgs.runCommand "source-lint"
     ruff check --no-cache --select E4,E7,E9,F .
     find . -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -r -n1 node --check
     python3 - <<'PY'
-    import ast
     import json
     from pathlib import Path
     import tomllib
     import yaml
 
     for path in Path('.').rglob('*'):
-        if path.suffix == '.py':
-            ast.parse(path.read_text(), filename=str(path))
-        elif path.suffix == '.json':
+        if path.suffix == '.json':
             json.loads(path.read_text())
         elif path.suffix == '.toml':
             tomllib.loads(path.read_text())

@@ -2,9 +2,7 @@
 """Describe current backup health without repository URLs or selected paths."""
 import argparse
 import json
-import os
 from pathlib import Path
-import tempfile
 import time
 
 from state import OPERATIONS, atomic_json, attempt, read_record
@@ -26,11 +24,8 @@ def status(root, targets, now):
         observation_path = directory / "health-observed.json"
         observed = read_record(observation_path)
         if definition is not None and not observation_path.exists():
-            timestamp = read_record(directory / "health-scope.json").get("time")
-            if not isinstance(timestamp, (int, float)) or not 0 <= timestamp <= now:
-                timestamp = int(now)
             directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-            observed = {"time": timestamp}
+            observed = {"time": int(now)}
             atomic_json(observation_path, observed)
         results = {operation: record for operation in ("automatic", "backup", "check", "restore-test", "maintenance")
                    if (record := read_record(directory / f"{operation}-result.json"))}
@@ -92,15 +87,4 @@ if __name__ == "__main__":
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     body = status(args.state_root, json.loads(args.targets.read_text()), time.time())
-    fd, temporary = tempfile.mkstemp(dir=args.output.parent)
-    try:
-        with os.fdopen(fd, "w") as stream:
-            json.dump(body, stream, sort_keys=True)
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-            os.fchmod(stream.fileno(), 0o644)
-        os.replace(temporary, args.output)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+    atomic_json(args.output, body, mode=0o644)

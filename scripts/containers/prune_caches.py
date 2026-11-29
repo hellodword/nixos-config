@@ -34,7 +34,7 @@ def parse_cache_layout(raw_json: str, source: str) -> list[tuple[str, str, int]]
 
     if not isinstance(data, dict):
         raise TypeError(f"cache layout in {source} must be a JSON object")
-    if data.get("version") != 1:
+    if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
         raise RuntimeError(f"unsupported cache layout version in {source}")
     mounts = data.get("mounts")
     if not isinstance(mounts, list):
@@ -106,12 +106,7 @@ def resolve_cache_mounts(
     image: str,
     image_id: str,
     label_json: str,
-    explicit_layout: Path | None,
 ) -> list[tuple[str, str, int]]:
-    if explicit_layout is not None:
-        return parse_cache_layout(
-            explicit_layout.read_text(encoding="utf-8"), str(explicit_layout)
-        )
     if label_json:
         return parse_cache_layout(label_json, f"image {image} ({image_id}) label {CACHE_LAYOUT_LABEL}")
     raise RuntimeError(
@@ -185,7 +180,6 @@ def main(argv: list[str] | None = None) -> int:
         description=__doc__,
     )
     parser.add_argument("--cache-root", type=Path, default=None)
-    parser.add_argument("--cache-layout", type=Path, default=None)
     parser.add_argument("--persist-root", default=None)
     parser.add_argument("--image", default=DEFAULT_IMAGE)
     parser.add_argument(
@@ -217,7 +211,6 @@ def main(argv: list[str] | None = None) -> int:
         image=args.image,
         image_id=image_id,
         label_json=label_json,
-        explicit_layout=args.cache_layout,
     )
     volume_args: list[str] = []
     if dry_run:

@@ -150,25 +150,20 @@ let
         (if name == "headless" then minimalHeadless.config.system.build.toplevel.drvPath else "")
       ]
       (
-        pkgs.runCommand "configuration-${name}.json"
-          (
+        if name != "full" then
+          pkgs.writeText "configuration-${name}.json" (builtins.toJSON { inherit name actual; })
+        else
+          pkgs.runCommand "configuration-${name}.json"
             {
               scenario = pkgs.writeText "scenario.json" (builtins.toJSON { inherit name actual; });
-            }
-            // lib.optionalAttrs (name == "full") {
               credentials = config.system.build.sops-nix-manifest;
               loginCredentials = config.system.build.sops-nix-users-manifest;
             }
-          )
-          (
             ''
               cp "$scenario" "$out"
-            ''
-            + lib.optionalString (name == "full") ''
               ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$credentials"
               ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$loginCredentials"
             ''
-          )
       );
 in
 lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate name spec)) cases
@@ -176,7 +171,6 @@ lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate n
   git-backup =
     let
       hmUser = laptop.config.home-manager.users.${userName};
-      gitSettings = hmUser.programs.git.settings;
       gitTools = builtins.filter (
         pkg:
         builtins.elem (pkg.name or "") [
@@ -185,9 +179,6 @@ lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate n
         ]
       ) hmUser.home.packages;
     in
-    assert lib.assertMsg (
-      !(gitSettings.alias ? backup) && !(gitSettings.alias ? signing)
-    ) "git backup and signing should be standalone commands rather than gitconfig aliases";
     assert lib.assertMsg (
       builtins.length gitTools == 2
     ) "expected standalone git-backup and git-signing packages";

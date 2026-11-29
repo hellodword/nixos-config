@@ -19,7 +19,6 @@ from mullvad_contract import (
     TUNNEL_TABLE,
 )
 
-OWNER = "site-network-routing-v1"
 # Mullvad deletes any inverted-fwmark lookup of its table while connecting,
 # regardless of priority. Positive rules keep our independently owned routing
 # intact: infrastructure uses main first, remaining traffic uses the tunnel.
@@ -99,7 +98,7 @@ def prepare(state):
 
 def remove(runtime):
     marker = runtime / "owner"
-    if marker.exists() and marker.read_text().strip() == OWNER:
+    if marker.exists():
         capture_rules("del")
         marker.unlink()
 
@@ -111,7 +110,7 @@ def routing(runtime):
         rules = json.loads(run(["ip", family, "-j", "rule", "show"]).stdout)
         if any(rule.get("priority") in dict(CAPTURE_RULES) for rule in rules):
             raise ValueError("policy rule priority already belongs to another service")
-    atomic(runtime / "owner", OWNER + "\n")
+    atomic(runtime / "owner", "owned\n")
     capture_rules("add")
 
 

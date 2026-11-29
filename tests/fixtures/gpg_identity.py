@@ -67,8 +67,6 @@ def create(home, directory):
                 "ssh": {"hosts": hosts},
                 "git": {"identity": "[user]\n  name = Identity Fixture\n  email = identity@example.invalid\n"}}
     (directory / "identity.yaml").write_text(yaml.safe_dump(document, sort_keys=False))
-    (directory / "additional.asc").write_text(extra)
-    (directory / "initial.asc").write_text(declared)
     (directory / "local.pub").write_text(keys["local"]["public"])
     (directory / "metadata.json").write_text(json.dumps(keys))
     (directory / "ownertrust").write_text(gpg(home, "--export-ownertrust"))

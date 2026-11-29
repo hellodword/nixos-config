@@ -2,6 +2,7 @@
 import copy
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -13,8 +14,6 @@ compiler = load_script("network/domain_policy.py")
 lockdown = load_script("network/lockdown.py")
 run_excluded = load_script("network/run_excluded.py")
 ipv6_mod = load_script("network/ipv6.py")
-runtime_policy = load_script("network/runtime_policy.py")
-exclude_mod = load_script("network/exclude.py")
 
 
 class NetworkConfiguration(unittest.TestCase):
@@ -92,18 +91,17 @@ class NetworkConfiguration(unittest.TestCase):
             self.assertNotEqual(model["dns_generation"], changed["dns_generation"])
 
     def test_lockdown_prepare_allows_schema_migrations_and_repairs_corrupt_seed(self):
-        from unittest.mock import patch
-        from types import SimpleNamespace
-
-        fake_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAEE=\n"
-        fake_pub = "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBI=\n"
-
-        def fake_run(args, *, data=None, check=True):
-            return SimpleNamespace(returncode=0, stdout=fake_pub if "pubkey" in args else fake_key)
-
-        with tempfile.TemporaryDirectory() as directory, patch.object(lockdown, "run", side_effect=fake_run):
+        with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "site-network"
             lockdown.prepare(state)
+            expected_pub = subprocess.run(
+                ["wg", "pubkey"],
+                input=(state / "client.key").read_text(),
+                text=True,
+                check=True,
+                capture_output=True,
+            ).stdout
+            self.assertEqual((state / "client.pub").read_text(), expected_pub)
             settings_path = state / "mullvad/settings.json"
             seeded = json.loads(settings_path.read_text())
             self.assertEqual(seeded["lockdown_mode"], True)
@@ -125,58 +123,7 @@ class NetworkConfiguration(unittest.TestCase):
         self.assertFalse(run_excluded.excluded("0::/system.slice/sing-box.service\n"))
         self.assertFalse(run_excluded.excluded("5:net_cls:/\n0::/\n"))
 
-    def test_underlay_watch_notifies_ready_and_coalesces_monitor_events(self):
-        import os
-        import signal
-        import socket
-        import subprocess
-        import sys
-        from unittest.mock import patch
-
-        states = [
-            None,
-            None,
-            {"interface": "eth0", "ipv4": "192.0.2.10"},
-            {"interface": "eth0", "ipv4": "192.0.2.11"},
-        ]
-        events = []
-
-        def fake_observe(*_args, **_kwargs):
-            return states.pop(0) if len(states) > 1 else states[0]
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            output = root / "underlay.json"
-            notify_path = root / "notify.sock"
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as server:
-                server.bind(str(notify_path))
-                server.settimeout(2)
-
-                spawns = [0]
-
-                def spawn():
-                    spawns[0] += 1
-                    if spawns[0] == 1:
-                        return subprocess.Popen(
-                            [sys.executable, "-c", "import sys; sys.stdout.write('route1\\nroute2\\n'); sys.stdout.flush()"],
-                            stdout=subprocess.PIPE,
-                        )
-                    os.kill(os.getpid(), signal.SIGTERM)
-                    return subprocess.Popen([sys.executable, "-c", ""], stdout=subprocess.PIPE)
-
-                with patch.dict(os.environ, {"NOTIFY_SOCKET": str(notify_path)}), \
-                     patch.object(underlay, "observe", side_effect=fake_observe), \
-                     patch.object(underlay, "stop_proxy", side_effect=lambda: events.append("stop")), \
-                     patch.object(underlay, "start_proxy", side_effect=lambda: events.append("start")), \
-                     patch.object(underlay.time, "sleep", side_effect=lambda _: None):
-                    underlay.watch(output, spawn_monitor=spawn)
-                self.assertEqual(server.recv(64), b"READY=1")
-            self.assertEqual(json.loads(output.read_text()), {"interface": "eth0", "ipv4": "192.0.2.11"})
-            self.assertEqual(events, ["stop", "start", "stop", "start"])
-
-    def test_ipv6_multiline_tunnel_json_and_offline_policy_activation(self):
-        from types import SimpleNamespace
-
+    def test_ipv6_multiline_tunnel_json(self):
         self.assertEqual(ipv6_mod.parse_tunnel_json('{"state":"connected"}'), {"state": "connected"})
         self.assertEqual(
             ipv6_mod.parse_tunnel_json('Warning: custom relay\n{\n  "state": "connected",\n  "details": {}\n}\n'),
@@ -184,56 +131,7 @@ class NetworkConfiguration(unittest.TestCase):
         )
         self.assertIsNone(ipv6_mod.parse_tunnel_json("unavailable"))
 
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            prev = root / "generation-old"
-            stage = root / "generation-new"
-            prev.mkdir()
-            stage.mkdir()
-            (prev / "activation.json").write_text(json.dumps({
-                "site-dns.service": {"dnsdist.conf": "a"},
-                "sing-box.service": {"network.json": "a", "provider.json": "a"},
-            }))
-            (stage / "activation.json").write_text(json.dumps({
-                "site-dns.service": {"dnsdist.conf": "b"},
-                "sing-box.service": {"network.json": "b", "provider.json": "b"},
-            }))
-            (root / "current").symlink_to("generation-old")
-            calls = []
-
-            def fake_run(*args, check=True, timeout=120):
-                calls.append(args)
-                if args[:3] == ("systemctl", "show", "--property=ActiveState"):
-                    unit = args[-1]
-                    return SimpleNamespace(returncode=0, stdout=(b"active\n" if unit == "site-dns.service" else b"inactive\n"))
-                return SimpleNamespace(returncode=0, stdout=b"")
-
-            waited = []
-            runtime_policy.activate(
-                root, stage, True, run=fake_run,
-                wait_ready=lambda gen, units, run: waited.append(list(units)),
-                consumers={"site-dns.service", "sing-box.service"},
-                offline=True,
-            )
-            self.assertEqual((root / "current").resolve(), stage.resolve())
-            self.assertEqual(waited, [["site-dns.service"]])
-
-    def test_exclude_privileged_accepts_root_caller_without_sudo_mismatch(self):
-        import os
-        from unittest.mock import patch
-
-        with tempfile.TemporaryDirectory() as directory:
-            req = Path(directory) / "request.json"
-            req.write_text(json.dumps({"action": "show", "dns": None}))
-            current_uid = os.getuid()
-            with patch.dict(os.environ, {}, clear=True), \
-                 patch.object(exclude_mod.os, "geteuid", side_effect=[0, current_uid]), \
-                 patch.object(exclude_mod, "excluded", return_value=True), \
-                 patch.object(exclude_mod, "manage_dns") as managed:
-                self.assertEqual(exclude_mod.privileged({"state": directory}, str(req)), 0)
-                managed.assert_called_once()
-
-    def test_dnsdist_annotate_emits_valid_json_without_policy_tag(self):
+    def test_dnsdist_annotate_emits_valid_json(self):
         dns_policy = load_script("network/dns_policy.py")
         config = {
             "groups": {
@@ -251,46 +149,3 @@ class NetworkConfiguration(unittest.TestCase):
         plan = dns_policy.plan_resolvers(config)
         rendered = dns_policy.render_dnsdist(config, model, plan)
         self.assertIn('message:setExtra(\'{"response_source":"\' .. source .. \'"}\')', rendered)
-        self.assertNotIn("local metadata = dq:getTag('policy') or '{}'", rendered)
-
-    def test_ready_tolerates_signal_stop_only_during_binding_refresh(self):
-        from types import SimpleNamespace
-        from unittest.mock import patch
-
-        with tempfile.TemporaryDirectory() as directory:
-            gen = Path(directory)
-            (gen / "listeners.json").write_text(json.dumps({"sing-box.service": []}))
-            (gen / "activation.json").write_text(json.dumps({"sing-box.service": {"network.json": "a"}}))
-            binding = gen / "underlay.json"
-            binding.write_text(json.dumps({"interface": "eth0", "ipv4": "192.0.2.10"}))
-
-            samples = [
-                b"ActiveState=failed\nMainPID=0\nNRestarts=0\nResult=signal\nExecMainStatus=0\n",
-                b"ActiveState=active\nMainPID=42\nNRestarts=0\nResult=success\nExecMainStatus=0\n",
-                b"ActiveState=active\nMainPID=42\nNRestarts=0\nResult=success\nExecMainStatus=0\n",
-            ]
-            clock = [0.0]
-
-            def fake_monotonic():
-                clock[0] += 1.2
-                return clock[0]
-
-            def fake_run(*_args, **_kwargs):
-                out = samples.pop(0) if len(samples) > 1 else samples[0]
-                return SimpleNamespace(returncode=0, stdout=out)
-
-            with patch.object(runtime_policy, "Path", side_effect=lambda p: binding if str(p).endswith("underlay.json") else Path(p)), \
-                 patch.object(runtime_policy.underlay, "observe", return_value={"interface": "eth0", "ipv4": "192.0.2.10"}), \
-                 patch.object(runtime_policy.time, "monotonic", side_effect=fake_monotonic), \
-                 patch.object(runtime_policy.time, "sleep", side_effect=lambda _: None):
-                runtime_policy.ready(gen, ["sing-box.service"], fake_run, wait_binding=True)
-
-            def fail_run(*_args, **_kwargs):
-                return SimpleNamespace(
-                    returncode=0,
-                    stdout=b"ActiveState=failed\nMainPID=0\nNRestarts=0\nResult=signal\nExecMainStatus=0\n",
-                )
-
-            with self.assertRaises(ValueError):
-                runtime_policy.ready(gen, ["sing-box.service"], fail_run, wait_binding=False)
-

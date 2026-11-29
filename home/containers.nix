@@ -176,7 +176,7 @@ let
 
       parsed_mounts="$(
         jq -er '
-          if type != "object" or .version != 1 or (.mounts | type) != "array" or (.mounts | length) == 0 then
+          if type != "object" or (((has("version") | not) or .version == 1) | not) or (.mounts | type) != "array" or (.mounts | length) == 0 then
             error("invalid cache-layout schema")
           else
             .mounts[]

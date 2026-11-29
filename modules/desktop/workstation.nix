@@ -296,15 +296,19 @@ in
           ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/desktop/network_rules.py} --notify-send ${pkgs.libnotify}/bin/notify-send --rofi ${userHome.programs.rofi.finalPackage}/bin/rofi --systemctl ${pkgs.systemd}/bin/systemctl";
         };
       };
-      sway-session-watch = lib.mkIf cfg.sway.enable (
-        (swayService "${pkgs.sway}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'")
-        // {
-          serviceConfig = {
-            ExecStart = "${pkgs.sway}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
-            ExecStopPost = "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target";
-          };
-        }
-      );
+      sway-session-watch = lib.mkIf cfg.sway.enable {
+        wantedBy = [ "site-sway.target" ];
+        partOf = [
+          "site-sway.target"
+          "graphical-session.target"
+        ];
+        after = [ "graphical-session.target" ];
+        unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=sway:X-Sway";
+        serviceConfig = {
+          ExecStart = "${pkgs.sway}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
+          ExecStopPost = "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target";
+        };
+      };
       waybar = lib.mkIf cfg.sway.enable (
         swayService "${pkgs.waybar}/bin/waybar -c ${userHome.xdg.configFile."waybar/config".source} -s ${
           userHome.xdg.configFile."waybar/style.css".source

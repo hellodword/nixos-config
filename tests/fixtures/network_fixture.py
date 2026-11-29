@@ -31,24 +31,6 @@ def dns_question(data):
     return ".".join(labels), kind, offset + 4
 
 
-def dns_query(port, domain, kind=1, tcp=False, address="127.0.0.1"):
-    wire = b"".join(bytes([len(label)]) + label.encode("ascii") for label in domain.split(".")) + b"\0"
-    request = struct.pack("!6H", 0x1029, 0x100, 1, 0, 0, 0) + wire + struct.pack("!HH", kind, 1)
-    with socket.socket(socket.AF_INET6 if ":" in address else socket.AF_INET, socket.SOCK_STREAM if tcp else socket.SOCK_DGRAM) as sock:
-        sock.settimeout(3)
-        sock.connect((address, port))
-        if tcp:
-            sock.sendall(struct.pack("!H", len(request)) + request)
-            reply = read_exact(sock, struct.unpack("!H", read_exact(sock, 2))[0])
-        else:
-            sock.send(request)
-            reply = sock.recv(65535)
-    rcode = struct.unpack("!H", reply[2:4])[0] & 15
-    answer_count = struct.unpack("!H", reply[6:8])[0]
-    answer = str(ipaddress.ip_address(reply[-(4 if kind == 1 else 16):])) if answer_count else None
-    return rcode, answer
-
-
 class TCPServer(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True

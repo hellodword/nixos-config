@@ -180,11 +180,6 @@ class RepositoryTest(unittest.TestCase):
                 at("2027-03-15T13:45:00+00:00", "restore-test")
                 self.assertEqual(at("2027-03-15T13:46:00+00:00", "restore-test"), "recent successful run")
                 at("2027-03-15T13:47:00+00:00", "restore-test", force=True)
-                # Retain records written by the earlier runner when a target's
-                # next configuration includes an additional backup path.
-                for record_path in state.glob("*.json"):
-                    backup.atomic_json(record_path, backup.read_record(record_path) |
-                                       {"repository": "a" * 64, "scope": "b" * 64})
                 manual = backup.read_record(state / "restore-test-attempt.json")
                 failed = backup.read_record(state / "check-attempt.json")
                 evening = backup.read_record(state / "backup-success.json")

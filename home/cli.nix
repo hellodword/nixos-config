@@ -13,6 +13,7 @@ let
     };
   identityRuntime = "/run/site-identity/${config.home.username}/current";
   gitDefaults = builtins.fromJSON (builtins.readFile ../data/git.json);
+  exclusionCgroup = lib.removePrefix "/" (import ../lib/lockdown.nix).exclusionCgroup;
   hostSystem = pkgs.stdenv.hostPlatform.system;
   nixpkgsExpr = "(import ${pkgs.path} { system = \"${hostSystem}\"; config.allowUnfree = true; })";
 in
@@ -155,7 +156,7 @@ in
             style = "bold yellow";
           };
           custom.network_direct = {
-            when = "${pkgs.gnugrep}/bin/grep -Eq ':(|[^:]*net_cls[^:]*):(.*/)?mullvad-exclusions$' /proc/self/cgroup";
+            when = "${pkgs.gnugrep}/bin/grep -Eq ':(|[^:]*net_cls[^:]*):(.*/)?${exclusionCgroup}$' /proc/self/cgroup";
             shell = [
               "${pkgs.bash}/bin/bash"
               "--noprofile"

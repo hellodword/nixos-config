@@ -72,9 +72,6 @@ def automatic_decision(state, operation, policy, now, offset=0):
             elif (maximum is not None and counted.get("window") == window["id"]
                   and counted.get("count", 0) >= maximum):
                 reason = "backup attempt limit for this window"
-            elif (maximum == 1 and last.get("window") == window["id"]):
-                # Existing result records also consume an attempt on upgrade.
-                reason = "backup attempt limit for this window"
             if reason:
                 local = datetime.fromtimestamp(now, ZoneInfo(schedule["timeZone"]))
                 end = datetime.combine(local.date(), datetime.strptime(window["end"], "%H:%M").time(), local.tzinfo)

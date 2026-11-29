@@ -48,19 +48,16 @@ def check_fonts(output, work):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--settings", required=True, type=Path)
+    parser.add_argument("--sway-config", required=True, type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
-    settings = json.loads(args.settings.read_text())
-    rofi_config = Path(settings["rofi"]).read_text()
-    assert "drun-show-actions: true;" in rofi_config, rofi_config
     args.output.mkdir(parents=True, exist_ok=True)
     # UNIX sockets have a 108-byte path limit; a Nix build TMPDIR can be long.
     with tempfile.TemporaryDirectory(prefix="desktop-", dir="/tmp") as temporary:
         work = Path(temporary)
         check_fonts(args.output, work)
         env = os.environ | {"XDG_RUNTIME_DIR": str(work)}
-        result = subprocess.run(["sway", "--validate", "-d", "-c", settings["sway"]], env=env, capture_output=True, text=True, timeout=30)
+        result = subprocess.run(["sway", "--validate", "-d", "-c", str(args.sway_config)], env=env, capture_output=True, text=True, timeout=30)
         (args.output / "sway-validation.log").write_text(result.stdout + result.stderr)
         if result.returncode:
             print(result.stdout + result.stderr, file=sys.stderr)

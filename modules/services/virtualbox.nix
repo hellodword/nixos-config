@@ -19,12 +19,11 @@ let
   virtualboxLauncher = pkgs.runCommand "VirtualBox" { } ''
     test -x "${virtualbox}/bin/VirtualBox"
     mkdir -p "$out/bin"
-    cat > "$out/bin/VirtualBox" <<'EOF'
-    #!${pkgs.runtimeShell}
-    ${exportedEnv}
-    exec ${virtualbox}/bin/VirtualBox "$@"
-    EOF
-    sed -i 's/^    //' "$out/bin/VirtualBox"
+    printf '%s\n' \
+      "#!${pkgs.runtimeShell}" \
+      ${lib.escapeShellArg exportedEnv} \
+      'exec ${virtualbox}/bin/VirtualBox "$@"' \
+      > "$out/bin/VirtualBox"
     chmod +x "$out/bin/VirtualBox"
   '';
 in

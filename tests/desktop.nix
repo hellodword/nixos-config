@@ -16,12 +16,6 @@ let
       ../scripts/desktop/network_rules.py
     ];
   };
-  fixtures = pkgs.writeText "desktop-test-settings.json" (
-    builtins.toJSON {
-      sway = home.xdg.configFile."sway/config".source;
-      rofi = home.home.file."${home.xdg.configHome}/rofi/config.rasi".source;
-    }
-  );
   dbusSessionConf = pkgs.runCommandLocal "desktop-test-dbus-session.conf" { } ''
     sed '/\/etc\/dbus-1/d' ${pkgs.dbus}/share/dbus-1/session.conf > "$out"
   '';
@@ -50,5 +44,7 @@ pkgs.runCommand "desktop-configuration-and-fonts"
     dbus-run-session --config-file ${dbusSessionConf} -- \
       python3 -m tests.integration.rule_notifications
     dbus-run-session --config-file ${dbusSessionConf} -- \
-      python3 -m tests.integration.desktop --settings ${fixtures} --output $out
+      python3 -m tests.integration.desktop --sway-config ${
+        home.xdg.configFile."sway/config".source
+      } --output $out
   ''

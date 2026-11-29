@@ -382,12 +382,12 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False):
             atomic_json(args.run_state, record)
 
     phase(operation)
-    if operation in OPERATIONS:
-        atomic_json(args.state / f"{operation}-attempt.json", record)
     if operation == "backup" and "window" in metadata:
         counted = read_record(args.state / "backup-window.json")
         count = counted.get("count", 0) if counted.get("window") == metadata["window"] else 0
         atomic_json(args.state / "backup-window.json", metadata | {"count": count + 1})
+    if operation in OPERATIONS:
+        atomic_json(args.state / f"{operation}-attempt.json", record)
 
     def command(arguments):
         return restic(args.restic, arguments, args.state,
@@ -529,7 +529,10 @@ def main():
     signal.signal(signal.SIGINT, interrupted)
     try:
         if args.run_state:
-            atomic_json(args.run_state, {"result": "starting", "operation": args.operation})
+            atomic_json(
+                args.run_state,
+                {"result": "starting", "operation": args.operation, "started": int(time.time())},
+            )
         outcome = execute(args)
         if outcome:
             record = {"operation": args.operation, "result": "skipped", "reason": outcome,

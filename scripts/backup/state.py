@@ -21,7 +21,7 @@ def safe_error(message):
     return " ".join(text.split())[:512] or "see protected command log"
 
 
-def atomic_json(path, value):
+def atomic_json(path, value, *, mode=None):
     fd, temp = tempfile.mkstemp(dir=path.parent, prefix=".state-")
     try:
         with os.fdopen(fd, "w") as stream:
@@ -29,6 +29,8 @@ def atomic_json(path, value):
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
+            if mode is not None:
+                os.fchmod(stream.fileno(), mode)
         os.replace(temp, path)
     finally:
         if os.path.exists(temp):
@@ -48,13 +50,8 @@ def success_path(state, operation):
 
 
 def attempt(state, operation):
-    # Older installations have only result records. A skipped trigger must not
-    # overwrite the clock of the last operation that actually started.
-    for suffix in ("attempt", "result"):
-        record = read_record(state / f"{operation}-{suffix}.json")
-        if isinstance(record.get("started"), (int, float)):
-            return record
-    return {}
+    record = read_record(state / f"{operation}-attempt.json")
+    return record if isinstance(record.get("started"), (int, float)) else {}
 
 
 def record_result(state, record):
