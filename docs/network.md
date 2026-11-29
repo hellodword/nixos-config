@@ -148,7 +148,7 @@ sudo network-ipv6 off
 
 1. 先拦截 `pcdn`，再将 SSH/RDP（常见端口及嗅探出的协议）按真实公网 IP 分流：国内 `direct`、其余 `hideme`。
 2. 匹配 `downloads`（GitHub Releases/GHCR、Nix/语言包仓库、系统镜像、Google 共享存储等），再处理 DoH 域名与 TCP 853（国内 IP `direct`，其余 `hideme`）。
-3. 依次匹配各业务用途（`cryptocurrency`、`ai`、`payment`、`streaming`、`apns`、`social`、`hideme`、`tiktok`、`google`、`microsoft`、`apple`），随后处理中国企业海外 `@!cn` 例外（`proxy`）、国内推送 SDK 与 `cdn.jsdelivr.net`（`direct`）、Cloudflare/Fastly（`proxy`），再到 `.cn` 与 `geosite-geolocation-cn`（`direct`）、`geosite-geolocation-!cn`（`proxy`）。
+3. 依次匹配各业务用途（`cryptocurrency`、`ai`、`payment`、`giffgaff`、`linuxdo`、`streaming`、`apns`、`social`、`hideme`、`tiktok`、`google`、`microsoft`、`apple`），随后处理中国企业海外 `@!cn` 例外（`proxy`）、国内推送 SDK 与 `cdn.jsdelivr.net`（`direct`）、Cloudflare/Fastly（`proxy`），再到 `.cn` 与 `geosite-geolocation-cn`（`direct`）、`geosite-geolocation-!cn`（`proxy`）。
 4. 未命中的带域名连接统一进入 `hideme`；纯 IP 连接按 Telegram/Tor、流媒体、社交、APNs、`geoip-cn`（`direct`）匹配后兜底至 `hideme`。
 
 通过 [VPS 订阅](vps.md#订阅与客户端导入) 下载 `?client=linux`（及 `&mode=trojan` / `&mode=trojan-chain` 备用配置）保存到 `site.network.providerFile`（root `0600`）；链式模式在同一目录放置提供 `CHAIN` 出站的 `chain.json`（root `0600`）。

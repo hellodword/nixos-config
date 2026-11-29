@@ -32,15 +32,15 @@
 ## 容器隔离与执行顺序
 
 每次运行按 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 分配独立状态目录、Docker 卷与容器名，并在 Ubuntu Runner 上清理冗余 SDK 目录、挂载 `8 GiB` swap 与 `/dev/kvm`，运行结束时在 Action 内部自动销毁容器与 `/nix` 卷：
-- **构建容器 `nix-ci-<run>-<attempt>`**：只读挂载产品工作树 `/workspace:ro` 与公共基础设施 `/infra:ro`，注入 `--ulimit nofile=65536:1048576`，通过本地 `oranc` 代理读取缓存且不持有缓存签名私钥 `NIX_CACHE_SIGNING_KEY`；短期 `GITHUB_TOKEN` 与提交元数据仅在 `pre-check`、`preflight`、`release` 钩子执行期间传入对应进程；
-- **发布旁路容器 `nix-ci-publisher-<run>-<attempt>`**：仅在提供非空 `signing-key` 且声明增量缓存时启动，限制内存上限 `1536m`，独立持有 `ORANC_SIGNING_KEY`、`ORANC_USERNAME` 与 `ORANC_PASSWORD`，共享同一 `/nix` 卷并通过 `/ci/cache` 目录消费构建队列。
+- **构建容器 `nix-ci-<run>-<attempt>`**：只读挂载产品工作树 `/workspace:ro` 与公共基础设施 `/infra:ro`，注入 `--ulimit nofile=65536:1048576`，以单用户容器配置 `NIX_USER_CONF_FILES=/ci/nix.conf`（`sandbox = false`、`max-jobs = 1`、`require-sigs = true`，区别于多用户主机守护进程配置）和含 `access-tokens = github.com=<GITHUB_TOKEN>` 的 `NIX_CONFIG` 运行 Nix；通过 `127.0.0.2:37515` 本地 `oranc` 代理（凭据存于 Runner 侧生成并在 `teardown` 删除的 `0600` `/ci/oranc.netrc`）读取缓存，容器自身不持有 `ORANC_PASSWORD` 或 `ORANC_SIGNING_KEY`；`GITHUB_TOKEN` 与提交元数据仅在 `exec-hook`（`pre-check`、`preflight`、`release`）进程中传入，`GH_TOKEN` 仅传入 `merge-candidate`（`nix-ci update merge`）临时容器；
+- **缓存初始化与发布旁路容器 `nix-ci-publisher-<run>-<attempt>`**：仅在提供非空 `signing-key` 且声明缓存发布时启用，`ORANC_USERNAME`、`ORANC_PASSWORD` 与 `ORANC_SIGNING_KEY` 仅注入 `setup-cache` 一次性初始化容器及常驻发布旁路容器（限制内存上限 `1536m`，共享 `/nix` 卷并通过 `/ci/cache` 目录消费构建队列）。
 
 | 阶段 | 内容 |
 | --- | --- |
 | 准备与启动缓存 | 磁盘清理、swap/KVM/Nix 卷初始化，按 `infra#oranc.outPath` 恢复或构建 `oranc` 闭包（`master` 未命中且归档不超过 `512 MiB` 时写回 Actions Cache） |
-| 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、`cache` 与 `updates` 集成检查） |
-| `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含全部非 VM 检查与未命中缓存 VM 的 `.driver` 准备目标），完成 `publish-dependencies` 检查点后顺序执行 `vm-network-backup`、`vm-desktop`、`vm-applications` |
-| `remote` 执行组 | 先构建无 KVM 需求的 `dependencies`，当 `vm-vps` 未命中缓存时在 `kvm = true` 组构建 `vm-vps-driver`（含 `vpsBootstrap` BIOS/UEFI 磁盘镜像）并执行 `vm-vps` |
+| 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、按作用域选择 `nixpkgs` 或 `nixpkgs-remote` 的 `tests.integration.cache`，以及 `tests.integration.updates`） |
+| `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含 `lint`、领域检查与未命中缓存 VM 的 `.driver` 准备目标），完成 `publish-dependencies` 检查点后按 `maxJobs = 1` 顺序执行 `vm-network-backup`（`vm-network-dns`、`vm-network`、`vm-backup`、`vm-files`）、`vm-desktop`（`vm-desktop-sway`、`vm-desktop-plasma`）、`vm-applications`（`vm-applications-sway`、`vm-applications-plasma`） |
+| `remote` 执行组 | 先构建无 KVM 需求的 `dependencies`，当 `vm-vps` 未命中缓存时在 `kvm = true` 组构建 `vm-vps-driver`（含 `vpsBootstrap` BIOS/UEFI 磁盘镜像）并以 `maxJobs = 1` 执行 `vm-vps` |
 | 汇总、交付与收尾 | 核对必需目标、排空 `publish-results` 检查点、（`update` 下执行 `preflight` 与 PR 原子快进、）运行可选 `release` 钩子、采集内核/OOM 日志、输出 Summary 并上传诊断制品 |
 
 ## 首次启用步骤

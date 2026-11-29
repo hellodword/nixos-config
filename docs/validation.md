@@ -46,7 +46,7 @@ sing-box run -c config.json
 nix build --no-link --print-build-logs .#checks.x86_64-linux.lint
 ```
 
-该入口覆盖 Nix 格式、Actions、ShellCheck，`ruff` Python 静态检查、`node --check` JS/MJS 语法校验，以及 Python、JSON、TOML、YAML 的解析检查。CI 在启动缓存代理和准备开发环境之前执行同一检查。
+该入口覆盖 Nix 格式、Actions、ShellCheck，`ruff` Python 静态检查、`node --check` JS/MJS 语法校验，以及 JSON、TOML、YAML 的解析检查。CI 在配置缓存代理后、构建执行组前运行同一检查。
 
 ## 配置求值
 
@@ -79,13 +79,16 @@ nix run ./infra#ci -- evaluate \
 | `desktop` | 字体匹配和混排、原生 Sway 配置与会话包装器，以及网络规则通知的确认流程 |
 | `configuration-*` | 覆盖 `full`、`laptop2`（真实主机配置求值）、`headless`（含纯无头禁用 Home Manager 校验）、`network-off`、`dns-and-sing-box`、`sway` 六类架构契约与持久化目录属主校验；`configuration-full` 同时构建凭据绑定产物 |
 | `git-backup` | 临时 Git 仓库中的本地备份与远端推送 |
+| `vm-network-dns` | 独立 DNS 与显式代理拓扑（`dnsOnly`、`dnsProxy`）、开发工具 Bubblewrap 沙箱工作流、Docker/Compose 网桥连通、`oranc`/`harmonia` 宿主缓存读取及 gVisor 通知投递 |
 | `vm-network` | 完整 `base.nix`（`sudo-rs`、`io_uring_disabled = 1`、`sops-nix`）与 `lockdown + purposeRouting + tailscale + chronyd`（NTS）下的网络切换、规则下载与确认应用、失败与重启恢复、持续双栈流量、DNS、容器和日志隔离 |
 | `vm-backup` | 完整 `base.nix` 底座下的实际窗口触发、独立仓库、中断和有界关机、重启恢复、陈旧锁恢复、gVisor 通知与补发 |
-| `vm-desktop` | Sway 与 Plasma Wayland 双会话登录、注销、原生 `swaylock`/KScreenLocker 锁屏、钱包、本机 HTTPS 壁纸服务、输入法与显示状态，以及 `sway` 节点的配置内核 `vboxdrv` 模块加载和 Lanzaboote UKI 签名加密启动恢复 |
-| `vm-applications` | Sway 与 Plasma 双会话中的 Firejail 沙箱隔离与启动校验、真实应用中文输入与退出提醒；`sway` 节点按需启用容器服务完成 DevContainer 全流程 |
+| `vm-desktop-sway` | Sway Wayland 会话登录、注销、原生 `swaylock`/`swayidle` 锁屏与空闲抑制、钱包、本机 HTTPS 壁纸服务、输入法与显示状态、配置内核 `vboxdrv` 模块加载及 Lanzaboote UKI 签名加密启动恢复 |
+| `vm-desktop-plasma` | Plasma Wayland 会话登录、注销、原生 KScreenLocker 锁屏、钱包、输入法、剪贴板与会话清理 |
+| `vm-applications-sway` | Sway 会话中的 Firejail 沙箱隔离与启动校验、Rofi 快捷键、真实应用中文输入、退出提醒及完整离线 DevContainer 工作区流程 |
+| `vm-applications-plasma` | Plasma 会话中的 Firejail 沙箱隔离与启动校验、真实应用中文输入、本地工作区与退出提醒 |
 | `vm-vps` | 调用真实 `prepare.py` 产出节点/Worker/订阅材料，验证 BIOS/UEFI 512 MiB 镜像启动、扩容与 swap、Colmena 统一凭据下发与 test/boot/switch、Cloudflare HTTP 回源与双栈防火墙、Docker bridge、跨节点协议转发、多承载出口故障切换、系统 DoT 与 NTS、重启回滚及 Wrangler 沙箱打包 |
 | `vm-files` | 双节点设备证书认证与撤销、HTTPS 登录和会话、WebDAV、加密 SMB、随机访问码输入与描述文件交付、OpenSSL 3 证书导出、临时分享及请求日志 |
-| `e2e` | `vm-network`、`vm-desktop`、`vm-applications`、`vm-backup`、`vm-files`、`vm-vps` 六项 VM 结果的聚合 |
+| `e2e` | 上述九项独立 VM 检查结果的聚合 |
 
 例如，身份脚本的修改先运行：
 
@@ -107,7 +110,7 @@ nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets
 
 ## 完整验收与计时
 
-配置求值通过后，完整项目验收继续执行所选 host 的系统构建、领域检查、OCI 缓存与更新候选集成，以及上述六项 VM 场景。Home Manager 是系统构建的依赖，不单独构建。
+配置求值通过后，完整项目验收继续执行所选 host 的系统构建、领域检查、OCI 缓存与更新候选集成，以及上述九项 VM 场景。Home Manager 是系统构建的依赖，不单独构建。
 
 ```sh
 # 使用上一步为所选 host 生成的清单。
@@ -117,22 +120,25 @@ nix run ./infra#ci -- build --group dependencies --state "$state"
 
 只验证 VPS 时，构建 `checks.x86_64-linux.vps` 和 `checks.x86_64-linux.vm-vps.driver`，再执行 `checks.x86_64-linux.vm-vps`。其 bootstrap 镜像和完整系统都使用 `nixpkgs-remote`；测试通过 SSH 操作真实镜像启动的来宾，覆盖部署、重启和回滚。
 
-OCI 和更新候选集成需要创建临时 Nix store、registry 与 Git 上游，使用与 Actions 相同的封闭 CI 工具集：
+OCI 和更新候选集成需要创建临时 Nix store、registry 与 Git 上游，使用与 Actions 相同的封闭 CI 工具集（通过 `--nixpkgs-input` 选择 `nixpkgs` 或 `nixpkgs-remote`）：
 
 ```sh
 ci_tools=$(nix build --no-link --print-out-paths ./infra#ci-tools)
+env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m tests.integration.cache --nixpkgs-input nixpkgs
 env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
-env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m unittest tests.integration.updates -v
+env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m tests.integration.updates
 ```
 
-本机具备 x86_64 Linux KVM 和所需 Nix system features 时，先准备 VM 环境，再执行测试：
+本机具备 x86_64 Linux KVM 和所需 Nix system features 时，先准备各拆分 VM 的 `.driver` 环境，再控制并发度执行测试（建议传入 `-j 2` 防止多节点 QEMU 套件同时争抢 CPU 与内存）：
 
 ```sh
-nix build --no-link .#checks.x86_64-linux.vm-network.driver \
-  .#checks.x86_64-linux.vm-desktop.driver .#checks.x86_64-linux.vm-applications.driver \
+nix build --no-link .#checks.x86_64-linux.vm-network-dns.driver \
+  .#checks.x86_64-linux.vm-network.driver \
+  .#checks.x86_64-linux.vm-desktop-sway.driver .#checks.x86_64-linux.vm-desktop-plasma.driver \
+  .#checks.x86_64-linux.vm-applications-sway.driver .#checks.x86_64-linux.vm-applications-plasma.driver \
   .#checks.x86_64-linux.vm-backup.driver .#checks.x86_64-linux.vm-files.driver \
   .#checks.x86_64-linux.vm-vps.driver
-nix build --no-link --print-build-logs .#checks.x86_64-linux.e2e
+nix build -j 2 --no-link --print-build-logs .#checks.x86_64-linux.e2e
 ```
 
 `.driver` 包含测试脚本、客体系统和依赖，构建它不会执行测试场景；部分启动磁盘镜像的制作仍需要 KVM。构建 `vm-*` 结果才执行场景；直接构建 `e2e` 也会先准备缺失依赖。已经存在的成功 derivation 可以复用，应区分本轮执行和缓存命中。所有场景都实际运行成功的 VM 阶段耗时，才是完整重新执行的基线。
@@ -151,9 +157,9 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 动态创建的 timer 从调度服务入口控制。异步结果通过对应的操作 ID、消息或状态记录确认，完成记录以原子替换发布。DNS 竞速、备份中断和壁纸下载使用夹具的到达与释放信号：请求进入目标阶段后，再改变网络、停止服务或注销会话。
 
-应用 VM 在 SDDM 登录后的真实 Wayland 会话中运行。两个桌面均验证 Firefox 页面与拼音输入、Kitty，以及 VS Code 编辑器和终端的中文输入。Sway 另外通过快捷键操作 Rofi 并执行完整 DevContainer 工作区；Plasma 使用本地工作区。输入经过 VM 键盘与 Fcitx，不用直接写入控件代替中文输入验证。
+`vm-applications-sway` 与 `vm-applications-plasma` 分别在 SDDM 登录后的对应真实 Wayland 会话中独立运行。两个套件均验证 Firefox 页面与拼音输入、Kitty，以及 VS Code 编辑器和终端的中文输入；`vm-applications-sway` 另外通过快捷键操作 Rofi 并执行完整离线 DevContainer 工作区，`vm-applications-plasma` 使用本地工作区。输入经过 VM 键盘与 Fcitx，不用直接写入控件代替中文输入验证。
 
-每个应用使用独立的 systemd unit，结束时停止启动 unit、GUI 创建的桌面 scope 和测试容器，再执行下一个应用。应用失败完成清理后继续独立场景；桌面初始化或清理失败时，汇总结果注明该桌面未执行的场景及原因，其他桌面继续运行。`application-results.json` 保存整轮结果。
+每个应用使用独立的 systemd unit，结束时停止启动 unit、GUI 创建的桌面 scope 和测试容器，再执行下一个应用。单个应用失败完成清理后继续同会话其余独立场景；会话初始化或清理失败时，汇总结果注明当前会话未执行的场景及原因，并写入该套件自身的 `application-results.json`。
 
 应用制品中的 `*-state.json` 和 `*-result.json` 记录启动、调试连接、窗口、工作区及输入阶段，包含运行版本、会话和进程信息。VS Code 的命令行进程和 GUI 分别跟踪；窗口重开进入容器时以实际 GUI 的生命周期为准。Sway 的 `*-windows.json` 保存窗口及显示后端信息。
 
@@ -161,11 +167,11 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 备份 VM 用一个代表仓库执行完整维护、canary 和恢复；三个仓库仍覆盖独立状态、策略及失败隔离。场景设定时间后验证自动备份的窗口与补跑。进程集成检查负责 Restic 数据和锁的行为，VM 负责 systemd、启动、关机与通知环境。
 
-网络 VM 观察实际流量和服务状态，覆盖激活失败、重启退避和回滚。持续流量记录发送进程、连接、阶段和序号；每次状态切换分别确认发送进展与目标收到的流量。VPS 路径选择使用同一条 TCP 连接，在切换确认后发送新的请求并等待应答。FakeIP 场景通过仅携带地址的 TCP/UDP 验证同 IP 域名的不同出口，并在服务重启、地址族切换和正常系统重启后复用映射。突然断电后的场景验证 Lockdown、策略恢复，以及重新查询 A/AAAA 后的连接与出口；限制与恢复方法见[异常退出后的恢复](network.md#fakeip-与异常退出恢复)。
+网络 VM 拆分为 `vm-network-dns` 与 `vm-network` 两个独立套件，观察实际流量和服务状态，覆盖激活失败、重启退避和回滚。持续流量记录发送进程、连接、阶段和序号；每次状态切换分别确认发送进展与目标收到的流量。VPS 路径选择使用同一条 TCP 连接，在切换确认后发送新的请求并等待应答。FakeIP 场景通过仅携带地址的 TCP/UDP 验证同 IP 域名的不同出口，并在服务重启、地址族切换和正常系统重启后复用映射。突然断电后的场景验证 Lockdown、策略恢复，以及重新查询 A/AAAA 后的连接与出口；限制与恢复方法见[异常退出后的恢复](network.md#fakeip-与异常退出恢复)。
 
-开发工具的隔离策略与开发环境共用。网络 VM 运行 Actionlint、DNS 解析与采集、代理连接和 oranc 发布；VPS VM 运行 Wrangler 的本地 Worker，验证这些工具在既定权限内完成正常工作。
+开发工具的隔离策略与开发环境共用。`vm-network-dns` 运行 Actionlint、DNS 解析与采集、代理连接和 oranc 发布；`vm-vps` 运行 Wrangler 的本地 Worker，验证这些工具在既定权限内完成正常工作。
 
-字体匹配与中西文度量由 `desktop` 检查验证；`vm-desktop` 保存真实 Kitty 窗口的截图，供人工核对网格、连字和 emoji 显示。钱包存取在登录、重新登录和重启后验证。物理显示器上的清晰度和缩放需在设备上确认。
+字体匹配与中西文度量由 `desktop` 检查验证；`vm-desktop-sway` 与 `vm-desktop-plasma` 保存真实 Kitty 窗口的截图，供人工核对网格、连字和 emoji 显示。钱包存取在登录、重新登录和重启后验证。物理显示器上的清晰度和缩放需在设备上确认。
 
 GUI 场景共用[公共桌面驱动辅助代码](../infra/testing/gui.py)与 [Playwright CDP 辅助代码](../infra/testing/vscode_cdp.py)。交互期间使用桌面原生的闲置控制，测试自动锁屏时恢复生产调度。中文输入先确认窗口、控件焦点和 Fcitx 的拼音激活状态，再通过 VM 键盘输入。Qt、网页和 Electron 控件报告预编辑与提交状态；终端以实际读取到的内容确认提交。收到预期中文后，驱动才关闭输入法并继续保存或执行命令。登录和解锁等待当前 greeter 的密码焦点或锁屏程序的就绪信号。
 
@@ -177,12 +183,12 @@ GUI 场景共用[公共桌面驱动辅助代码](../infra/testing/gui.py)与 [Pl
 nix build --no-link --print-build-logs --impure --expr '
   let
     project = builtins.getFlake ("git+file://" + toString ./.);
-    test = project.checks.x86_64-linux.vm-applications;
+    test = project.checks.x86_64-linux.vm-applications-sway;
   in import ./tests/vm/cpu-pressure.nix { inherit test; pkgs = test.config.hostPkgs; }
 '
 ```
 
-将 `vm-applications` 换成所需场景。测试和负载进程共用至多四个 CPU，每个 CPU 配置一半时间的竞争负载，测试的总期限相应延长。输出中的 `cpu-pressure.json` 记录实际 CPU 集合、耗时和退出状态。普通执行和竞争执行分别保留结果；再次验证时确认本轮实际启动了 VM。
+将 `vm-applications-sway` 换成所需场景。测试和负载进程共用至多四个 CPU，每个 CPU 配置一半时间的竞争负载，测试的总期限相应延长。输出中的 `cpu-pressure.json` 记录实际 CPU 集合、耗时和退出状态。普通执行和竞争执行分别保留结果；再次验证时确认本轮实际启动了 VM。
 
 原生 VM 驱动将日志和截图写入测试输出，CI 将这些证据收入[诊断制品](ci.md)。本地无 KVM 时可通过 `nix run github:hellodword/agents-misc#vm-test-submit` 将本地求值的测试 derivation 提交至已就绪的远端执行器。
 

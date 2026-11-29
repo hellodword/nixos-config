@@ -110,11 +110,11 @@ Waybar 标题右侧的眼睛按钮可在演示时阻止空闲锁屏，初始关�
 
 Waybar 的有线和 Wi-Fi 分别显示，悬浮信息包含接口名、IP、网关和即时流量；Wi-Fi 另显示 SSID 与信号。Tailscale 悬浮显示本机连接状态及 Tailnet 地址。本地时钟悬浮显示日期和月历，UTC、美西与中国时钟悬浮分别显示对应时区的星期、日期与时间。电池显示充放电状态、剩余时间和功率；内存、磁盘、音频、亮度及温度也提供对应详情。
 
-`Failed 0/0` 表示上次采样时系统和用户均无失败单元，采样间隔一分钟；`?` 表示尚无结果，悬浮可查看系统和用户的失败单元名称。电量降至 60% 和 50% 时分别提醒，恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
+`Failed 0/0` 表示上次采样时系统和用户均无失败单元：`desktop-health.timer` 在登录满 30 秒及每次执行结束后每隔一分钟采样并原子写入 `${XDG_RUNTIME_DIR}/desktop-health.json`，Waybar 每 10 秒读取该快照（首次采样完成前显示 `?`），悬浮可查看系统和用户的失败单元名称。电量降至 60% 和 50% 时分别提醒，恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
 
 显示器调整、Wi-Fi 和输入法偏好保存在[本机入口](local-state.md)。Plasma Wayland 的输入法在系统设置的“虚拟键盘”中选择；Sway 登录时自动启动 Fcitx。输入法主题可在 Fcitx 配置工具中选择。
 
-`firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`，`firefox-origin` 读取 `origin`；显式 `--profile` 或 `-P` 使用指定资料。默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey；`origin` 保持独立。Firefox 与 Chrome 的 DNS 走系统分流。VS Code 既支持声明式扩展也支持界面安装，扩展数据与编辑器运行状态持久化。
+`firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`，`firefox-origin` 读取 `origin`，受管的 `direct` 资料位于 `~/.config/mozilla/firefox/direct`（显式 `--profile` 或 `-P` 使用指定资料）：默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey；`origin` 保持空白独立配置且与默认 `firefox`、`google-chrome` 一样走系统透明分流与 DNS；启用 Lockdown 时提供的 `firefox-direct`（`-P direct`，共享基础隐私偏好）与 `google-chrome-direct`（独立 `~/.config/google-chrome-direct` 与 `~/.cache/google-chrome-direct`）则在保持各自 Firejail 沙箱的前提下经 `network-exclude` 直接走物理网络与排除环境 DNS。VS Code 既支持声明式扩展也支持界面安装，扩展数据与编辑器运行状态持久化。
 
 Sway 下的 VS Code 和 Bitwarden Desktop 通过共享包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以 XWayland 模式运行（`unset NIXOS_OZONE_WL` 并注入 `--ozone-platform=x11`），同时显式设置 `GTK_IM_MODULE=fcitx` 与 `GTK_IM_MODULE_FILE=/run/current-system/sw/etc/gtk-3.0/immodules.cache`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 XWayland 的 Electron 进程必须附带上述 GTK3 模块配置才能在普通环境与 Firejail 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden 搜索框）。
 

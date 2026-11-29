@@ -67,12 +67,12 @@ sudo journalctl -u site-backup-b2-backup -u site-backup-b2-check --since today
 
 | 操作 | 共享默认安排 |
 | --- | --- |
-| `backup` | `Asia/Shanghai` 每天 `10:10–12:00`、`21:10–23:00` 各窗口成功一次；允许电池供电 |
+| `backup` | 默认按 `Asia/Shanghai`（可由 `schedule.timeZone` 按目标覆盖）每天 `10:10–12:00`、`21:10–23:00` 各窗口成功一次；允许电池供电 |
 | `check` | 晚间窗口接交流电且本窗口备份已成功后，默认每 7 天读取 `1/12` 数据分片并推进分片号 |
 | `restore-test` | 晚间窗口接交流电时，默认每 7 天恢复最新快照的 canary 文件并比对 SHA-256 |
 | `maintenance` | 晚间窗口接交流电时，默认每 30 天执行（手动入口先做新备份）`forget --prune` 及回收后的完整性 `check` |
 
-窗口计算固定使用 `Asia/Shanghai`，与主机显示时区无关。每目标由单一自动 timer 每 15 分钟在窗口内评估本地记录：先补齐当前窗口备份，再按最久未尝试顺序挑选到期重任务（`check`、`restore-test`、`maintenance`）。维护保留策略按 `--host <主机名> --tag site:<主机名> --group-by host,tags` 保留 `7 daily / 5 weekly / 12 monthly / 75 yearly` 快照（仓库内无标签历史快照独立保留；可用 `retention-plan` 预览）。
+窗口计算使用各目标声明的 `schedule.timeZone`（默认 `Asia/Shanghai`），与主机显示时区无关。每目标由单一自动 timer 每 15 分钟在窗口内评估本地记录：先补齐当前窗口备份，再按最久未尝试顺序挑选到期重任务（`check`、`restore-test`、`maintenance`）。维护保留策略按 `--host <主机名> --tag site:<主机名> --group-by host,tags` 保留 `7 daily / 5 weekly / 12 monthly / 75 yearly` 快照（仓库内无标签历史快照独立保留；可用 `retention-plan` 预览）。
 
 `site.backup.targets.<名称>` 支持按仓库覆盖以下策略字段：
 

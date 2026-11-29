@@ -19,7 +19,7 @@ curl -fsS http://172.17.0.1:37516/nix-cache-info
 
 ### 开发容器及其他 Nix 客户端
 
-宿主 `devc` 对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并读取内嵌的 `devcontainers.nix.cache-layout` Label，按契约挂载宿主持久化的 `~/.local/state/devcontainers/cache/<id>`（其中 `nix` 对应容器内 `/var/cache/devcontainer-nix`，挂载即启用跨容器共享 `file://` 缓存，可写时注册构建后异步发布钩子），同时从宿主 NixOS 配置提取网桥端点显式传入 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`，保持公钥验签）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`，容器校验 `/nix-cache-info` 后启用 `trusted=1`）。容器仅对显式传入的宿主端点启用对应缓存，Nix 按优先级依次复用镜像层、跨容器共享 `file://` 缓存、宿主 `harmonia`（`172.17.0.1:37516`）与 `oranc`（`172.17.0.1:37515`）。其他通用 Nix 客户端在仓库根目录通过 [scripts/nix-cache.sh](../scripts/nix-cache.sh)（委托 [infra/scripts/nix-cache.sh](../infra/scripts/nix-cache.sh)）查看或安装持久配置：
+宿主 `devc` 对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并读取内嵌的 `devcontainers.nix.cache-layout` Label，按契约挂载宿主持久化的 `~/.local/state/devcontainers/cache/<id>`（其中 `nix` 对应容器内 `/var/cache/devcontainer-nix`，挂载即启用跨容器共享 `file://` 缓存，可写时注册同步无锁原子发布的构建后钩子），同时从宿主 NixOS 配置提取网桥端点显式传入 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`，保持公钥验签）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`，容器校验 `/nix-cache-info` 后启用 `trusted=1`）。容器仅对显式传入的宿主端点启用对应缓存，Nix 按优先级依次复用镜像层、跨容器共享 `file://` 缓存、宿主 `harmonia`（`172.17.0.1:37516`）与 `oranc`（`172.17.0.1:37515`）。其他通用 Nix 客户端在仓库根目录通过 [scripts/nix-cache.sh](../scripts/nix-cache.sh)（委托 [infra/scripts/nix-cache.sh](../infra/scripts/nix-cache.sh)）查看或安装持久配置：
 
 ```sh
 bash scripts/nix-cache.sh print
