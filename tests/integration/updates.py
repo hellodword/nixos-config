@@ -53,7 +53,7 @@ class UpdateCandidate(unittest.TestCase):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
 
-                def git(*arguments):
+                def git(*arguments, root=root):
                     return subprocess.check_output(["git", *arguments], cwd=root, text=True).strip()
 
                 git("init", "--quiet", "--initial-branch=master")

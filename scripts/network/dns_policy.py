@@ -249,7 +249,7 @@ def render_dnsdist(config, model, plan, ipv4_only=False):
         lines.extend([f"addAction(selected, {action})", "end"])
 
     for rule, provenance in zip(model["route"]["rules"], model["summary"]["rules"]):
-        decision(lambda: selector(rule), rule, provenance["rule"])
+        decision(lambda rule=rule: selector(rule), rule, provenance["rule"])
     decision("AllRule()", {"outbound": model["route"]["final"]}, model["summary"]["final_source"])
     return "\n".join(lines) + "\n"
 

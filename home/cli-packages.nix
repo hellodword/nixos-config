@@ -7,7 +7,7 @@
 let
   gitSigning = pkgs.writeShellApplication {
     name = "git-signing";
-    runtimeInputs = [ pkgs.gitMinimal ];
+    runtimeInputs = [ pkgs.git ];
     text = ''
       git config --get user.signingkey >/dev/null
       git config commit.gpgsign true
@@ -18,7 +18,7 @@ let
     name = "git-backup";
     runtimeInputs = with pkgs; [
       coreutils
-      gitMinimal
+      git
     ];
     text = ''
       usage() {
@@ -88,10 +88,6 @@ in
   home.packages =
     (with pkgs; [
       screen
-      bat
-      zoxide
-      starship
-      gnupg
       fzf
       fd
       ripgrep

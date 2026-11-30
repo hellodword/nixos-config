@@ -33,6 +33,7 @@ else
     inherit (host) pkgs;
     fixture = flake.inputs.nixpkgs.lib.nixosSystem {
       modules = [
+        { nixpkgs.hostPlatform = lib.mkDefault system; }
         ../modules
         ../tests/fixtures/laptop.nix
       ];

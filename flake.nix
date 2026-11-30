@@ -61,7 +61,6 @@
     };
     reproducible-violentmonkey = {
       url = "github:hellodword/reproducible-violentmonkey";
-      inputs.nixpkgs.follows = "nixpkgs";
     };
     nix-index-database = {
       url = "github:nix-community/nix-index-database";
@@ -74,7 +73,7 @@
     };
   };
   outputs =
-    { self, nixpkgs, ... }@inputs:
+    { nixpkgs, ... }@inputs:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
@@ -102,13 +101,9 @@
         host = ./hosts/laptop2;
         userName = "ubuntu";
       };
-      nixosModules.default = import ./modules;
-      nixosModules.vps = import ./profiles/vps;
       colmenaHive = inputs.colmena.lib.makeHive vps.hive;
       vpsBootstrap = builtins.mapAttrs (_: node: node.config.system.build.image) vps.bootstrap;
-      packages.${system} = import ./nix/packages.nix {
-        inherit pkgs inputs system;
-      };
+      packages.${system} = import ./nix/packages.nix { inherit inputs system; };
       devShells.${system} = import ./nix/dev-shells.nix { inherit inputs system; };
       checks.${system} = import ./nix/checks.nix {
         inherit pkgs inputs;

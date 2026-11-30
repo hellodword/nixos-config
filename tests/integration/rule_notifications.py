@@ -1,4 +1,3 @@
-# ruff: noqa: F722, F821
 """Drive the rule-update dialog through the desktop notification D-Bus protocol."""
 import asyncio
 import json
@@ -19,16 +18,16 @@ class Notifications(ServiceInterface):
         self.count = 0
 
     @method()
-    def GetCapabilities(self) -> 'as':
+    def GetCapabilities(self) -> 'as':  # noqa: F722
         return ["actions", "body"]
 
     @method()
-    def GetServerInformation(self) -> 'ssss':
+    def GetServerInformation(self) -> 'ssss':  # noqa: F821
         return ["fixture", "project", "1", "1.2"]
 
     @method()
-    def Notify(self, app: 's', replaces: 'u', icon: 's', summary: 's', body: 's',
-               actions: 'as', hints: 'a{sv}', timeout: 'i') -> 'u':
+    def Notify(self, app: 's', replaces: 'u', icon: 's', summary: 's', body: 's',  # noqa: F821
+               actions: 'as', hints: 'a{sv}', timeout: 'i') -> 'u':  # noqa: F722, F821
         self.count += 1
         identity = self.count
         if "default" in actions:
@@ -36,15 +35,15 @@ class Notifications(ServiceInterface):
         return identity
 
     @method()
-    def CloseNotification(self, identity: 'u'):
+    def CloseNotification(self, identity: 'u'):  # noqa: F821
         self.NotificationClosed(identity, 3)
 
     @signal()
-    def ActionInvoked(self, identity: 'u', action: 's') -> 'us':
+    def ActionInvoked(self, identity: 'u', action: 's') -> 'us':  # noqa: F821
         return [identity, action]
 
     @signal()
-    def NotificationClosed(self, identity: 'u', reason: 'u') -> 'uu':
+    def NotificationClosed(self, identity: 'u', reason: 'u') -> 'uu':  # noqa: F821
         return [identity, reason]
 
 

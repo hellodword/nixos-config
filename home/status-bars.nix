@@ -12,10 +12,7 @@ let
       sway.enable = false;
     };
   sans = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.sansSerif;
-  tools = import ../nix/desktop-tools.nix {
-    inherit pkgs;
-    rofi = config.programs.rofi.finalPackage;
-  };
+  tailscaleTool = (import ../nix/desktop-tools.nix { inherit pkgs; }).tailscale;
   localTimeZone = lib.optionalAttrs (nixosConfig.time.timeZone != null) {
     timezone = nixosConfig.time.timeZone;
   };
@@ -106,7 +103,7 @@ in
           tooltip-format-disabled = "Wi-Fi disabled\nInterface: {ifname}";
         };
         "custom/tailscale" = {
-          exec = "${tools.tailscale}/bin/desktop-tailscale";
+          exec = "${tailscaleTool}/bin/desktop-tailscale";
           return-type = "json";
           interval = 10;
         };

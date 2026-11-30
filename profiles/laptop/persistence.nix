@@ -111,6 +111,7 @@ in
         group = "sing-box";
         mode = "0700";
       }
+      # Persistent state directory required by external agents-misc vm-test-nix-executor.
       "/var/lib/vm-test-nix-executor"
     ]
     ++ lib.concatLists (

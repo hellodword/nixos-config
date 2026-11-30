@@ -22,10 +22,10 @@ from urllib.request import Request, urlopen
 from tests.support import ROOT
 
 sys.path.insert(0, str(ROOT / "infra/ci"))
-import build  # noqa: E402
-import cache  # noqa: E402
-import evaluate  # noqa: E402
-import report  # noqa: E402
+import build
+import cache
+import evaluate
+import report
 
 run_build, valid_paths = build.run_build, build.valid_paths
 read_records, render = report.read_records, report.render

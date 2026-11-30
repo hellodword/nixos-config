@@ -1,4 +1,8 @@
-{ pkgs, rofi }:
+{
+  pkgs,
+  rofi ? null,
+  sway ? import ./sway.nix { inherit pkgs; },
+}:
 {
   copy = pkgs.writeShellApplication {
     name = "desktop-copy";
@@ -29,7 +33,7 @@
     text = ''
       exec python3 ${../scripts/desktop/power.py} \
         --rofi ${rofi}/bin/rofi --systemctl ${pkgs.systemd}/bin/systemctl \
-        --swaymsg ${pkgs.sway}/bin/swaymsg \
+        --swaymsg ${sway}/bin/swaymsg \
         --busctl ${pkgs.systemd}/bin/busctl "$@"
     '';
   };

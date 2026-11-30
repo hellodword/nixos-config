@@ -8,6 +8,7 @@ let
         "nix"
         "sh"
         "py"
+        "go"
         "toml"
         "json"
         "yml"
@@ -24,6 +25,7 @@ pkgs.runCommand "source-lint"
       actionlint
       shellcheck
       nixfmt
+      go
       ruff
       nodejs
       (python3.withPackages (p: [ p.pyyaml ]))
@@ -34,7 +36,8 @@ pkgs.runCommand "source-lint"
     actionlint .github/workflows/*.yml
     find . -type f -name '*.nix' -print0 | xargs -0 nixfmt --check
     find . -type f -name '*.sh' -print0 | xargs -0 shellcheck --shell=bash
-    ruff check --no-cache --select E4,E7,E9,F .
+    test -z "$(gofmt -l scripts/network/route-regex)"
+    ruff check --no-cache --select E4,E7,E9,F,B023,RUF100 .
     find . -type f \( -name '*.js' -o -name '*.mjs' \) -print0 | xargs -0 -r -n1 node --check
     python3 - <<'PY'
     import json

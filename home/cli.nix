@@ -87,14 +87,6 @@ in
         nix-prefetch-patch() {
           nix build --no-link --expr "(import ${pkgs.path} { system = \"${hostSystem}\"; }).fetchpatch { url = \"$1\"; hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"; }"
         }
-        nix-outpath() {
-          nix eval --raw --expr "${nixpkgsExpr}.$1.outPath"
-          printf '\n'
-        }
-        nix-meta() {
-          nix eval --json --expr "removeAttrs ${nixpkgsExpr}.$1.meta [ \"platforms\" \"badPlatforms\" ]" \
-            | ${pkgs.jq}/bin/jq 'if .position then .position |= (sub("^/nix/store/[^/]+/"; "https://github.com/NixOS/nixpkgs/blob/nixos-unstable/") | sub(":(?<line>[0-9]+)$"; "#L\(.line)")) else . end'
-        }
         bw-unlock() {
           local session
           session="$(bw unlock --raw)" || return "$?"

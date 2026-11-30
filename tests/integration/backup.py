@@ -464,7 +464,7 @@ class RepositoryTest(unittest.TestCase):
                 historic_id = next(json.loads(line)["snapshot_id"] for line in historical.stdout.splitlines() if json.loads(line).get("message_type") == "summary")
                 state = root / f"state-{index}"
                 args = ["--policy", str(policy), "--source", str(source), "--state", str(state), "--restic", binary]
-                def run(operation, override=None, success=True):
+                def run(operation, override=None, success=True, args=args, current=current, state=state):
                     result = subprocess.run([sys.executable, str(script), operation, *args], env=override or current, capture_output=True)
                     self.assertEqual(result.returncode, 0 if success else 1, result.stderr.decode() + ((state / "last-command.log").read_text() if (state / "last-command.log").exists() else ""))
                     return result

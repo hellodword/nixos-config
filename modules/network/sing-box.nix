@@ -148,15 +148,8 @@ in
           "@setuid"
           "capset"
         ];
-        NoNewPrivileges = true;
-        ProtectSystem = "strict";
-        ProtectHome = true;
-        PrivateTmp = true;
-        ProtectKernelModules = true;
         # Official mullvad-exclude writes its dedicated cgroup before exec.
         ProtectControlGroups = !cfg.lockdown.enable;
-        RestrictSUIDSGID = true;
-        LockPersonality = true;
         RestrictAddressFamilies = [
           "AF_UNIX"
           "AF_INET"

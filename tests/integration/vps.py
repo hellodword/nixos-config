@@ -221,7 +221,7 @@ class InventoryProtocol(unittest.TestCase):
                 try:
                     for winner in range(len(resolvers)):
                         name = f"winner-{winner}.race.test"
-                        reply = race(name, lambda: query(name), winner, cached=True)
+                        reply = race(name, lambda name=name: query(name), winner, cached=True)
                         self.assertEqual(reply.answer[0][0].to_text(), resolvers[winner].ipv4)
                     self.assertEqual(race("nx.race.test", lambda: query("nx.race.test")).rcode(), 3)
                     nodata = race("nodata.race.test", lambda: query("nodata.race.test"))

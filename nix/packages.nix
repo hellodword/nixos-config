@@ -1,7 +1,6 @@
 {
-  pkgs,
   inputs,
-  system ? pkgs.stdenv.hostPlatform.system,
+  system,
 }:
 let
   remote = inputs.nixpkgs-remote.legacyPackages.${system};

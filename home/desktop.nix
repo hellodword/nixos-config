@@ -17,9 +17,11 @@ let
   sans = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.sansSerif;
   mono = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.monospace;
   fcitxThemes = inputs.catppuccin-fcitx5 + /src;
+  swayPackage = import ../nix/sway.nix { inherit pkgs; };
   tools = import ../nix/desktop-tools.nix {
     inherit pkgs;
     rofi = config.programs.rofi.finalPackage;
+    sway = swayPackage;
   };
   notificationActivation = pkgs.writeShellScript "activate-session-notifications" ''
     set -eu
@@ -86,7 +88,7 @@ let
       bindsym $mod+Shift+d exec ${config.programs.rofi.finalPackage}/bin/rofi -show run
       bindsym $mod+p exec ${pkgs.systemd}/bin/systemctl --user start wdisplays.service
       bindsym $mod+Shift+p exec ${tools.power}/bin/desktop-power
-      bindsym $mod+Shift+e exec ${pkgs.sway}/bin/swaynag -t warning -m 'End this session?' -B 'Log out' '${pkgs.sway}/bin/swaymsg exit'
+      bindsym $mod+Shift+e exec ${swayPackage}/bin/swaynag -t warning -m 'End this session?' -B 'Log out' '${swayPackage}/bin/swaymsg exit'
       bindsym $mod+semicolon exec ${tools.lock}/bin/desktop-lock
       bindsym $mod+Shift+q kill
       bindsym $mod+f fullscreen toggle

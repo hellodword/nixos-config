@@ -43,10 +43,7 @@ let
     };
 in
 {
-  inherit
-    apprise
-    python
-    ;
+  inherit python;
   apiImage = image "site-apprise" 64110 bootstrap [
     "PYTHONDONTWRITEBYTECODE=1"
     "REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt"

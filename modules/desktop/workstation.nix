@@ -7,6 +7,7 @@
 }:
 let
   cfg = config.site.desktop;
+  swayPackage = import ../../nix/sway.nix { inherit pkgs; };
   networkRulesEnabled =
     (config.site.network.dns.enable or false) || (config.site.network.singBox.enable or false);
   locker = import ../../nix/desktop-lock.nix { inherit pkgs; };
@@ -121,7 +122,7 @@ in
     services.displayManager.defaultSession = if cfg.sway.enable then "sway" else "plasma";
     programs.sway = {
       enable = cfg.sway.enable;
-      package = import ../../nix/sway.nix { inherit pkgs; };
+      package = swayPackage;
       wrapperFeatures.gtk = true;
       extraOptions = [
         "--config"
@@ -306,7 +307,7 @@ in
         after = [ "graphical-session.target" ];
         unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=sway:X-Sway";
         serviceConfig = {
-          ExecStart = "${pkgs.sway}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
+          ExecStart = "${swayPackage}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
           ExecStopPost = "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target";
         };
       };
@@ -339,19 +340,23 @@ in
       font=${builtins.head config.fonts.fontconfig.defaultFonts.sansSerif},10,-1,5,50,0,0,0,0,0
       fixed=${builtins.head config.fonts.fontconfig.defaultFonts.monospace},11,-1,5,50,0,0,0,0,0
     '';
-    environment.systemPackages = with pkgs; [
-      waybar
-      mako
-      pavucontrol
-      libnotify
-      wl-clipboard
-      brightnessctl
-      kdePackages.kwallet
-      kdePackages.kwalletmanager
-      kdePackages.dolphin
-      kdePackages.okular
-      kdePackages.breeze-icons
-      adwaita-icon-theme
-    ];
+    environment.systemPackages =
+      with pkgs;
+      [
+        pavucontrol
+        libnotify
+        wl-clipboard
+        brightnessctl
+        kdePackages.kwallet
+        kdePackages.kwalletmanager
+        kdePackages.dolphin
+        kdePackages.okular
+        kdePackages.breeze-icons
+        adwaita-icon-theme
+      ]
+      ++ lib.optionals cfg.sway.enable [
+        waybar
+        mako
+      ];
   };
 }

@@ -100,11 +100,6 @@ let
             fallback = true;
             connect-timeout = 5;
           };
-          proxyFragment = ''
-            extra-substituters = ${builtins.concatStringsSep " " uris}
-            fallback = true
-            connect-timeout = 3
-          '';
         in
         {
           inherit
@@ -112,7 +107,6 @@ let
             uri
             uris
             settings
-            proxyFragment
             ;
           text = renderClientFragment {
             inherit substituters;

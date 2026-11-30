@@ -11,6 +11,7 @@ let
   remote = scope == "remote";
   pkgs = flake.inputs.${if remote then "nixpkgs-remote" else "nixpkgs"}.legacyPackages.${system};
   inherit (pkgs) lib;
+  # Import directly so `.update` can be evaluated without forcing `flake`.
   inherit (import ../infra/nix/ci.nix) mkManifest;
   checks = flake.checks.${system};
   laptopVMGroups = [

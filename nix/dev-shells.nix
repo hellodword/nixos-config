@@ -6,12 +6,16 @@ let
       laptop = scope == "laptop";
       pkgs = inputs.${if laptop then "nixpkgs" else "nixpkgs-remote"}.legacyPackages.${system};
       tools = import ./dev-tools.nix { inherit inputs pkgs system; };
-      python = pkgs.python3.withPackages (p: [
-        p.cryptography
-        p.pyyaml
-        p.dnspython
-        p.h2
-      ]);
+      python = pkgs.python3.withPackages (
+        p:
+        [
+          p.cryptography
+          p.pyyaml
+          p.dnspython
+          p.h2
+        ]
+        ++ pkgs.lib.optional laptop p.apprise
+      );
     in
     pkgs.mkShell {
       shellHook = ''
@@ -47,9 +51,9 @@ let
           shellcheck
           curl
           bubblewrap
+          wireguard-tools
           tools.sing-box
           tools.actionlint
-          tools.oranc
           vim
         ]
         ++ lib.optionals laptop [
@@ -59,15 +63,15 @@ let
           restic
           mkpasswd
           distribution
+          tools.oranc
           tools.dnsdist
           tools.dnsproxy
           tools.dns-collector
         ]
         ++ lib.optionals (!laptop) [
           netcat-openbsd
-          wireguard-tools
           openvpn
-          (import ./wrangler.nix { inherit pkgs; })
+          inputs.self.packages.${system}.wrangler
           inputs.colmena.packages.${system}.default
         ];
     };
