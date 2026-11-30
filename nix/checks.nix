@@ -101,6 +101,7 @@ rec {
       ]
       [
         python
+        pkgs.curl
         pkgs.hujsonfmt
         pkgs.sing-box
         (import ./route-regex.nix { inherit pkgs; })

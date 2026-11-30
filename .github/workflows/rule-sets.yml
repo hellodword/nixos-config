@@ -1,0 +1,63 @@
+name: Check remote rule sets
+
+on:
+  schedule:
+    - cron: '17 7 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rule-sets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Verify remote rule-set availability and native compilation
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          state="$(mktemp -d "${RUNNER_TEMP}/rule-sets.XXXXXX")"
+          finish() {
+            if [[ -s "$state/summary.md" ]]; then
+              cat "$state/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            rm -rf -- "$state"
+          }
+          trap finish EXIT
+          cat > "$state/nix.conf" <<'CONFIG'
+          experimental-features = nix-command flakes
+          sandbox = false
+          accept-flake-config = false
+          max-jobs = 1
+          cores = 0
+          fallback = true
+          max-substitution-jobs = 4
+          http-connections = 8
+          substituters = https://cache.nixos.org https://nix-community.cachix.org https://cache.numtide.com
+          trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+          require-sigs = true
+          CONFIG
+          cat > "$state/gitconfig" <<'GITCONFIG'
+          [safe]
+            directory = /workspace
+            directory = *
+          GITCONFIG
+          touch "$state/summary.md"
+          NIX_IMAGE="docker.io/nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f" \
+          NIX_CI_STATE="$state" \
+          NIX_USER_CONF_FILES=/ci/nix.conf \
+          NIX_CONFIG="$(printf 'experimental-features = nix-command flakes\naccess-tokens = github.com=%s\n' "$GITHUB_TOKEN")" \
+            bash ./infra/ci/container.sh --rm \
+              --volume "$PWD:/workspace:ro" \
+              --volume "$state:/ci" \
+              --env GITHUB_STEP_SUMMARY=/ci/summary.md \
+              -- nix shell --no-update-lock-file --impure \
+                --expr '(builtins.getFlake "git+file:///workspace").inputs.nixpkgs.legacyPackages.x86_64-linux.python3' \
+                --command python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs

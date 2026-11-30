@@ -155,3 +155,96 @@ class NetworkConfiguration(unittest.TestCase):
         self.assertEqual(tunneled_plan["aliases"], {"cn": "cn", "global": "global"})
         self.assertEqual({t["outbound"] for t in tunneled_plan["transports"]}, {"proxy"})
         self.assertEqual(len(tunneled_plan["transports"]), 2)
+
+    def test_remote_rule_set_checker_validates_compilation_and_reports_broken_sources(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        checker = load_script("network/check_rule_sets.py")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_json = json.dumps(
+                {
+                    "version": 3,
+                    "rules": [{"domain_suffix": ["example.com"], "domain_regex": ["^api-[0-9]+\\.example\\.com$"]}],
+                }
+            ).encode()
+            src_file = root / "sample.json"
+            srs_file = root / "sample.srs"
+            src_file.write_bytes(source_json)
+            subprocess.run(["sing-box", "rule-set", "compile", str(src_file), "--output", str(srs_file)], check=True)
+            payloads = {
+                "/domain.srs": (200, srs_file.read_bytes()),
+                "/domain.json": (200, source_json),
+                "/domain.list": (200, b"# sample\nDOMAIN-SUFFIX,example.com\n"),
+                "/ip.list": (200, b"IP-CIDR,198.51.100.0/24\n"),
+                "/corrupt.srs": (200, b"not-a-valid-srs-binary"),
+                "/html.list": (200, b"<!doctype html><html><body>not a rule list</body></html>"),
+            }
+
+            class Handler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    code, body = payloads.get(self.path, (404, b"Not Found"))
+                    self.send_response(code)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                valid_catalog = {
+                    "rule_set_defaults": {"type": "remote", "format": "binary"},
+                    "rules": [
+                        {"scope": "domain", "rule_set": ["bin-set", "src-set"], "action": "route", "outbound": "proxy"},
+                        {"scope": "connection", "rule_set": ["ip-set"], "action": "route", "outbound": "direct"},
+                    ],
+                    "rule_sets": {
+                        "bin-set": {
+                            "url": f"{base}/domain.srs",
+                            "shadowrocket": [f"RULE-SET,{base}/domain.list"],
+                        },
+                        "src-set": {
+                            "url": f"{base}/domain.json",
+                            "format": "source",
+                            "shadowrocket": [f"RULE-SET,{base}/domain.list"],
+                        },
+                        "ip-set": {
+                            "url": f"{base}/domain.srs",
+                            "shadowrocket": [f"RULE-SET,{base}/ip.list"],
+                        },
+                    },
+                }
+                passed = checker.check_catalog(valid_catalog, timeout=10)
+                self.assertEqual(passed["failures"], [])
+                self.assertEqual(passed["checked_targets"], 6)
+
+                broken_catalog = {
+                    "rule_set_defaults": {"type": "remote", "format": "binary"},
+                    "rules": [
+                        {"scope": "domain", "rule_set": ["missing-set", "corrupt-set"], "action": "reject"},
+                    ],
+                    "rule_sets": {
+                        "missing-set": {
+                            "url": f"{base}/missing.srs",
+                            "shadowrocket": [f"RULE-SET,{base}/html.list"],
+                        },
+                        "corrupt-set": {
+                            "url": f"{base}/corrupt.srs",
+                            "shadowrocket": [],
+                        },
+                    },
+                }
+                failed = checker.check_catalog(broken_catalog, timeout=10)
+                by_pair = {(item["tag"], item["client"]): item["error"] for item in failed["failures"]}
+                self.assertIn("404", by_pair[("missing-set", "sing-box")])
+                self.assertIn("HTML", by_pair[("missing-set", "shadowrocket")])
+                self.assertIn("decompile failed", by_pair[("corrupt-set", "sing-box")])
+            finally:
+                server.shutdown()
+                server.server_close()

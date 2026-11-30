@@ -52,3 +52,4 @@ jobs:
             if [[ "${{ matrix.scope }}" == remote ]]; then nixpkgs_input=nixpkgs-remote; else nixpkgs_input=nixpkgs; fi
             python3 -sE -m tests.integration.cache --nixpkgs-input "$nixpkgs_input"
             python3 -sE -m tests.integration.updates
+            python3 -sE -m tests.integration.rule_sets --nixpkgs-input "$nixpkgs_input"
