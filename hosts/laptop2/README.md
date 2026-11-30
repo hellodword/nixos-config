@@ -58,12 +58,18 @@ sudo mount --bind /mnt/persist/etc/secureboot /mnt/etc/secureboot
 # sudo nix shell nixpkgs#sbctl -c sbctl create-keys -e /mnt/persist/etc/secureboot/keys -d /mnt/persist/etc/secureboot/GUID
 ```
 
-若需从 Restic 仓库恢复持久资料，先恢复到独立空目录审阅，再按属主与权限拷入 `/mnt/persist`（覆盖 `/persist/etc/ssh`、`/persist/var/lib/tailscale`、`/persist/home/ubuntu/.gnupg`、KWallet、Fcitx5、Firefox/Bitwarden 等核心路径，详见 [备份恢复演练](../../docs/backup.md#独立恢复演练)）：
+若需从 Restic 对象存储仓库（`b2`、`r2` 或 `scaleway`）恢复持久资料，先加载对应仓库的 S3 访问密钥环境文件（含 `AWS_ACCESS_KEY_ID`、`AWS_SECRET_ACCESS_KEY` 等，格式与 `backup.sops.yaml` 的 `environment` 一致）并恢复到独立空目录审阅，再按属主与权限拷入 `/mnt/persist`（覆盖 `/persist/etc/ssh`、`/persist/var/lib/tailscale`、`/persist/home/ubuntu/.gnupg`、KWallet、Fcitx5、Firefox/Bitwarden 等核心路径，详见 [备份恢复演练](../../docs/backup.md#独立恢复演练)）：
 
 ```sh
 sudo mkdir -m 0700 /tmp/restic-restore
-sudo env RESTIC_REPOSITORY_FILE=/path/to/repo-url RESTIC_PASSWORD_FILE=/path/to/password \
+sudo bash -c '
+  set -euo pipefail
+  set -a
+  . /path/to/repo-env
+  set +a
+  export RESTIC_REPOSITORY_FILE=/path/to/repo-url RESTIC_PASSWORD_FILE=/path/to/password
   restic restore latest --tag site:laptop2 --target /tmp/restic-restore --verify
+'
 ```
 
 ### 3. 安装系统与首次启动核验

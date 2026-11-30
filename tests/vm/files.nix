@@ -1,9 +1,11 @@
 { inputs }:
 { pkgs, lib, ... }:
 let
-  credentials = pkgs.writeText "files-test-credentials.yaml" ''
-    files:
-      certificateNames: [files.test, localhost, 192.168.1.2, 127.0.0.1]
+  credentials = pkgs.writeText "files-test-certificate-names" ''
+    files.test
+    localhost
+    192.168.1.2
+    127.0.0.1
   '';
 in
 {

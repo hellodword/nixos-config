@@ -1,7 +1,7 @@
 # Host container launchers and isolated third-party CLI wrappers.
-# Untrusted third-party binaries and network/parsing utilities below (qrencode,
-# apkid, emcc, honor-downloader, gopeed, charles, mitm, wg-serve) run inside
-# Docker / gVisor (runsc) containers rather than executing directly on the host.
+# Untrusted third-party binaries and network/parsing utilities below run inside
+# Docker containers (using gVisor runsc except host-networked mitm and NET_ADMIN
+# wg-serve) rather than executing directly on the host.
 {
   pkgs,
   lib ? pkgs.lib,
@@ -210,21 +210,25 @@ let
           echo "devc: missing $rule_base/$rule" >&2
           exit 1
         fi
-        if [[ -L "$workdir/$rule" ]]; then
-          echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
-          exit 1
-        elif [[ -d "$workdir/$rule" ]]; then
-          if [[ -n "$(ls -A -- "$workdir/$rule")" ]]; then
+      done
+      if [[ "$(realpath -e -- "$workdir")" != "$(realpath -e -- "$rule_base")" ]]; then
+        for rule in AGENTS.md .agents; do
+          if [[ -L "$workdir/$rule" ]]; then
+            echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
+            exit 1
+          elif [[ -d "$workdir/$rule" ]]; then
+            if [[ -n "$(ls -A -- "$workdir/$rule")" ]]; then
+              echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
+              exit 1
+            fi
+          elif [[ -s "$workdir/$rule" ]]; then
             echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
             exit 1
           fi
-        elif [[ -s "$workdir/$rule" ]]; then
-          echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
-          exit 1
-        fi
-        target="$(realpath -e -- "$rule_base/$rule")"
-        ro_mounts+=(-v "$target:/workspaces/$repo_name/$rule:ro")
-      done
+          target="$(realpath -e -- "$rule_base/$rule")"
+          ro_mounts+=(-v "$target:/workspaces/$repo_name/$rule:ro")
+        done
+      fi
 
       android_dir="$HOME/.android"
       android_args=()

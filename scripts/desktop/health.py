@@ -36,7 +36,7 @@ def main():
         try:
             pending_rules = json.loads(Path("/run/site-network-rules/status.json").read_text()).get("pending")
             current["rules"] = pending_rules["id"] if pending_rules else None
-        except (FileNotFoundError, ValueError, KeyError):
+        except (OSError, ValueError, KeyError, TypeError):
             current["rules"] = None
         if (current["rules"] != previous.get("rules") or
                 current["rules"] and current["rulesSession"] != previous.get("rulesSession")):
@@ -106,8 +106,10 @@ def main():
                         new_id = None
                     if new_id and new_id > 0:
                         notify_ids[scope] = new_id
-                    elif prev_id:
-                        notify_ids[scope] = prev_id
+                    else:
+                        current[scope] = prev_units
+                        if prev_id:
+                            notify_ids[scope] = prev_id
                 elif prev_id:
                     notify_ids[scope] = prev_id
             elif prev_id:

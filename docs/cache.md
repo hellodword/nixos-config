@@ -6,7 +6,7 @@
 
 ### NixOS 主机与容器
 
-启用 `site.cache` 的主机自动配置本地 `oranc` 代理、Nix substituters 与签名公钥（当监听地址非回环且启用了 Docker 时，`oranc.service` 排在 `docker.service` 之后启动，并通过 nftables 仅放行回环与本地容器网桥 `docker0`/`br-*` 入站连接；默认开启 `fallback = true` 与 5 秒连接超时，本地代理不可达时自动回退）。同时，启用 `site.containers` 的主机通过 [modules/services/containers.nix](../modules/services/containers.nix) 在容器网桥 `172.17.0.1:37516` 运行只读 `harmonia` 服务（`FreeBind` 套接字激活并随 `docker.service` 预热，`PrivateNetwork` 隔离进程网络，nftables 同样仅放行回环与本地容器网桥），直接向本机开发容器导出已验签的宿主 `/nix/store`：
+启用 `site.cache` 的主机自动配置本地 `oranc` 代理、Nix substituters 与签名公钥（当监听地址非回环且启用了 Docker 时，`oranc.service` 排在 `docker.service` 之后启动，并通过防火墙与 nftables 仅放行回环及本地容器网桥 `docker0`/`br-*` 入站连接；默认开启 `fallback = true` 与 5 秒连接超时，本地代理不可达时自动回退）。同时，启用 `site.containers` 的主机通过 [modules/services/containers.nix](../modules/services/containers.nix) 在容器网桥 `172.17.0.1:37516` 运行只读 `harmonia` 服务（要求宿主保持 `nix.settings.require-sigs = true`，通过 `FreeBind` 套接字激活并随 `docker.service` 预热，防火墙与 nftables 同样仅放行回环及 `docker0`/`br-*`），直接向本机开发容器导出宿主 `/nix/store`（含已验签的远程替代路径与受信任宿主本地构建路径）：
 
 ```sh
 systemctl status oranc harmonia.socket harmonia.service
@@ -52,11 +52,7 @@ PATH="$ci_tools/bin:$PATH" python3 -m tests.integration.cache --nixpkgs-input ni
 - **本地 `path-info` Ed25519 验签分流**：`nix build` 在 `require-sigs = true` 下统一从公共只读 substituters、共享缓存与目标缓存并发恢复已有产物并写入 `/nix/var/nix/db/db.sqlite`。发布器读取本地 `nix path-info --json` 元数据，在内存中以 `trustedPublicKeys` 校验每条路径的 Ed25519 指纹签名：
   - 通过当前目标缓存公钥验签的路径计入 `targetHits` 并跳过上传；
   - 通过其他可信上游或共享缓存公钥验签的路径计入 `upstreamHits` 并跳过上传；
-  - 无可信签名的本地构建路径（含密钥轮换后仅带旧签名的路径）列入待上传队列，按 NAR 体积从大到小分批（后台增量每批 16 条、检查点排空每批 64 条，固定并发度 4 及单批超时保护）通过 `oranc push --no-closure --already-signed --excluded-signing-key-pattern 'a^' --zstd-level 3 --max-retry 3` 流式签名写入目标 GHCR 仓库。
-
-## 旁路增量与阶段末双模式
-
-`nix-ci cache` 同时支持后台增量模式（`mode = "incremental"`，由 `start` / `checkpoint` / `stop` 配合独立旁路容器边构建边上传）与阶段末一次性发布模式（`mode = "end-of-phase"`，由 `nix-ci cache publish` 在构建验收完成后统一探测上传）。每批上传成功后原子更新 `<state>/published-paths.json`。
+  - 无可信签名的本地构建路径（含密钥轮换后仅带旧签名的路径）列入待上传队列，由独立旁路容器（`nix-ci cache start` / `checkpoint` / `stop`）在构建期间按 NAR 体积从大到小分批（后台增量每批 16 条、检查点排空每批 64 条，固定并发度 4 及单批超时保护）通过 `oranc push --no-closure --already-signed --excluded-signing-key-pattern 'a^' --zstd-level 3 --max-retry 3` 流式签名写入目标 GHCR 仓库，每批上传成功后原子更新 `<state>/published-paths.json`。
 
 ## 签名密钥管理
 

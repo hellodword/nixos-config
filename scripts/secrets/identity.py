@@ -65,7 +65,6 @@ class PublicKeys:
 
     def refresh(self):
         current = None
-        primary = None
         self.keys = {}
         listing = self.run("--with-colons", "--with-subkey-fingerprint", "--with-keygrip", "--list-keys")
         for line in listing.splitlines():
@@ -75,9 +74,6 @@ class PublicKeys:
                            "validity": fields[1]}
             elif fields[0] == "fpr" and current is not None:
                 current["fingerprint"] = fields[9]
-                if current["kind"] == "pub":
-                    primary = fields[9]
-                current["primary"] = primary
                 self.keys[fields[9]] = current
             elif fields[0] == "grp" and current is not None:
                 current["keygrip"] = fields[9]

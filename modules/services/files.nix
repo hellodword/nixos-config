@@ -259,7 +259,7 @@ in
     };
     certificateConfigFile = lib.mkOption {
       type = lib.types.str;
-      description = "Private runtime YAML document containing the files.certificateNames array.";
+      description = "Private runtime file containing newline-delimited certificate SAN entries.";
     };
     httpsPort = lib.mkOption {
       type = lib.types.port;

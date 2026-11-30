@@ -14,7 +14,7 @@ import time
 
 
 WRANGLER_CONFIGS = ("wrangler.json", "wrangler.jsonc", "wrangler.toml")
-MASKED_PROJECT_DIRS = ("tmp", ".wrangler", ".config", ".secrets", "nixos-privates")
+MASKED_PROJECT_DIRS = ("tmp", ".wrangler", ".config", ".secrets", ".codex")
 
 
 def main():

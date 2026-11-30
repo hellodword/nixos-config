@@ -20,7 +20,7 @@ nix develop .#vps     # 准备 VPS 材料、构建、Colmena 部署和 Worker �
 | oranc | 只读源码，读写 `tmp/devtools/cache/` 和 Nix 数据库，使用 Nix store、daemon 与缓存配置 | host 网络 |
 | Wrangler | 只读当前 Worker 目录，读写项目根 `.wrangler/` 登录状态 | host 网络 |
 
-每个沙箱工具都有 `tmp/.cache/nixos-config-tools/<工具>/`，其中 `cache/` 和 `logs/` 保存缓存与日志，`tmp/` 保存每次运行的临时文件。正常退出即清理本次临时目录；再次调用时，systemd-tmpfiles 清理一天前遗留的临时文件及三十天未使用的缓存、日志。运行中的目录通过文件锁保留。沙箱在挂载仓库源码后自动遮蔽宿主机主目录、SSH agent 以及仓库下的 `tmp/`、`.wrangler/`、`.config/`、`.secrets/`、`nixos-privates/` 与根级 `keys.txt`/`*.key` 等敏感路径，按白名单单独开放工具所需可写目录，并支持在任意工作区检出目录（含临时挂载目录）及 `tmp/` 子目录内直接执行命令。Wrangler 同时识别 `wrangler.{json,jsonc,toml}` 且不在干净源码目录遗留空状态目录。
+每个沙箱工具都有 `tmp/.cache/nixos-config-tools/<工具>/`，其中 `cache/` 和 `logs/` 保存缓存与日志，`tmp/` 保存每次运行的临时文件。正常退出即清理本次临时目录；再次调用时，systemd-tmpfiles 清理一天前遗留的临时文件及三十天未使用的缓存、日志。运行中的目录通过文件锁保留。沙箱在挂载仓库源码后自动遮蔽宿主机主目录、SSH agent 以及仓库下的 `tmp/`、`.wrangler/`、`.config/`、`.secrets/`、`.codex/` 与根级 `keys.txt`/`*.key` 等敏感路径，按白名单单独开放工具所需可写目录，并支持在任意工作区检出目录（含临时挂载目录）及 `tmp/` 子目录内直接执行命令。Wrangler 同时识别 `wrangler.{json,jsonc,toml}` 且不在干净源码目录遗留空状态目录。
 
 开发 shell 将辅助工具的 `XDG_CACHE_HOME` 和 `TMPDIR` 放在同一根目录的 `shell/` 下，Go 使用独立子目录。
 
@@ -46,7 +46,7 @@ sing-box run -c config.json
 nix build --no-link --print-build-logs .#checks.x86_64-linux.lint
 ```
 
-该入口覆盖 Nix 格式、Actions、ShellCheck，`ruff` Python 静态检查、`node --check` JS/MJS 语法校验，以及 JSON、TOML、YAML 的解析检查。CI 在配置缓存代理后、构建执行组前运行同一检查。
+该入口覆盖 Nix 格式、Actions、ShellCheck、`gofmt` Go 格式检查、`ruff` Python 静态检查（含闭包变量捕获与冗余 `noqa`）、`node --check` JS/MJS 语法校验，以及 JSON、TOML、YAML 的解析检查。CI 在配置缓存代理后、构建执行组前运行同一检查。
 
 ## 配置求值
 
@@ -86,7 +86,7 @@ nix run ./infra#ci -- evaluate \
 | `vm-desktop-plasma` | Plasma Wayland 会话登录、注销、原生 KScreenLocker 锁屏、钱包、输入法、剪贴板与会话清理 |
 | `vm-applications-sway` | Sway 会话中的 Firejail 沙箱隔离与启动校验、Rofi 快捷键、真实应用中文输入、退出提醒及完整离线 DevContainer 工作区流程 |
 | `vm-applications-plasma` | Plasma 会话中的 Firejail 沙箱隔离与启动校验、真实应用中文输入、本地工作区与退出提醒 |
-| `vm-vps` | 调用真实 `prepare.py` 产出节点/Worker/订阅材料，验证 BIOS/UEFI 512 MiB 镜像启动、扩容与 swap、Colmena 统一凭据下发与 test/boot/switch、Cloudflare HTTP 回源与双栈防火墙、Docker bridge、跨节点协议转发、多承载出口故障切换、系统 DoT 与 NTS、重启回滚及 Wrangler 沙箱打包 |
+| `vm-vps` | 调用真实 `prepare.py` 产出节点/Worker/订阅材料，验证两台 `512 MiB` RAM 来宾节点（控制节点 `2048 MiB`）的 BIOS/UEFI 镜像启动、扩容与 swap、Colmena 统一凭据下发与 test/boot/switch、Cloudflare HTTP 回源与双栈防火墙、Docker bridge、跨节点协议转发、多承载出口故障切换、系统 DoT 与 NTS、重启回滚及 Wrangler 沙箱 dry-run 打包 |
 | `vm-files` | 双节点设备证书认证与撤销、HTTPS 登录和会话、WebDAV、加密 SMB、随机访问码输入与描述文件交付、OpenSSL 3 证书导出、临时分享及请求日志 |
 | `e2e` | 上述九项独立 VM 检查结果的聚合 |
 
@@ -99,7 +99,7 @@ nix build --no-link .#checks.x86_64-linux.identity
 需要更快反馈时，可在开发环境运行不依赖 Nix 生成夹具的单元测试与进程场景：
 
 ```sh
-nix develop .#laptop --command python3 -sE -m unittest tests.unit.test_backup -v
+nix develop .#laptop --command python3 -sE -m unittest tests.unit.test_backup tests.unit.test_network -v
 nix develop .#laptop --command python3 -sE -m tests.integration.backup -v
 nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets -v
 ```
@@ -153,7 +153,7 @@ OCI 集成使用真实 Nix 构建、原生构建钩子、临时公共缓存、re
 
 VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用 `ssh -n`，Colmena 调用关闭继承的标准输入；需要传入内容的命令使用自己的管道。远端操作设置与服务期限相符的命令超时，预期失败的场景确认具体退出状态和服务结果。诊断命令使用短超时，原始异常与诊断错误分别报告。
 
-后台调度由[测试配置](../tests/vm/background.nix)按场景安排，配置在启动和重启时一致生效。备份与网络场景准备好数据、仓库和模拟上游后，启动对应的真实 timer 或服务；通知补发和状态刷新保留生产调度。Nix 存储、VPS 发布状态与 Docker 镜像等后台清理由场景控制，供正在运行的任务完成工作。应用场景使用本地壁纸，桌面场景负责健康检查、壁纸定时任务及其会话生命周期。
+后台调度由[测试配置](../tests/vm/background.nix)按场景安排，配置在启动和重启时一致生效。备份与网络场景准备好数据、仓库和模拟上游后，启动对应的真实 timer 或服务；备份场景将 `site-backup-*-notify` 缩短至秒级轮询以加速补发验证，其余状态刷新保留生产调度。Nix 存储、VPS 发布/证书状态与 Docker 镜像等后台清理由场景控制，供正在运行的任务完成工作。应用场景使用本地壁纸，桌面场景负责健康检查、壁纸定时任务及其会话生命周期。
 
 动态创建的 timer 从调度服务入口控制。异步结果通过对应的操作 ID、消息或状态记录确认，完成记录以原子替换发布。DNS 竞速、备份中断和壁纸下载使用夹具的到达与释放信号：请求进入目标阶段后，再改变网络、停止服务或注销会话。
 
@@ -169,7 +169,7 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 网络 VM 拆分为 `vm-network-dns` 与 `vm-network` 两个独立套件，观察实际流量和服务状态，覆盖激活失败、重启退避和回滚。持续流量记录发送进程、连接、阶段和序号；每次状态切换分别确认发送进展与目标收到的流量。VPS 路径选择使用同一条 TCP 连接，在切换确认后发送新的请求并等待应答。FakeIP 场景通过仅携带地址的 TCP/UDP 验证同 IP 域名的不同出口，并在服务重启、地址族切换和正常系统重启后复用映射。突然断电后的场景验证 Lockdown、策略恢复，以及重新查询 A/AAAA 后的连接与出口；限制与恢复方法见[异常退出后的恢复](network.md#fakeip-与异常退出恢复)。
 
-开发工具的隔离策略与开发环境共用。`vm-network-dns` 运行 Actionlint、DNS 解析与采集、代理连接和 oranc 发布；`vm-vps` 运行 Wrangler 的本地 Worker，验证这些工具在既定权限内完成正常工作。
+开发工具的隔离策略与开发环境共用。`vm-network-dns` 运行 Actionlint、DNS 解析与采集、代理连接和 oranc 发布；`checks.vps` 在本地运行证书 Worker 单元测试与 `wrangler dev --local` 订阅 HTTPS 服务，`vm-vps` 在沙箱内运行 `wrangler deploy --dry-run` 验证两个 Worker 的隔离打包与状态持久化。
 
 字体匹配与中西文度量由 `desktop` 检查验证；`vm-desktop-sway` 与 `vm-desktop-plasma` 保存真实 Kitty 窗口的截图，供人工核对网格、连字和 emoji 显示。钱包存取在登录、重新登录和重启后验证。物理显示器上的清晰度和缩放需在设备上确认。
 

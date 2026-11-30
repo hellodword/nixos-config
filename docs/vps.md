@@ -26,7 +26,7 @@ sops decrypt secrets/vps.sops.yaml | python3 scripts/vps/prepare.py
 
 输出位于被 Git 忽略的 `tmp/vps/`（目录 `0700`、文件 `0600`）：
 - `metadata.json`：供 Nix 与 Colmena `--impure` 求值（含节点拓扑、端口及根据节点服务配置计算出的 `release` 摘要）；
-- `nodes/<节点>/<release>/`：`proxy.json`、`certificate.json` 及启用 `modules/vps/http-origin.nix` 时的 `http-origin-prefix`，由 Colmena `deployment.keys` 以 `0600` 权限直接上传至目标机 `/var/lib/site-vps/releases/<release>/`，密文文件本身不进入 `/nix/store`，部署阶段也无需再次调用 SOPS；
+- `nodes/<节点>/<release>/`：`proxy.json`、`certificate.json` 及启用 `modules/vps/http-origin.nix` 时的 `http-origin-prefix`，由 Colmena `deployment.keys` 以 `0600` 权限直接上传至目标机 `/var/lib/site-vps/releases/<release>/`，密文与渲染凭据均不进入目标 VPS 的 `/nix/store`，部署阶段也无需再次调用 SOPS；
 - `workers/{certificates,subscriptions}/`：两个独立的 Cloudflare Worker 发布目录；
 - `subscriptions/<名称>/`：生成的 `hy2`、`trojan`、`trojan-chain` 各端配置。
 
@@ -60,8 +60,7 @@ ssh "$ssh_host" '
 
 colmena apply boot --impure --on "$node" --parallel 1 --no-substitute &&
 expected_system=$(ssh "$ssh_host" 'readlink -f /nix/var/nix/profiles/system') &&
-printf '下次启动系统：%s\n' "$expected_system"
-
+printf '下次启动系统：%s\n' "$expected_system" &&
 ssh "$ssh_host" 'systemctl reboot'
 ```
 
@@ -70,7 +69,7 @@ ssh "$ssh_host" 'systemctl reboot'
 ```sh
 running_system=$(ssh "$ssh_host" 'readlink -f /run/current-system')
 test "$running_system" = "$expected_system" &&
-ssh "$ssh_host" 'systemctl is-active site-vps-proxy.service haproxy.service'
+ssh "$ssh_host" 'systemctl is-active --quiet site-vps-proxy.service && systemctl is-active --quiet haproxy.service'
 ```
 
 ### 4. 发布与验证 Workers
@@ -149,7 +148,7 @@ nix-env -p /nix/var/nix/profiles/system --switch-generation "$generation" &&
 systemctl reboot
 ```
 
-各节点内置 `site-vps-gc.service` 与每日 `site-vps-gc.timer`（系统激活时亦自动运行）：自动扫描当前运行系统与 `/nix/var/nix/profiles/system-*-link` 仍引用的凭据及证书目录，保留所有可回退代次所需的 `/var/lib/site-vps/releases/*` 和 `/var/lib/site-vps-certificate/*`，仅清理已无任何系统代次引用的陈旧目录。
+各节点内置每日 `site-vps-gc.timer`（系统激活及换证成功后亦自动触发）：`site-vps-gc.service` 清理 `/var/lib/site-vps/releases/*`，非特权 `site-vps-certificate-gc.service`（以 `site-vps-certificate` 用户、空权限集运行）清理 `/var/lib/site-vps-certificate/*` 下未引用的 `<certificateId>` 目录及活跃目录中已淘汰的旧 `<sha256>` 私钥包；两者均扫描当前运行系统与 `/nix/var/nix/profiles/system-*-link` 引用的路径（遇到代次或单元读取异常时中止删除），保留所有可回退代次所需的凭据。
 
 ## 初次部署与救援写盘
 
@@ -195,7 +194,7 @@ read -r -p '救援环境中的目标整盘：' rescue_disk
 
 image=$(realpath -e "tmp/vps/images/$node/nixos.img")
 compressed="$PWD/tmp/vps/install/$node.img.gz"
-(umask 077 && gzip -n -6 -c -- "$image" > "$compressed.partial" && mv -- "$compressed.partial" "$compressed")
+(umask 077 && gzip -n -6 -c -- "$image" > "$compressed.partial" && gzip -t -- "$compressed.partial" && mv -- "$compressed.partial" "$compressed")
 
 (
   set -euo pipefail

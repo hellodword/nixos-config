@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
+set -euo pipefail
 area=${1:-area}
 action=${2:-copy}
 case "$area:$action" in
-  area:copy|area:save|area:edit|screen:copy|screen:save) ;;
+  area:copy|area:save|area:edit|screen:copy|screen:save|screen:edit) ;;
   *) echo 'Usage: desktop-shot [area|screen] [copy|save|edit]' >&2; exit 2 ;;
 esac
 shot=$(mktemp --tmpdir="${XDG_RUNTIME_DIR:-/tmp}" screenshot.XXXXXXXX.png)

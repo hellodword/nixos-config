@@ -59,6 +59,8 @@ def backing_path(path, entries):
 
 
 def selection(raw, settings):
+    if any("," in item for item in [*settings["blockedNames"], *settings["blockedPaths"]]):
+        raise ValueError("blockedNames and blockedPaths entries must not contain commas")
     lexical = Path(os.path.abspath(os.path.expanduser(raw)))
     source = lexical.resolve(strict=True)
     if not source.is_file() and not source.is_dir():
@@ -120,7 +122,9 @@ def dufs_arguments(settings, denied, source, mode):
     args = ["--bind", "/tmp/dufs.sock", "--log-format", ""]
     if source.is_dir():
         args.extend(["--allow-search", "--allow-archive", "--allow-hash"])
-        hidden = [item for item in [*settings["blockedNames"], *denied] if "," not in item]
+        hidden = [*settings["blockedNames"], *denied]
+        if any("," in item for item in hidden):
+            raise ValueError("hidden share patterns must not contain commas")
         if hidden:
             args.extend(["--hidden", ",".join(hidden)])
         if mode == "spa":
@@ -438,8 +442,10 @@ def share(source, denied, settings, code, grouped_code, mode):
             finally:
                 # Fast shutdown also terminates transfers already in progress.
                 if cidfile.exists():
-                    subprocess.run(["docker", "rm", "--force", cidfile.read_text().strip()],
-                                   stdout=subprocess.DEVNULL, check=True)
+                    cid = cidfile.read_text().strip()
+                    if cid:
+                        subprocess.run(["docker", "rm", "--force", cid],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
                 if process is not None:
                     process.wait(timeout=15)
                 socket.unlink(missing_ok=True)

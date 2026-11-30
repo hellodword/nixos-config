@@ -60,8 +60,8 @@ def process_blockers(system_action):
                         label = "Bitwarden"
             if label:
                 groups[label].append(int(process.name))
-        except (FileNotFoundError, ProcessLookupError):
-            # A process may finish between any two procfs reads.
+        except (OSError, UnicodeError):
+            # A process may finish or restrict procfs access between reads.
             continue
     return [f"{label}: {len(pids)} process(es), PID " + ", ".join(map(str, sorted(pids)[:6]))
             + (", …" if len(pids) > 6 else "") for label, pids in sorted(groups.items())]

@@ -26,7 +26,6 @@ import re
 import sys
 from pathlib import Path
 
-import yaml
 
 def parse_lines(text):
     return [
@@ -41,24 +40,9 @@ try:
 except OSError:
     raise SystemExit("Cannot read files.certificateNames from the certificate configuration.") from None
 
-try:
-    loaded = yaml.safe_load(raw)
-except yaml.YAMLError:
-    loaded = raw
-
-if isinstance(loaded, dict):
-    files = loaded.get("files")
-    value = files.get("certificateNames") if isinstance(files, dict) else None
-    names = parse_lines(value) if isinstance(value, str) else value
-elif isinstance(loaded, list):
-    names = loaded
-elif isinstance(loaded, str):
-    names = parse_lines(raw)
-else:
-    names = None
-
-if not isinstance(names, list) or not names or not all(isinstance(name, str) for name in names):
-    raise SystemExit("files.certificateNames must be a nonempty array or newline-delimited list of strings.")
+names = parse_lines(raw)
+if not names:
+    raise SystemExit("files.certificateNames must be a nonempty newline-delimited list of strings.")
 
 print("""[req]
 prompt = no

@@ -55,7 +55,7 @@ Fcitx 用户配置位于 `~/.config/fcitx5/`，学习数据位于 `~/.local/shar
 
 ## GTK 外观
 
-GTK 3/4 的系统默认值位于 `/etc/xdg/gtk-{3,4}.0/settings.ini`，用户修改写入 `~/.config/gtk-{3,4}.0/`。GTK 2 使用 `~/.config/gtk-2.0/gtkrc`，仅首次初始化时写入默认值。Plasma 外观设置可以更新这些文件，用户设置均持久化并纳入备份。
+GTK 3/4 的系统默认值位于 `/etc/xdg/gtk-{3,4}.0/settings.ini`，用户修改写入 `~/.config/gtk-{3,4}.0/`。GTK 2 使用 `~/.config/gtk-2.0/gtkrc`，仅首次初始化时写入默认值。Plasma 外观设置可以更新这些文件：整个 `~/.config/gtk-{3,4}.0/` 目录及 `~/.config/gtk-2.0/gtkrc` 均持久化保存，其中 `gtk-2.0/gtkrc` 与 `gtk-{3,4}.0/settings.ini` 纳入 Restic 备份。
 
 [GTK 3](https://docs.gtk.org/gtk3/class.Settings.html) 和 [GTK 4](https://docs.gtk.org/gtk4/class.Settings.html) 按配置层次读取设置；[KDE 的 GTK 2 配置器](https://invent.kde.org/plasma/kde-gtk-config/-/blob/master/kded/config_editor/gtk2.cpp) 会重建目标文件，因此 GTK 2 使用持久化目录中的普通文件。
 

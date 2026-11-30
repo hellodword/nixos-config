@@ -46,7 +46,6 @@ let
   };
 in
 {
-  inherit image;
   httpserver =
     settings:
     pkgs.writeShellApplication {
@@ -95,7 +94,7 @@ in
         pkgs.coreutils
         pkgs.util-linux
         pkgs.systemd
-        (pkgs.python3.withPackages (p: [ p.pyyaml ]))
+        pkgs.python3
       ];
       text = ''
         exec ${pkgs.bash}/bin/bash ${../scripts/files/certificate.sh} ${pkgs.lib.escapeShellArg configFile} "$@"

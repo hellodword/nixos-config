@@ -32,7 +32,7 @@ site-notify send --channel bark --channel wecom --title '结果' '中文正文'
 
 网络入口默认监听 `0.0.0.0:19990`，可通过 `site.notifications.listenAddress` 和 `site.notifications.port` 调整。HTTP 免认证，能连接该入口的客户端即可发送，包括本机进程；网络访问范围遵循[私网访问策略](network.md#私网开发访问与公网入站)。
 
-两个入口均以 `POST /notify/local` 接收原生 Apprise JSON。局域网客户端使用宿主的实际地址，例如：
+两个入口均以 `POST /notify/local` 接收受限通知 JSON（允许字段为 `body`、`title`、`tag`/`tags`、`type`、`format`、`template`，拒绝动态传入目标 URL 或附件）。局域网客户端使用宿主的实际地址，例如：
 
 ```sh
 curl --noproxy '*' --fail-with-body \
@@ -43,7 +43,7 @@ curl --noproxy '*' --fail-with-body \
 
 容器内将 URL 换为所属网桥的宿主网关地址；默认 Docker bridge 通常使用 `http://172.17.0.1:19990/notify/local`，自建 bridge 的网关可通过 `docker network inspect` 查看。
 
-凭据和目的地在固定配置中，调用方只提供正文、标题、已配置的 tag 和 group/sound。`site-notify` 选择多个通道时逐个投递，某个通道失败不影响其余通道；它在超时或失败后有限重试，没有持久发送队列，响应丢失时重试可能产生重复通知。
+凭据和目的地固定在服务端配置中：HTTP 调用方传入上述白名单字段，本机 `site-notify send` 提供 `--channel`、`--title`、`--group`（默认 `system`）与正文（`bark` 命令另支持第四参数指定 `sound`）。`site-notify` 选择多个通道时逐个投递，某个通道失败不影响其余通道；它在超时或失败后有限重试，没有持久发送队列，响应丢失时重试可能产生重复通知。
 
 Restic 的 backup、check、restore-test、maintenance 各自记录成功、失败或中断结果；因时间窗口、供电、成功间隔或本地锁而跳过时不发送通知。消息包含主机、目标别名、操作和结果。
 
