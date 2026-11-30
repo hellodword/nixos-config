@@ -225,13 +225,17 @@ let
       requires = [ "${backend}.service" ];
       after = [ "${backend}.service" ];
       partOf = [ "${backend}.service" ];
-      serviceConfig = hardening // {
-        ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=64 ${lib.optionalString proxyProtocol "--proxy-protocol=v1 "}${destination}";
-        Type = "notify";
-        PrivateNetwork = true;
-        SupplementaryGroups = [ "site-files-web" ];
-        Slice = "site-files.slice";
-      };
+      serviceConfig =
+        hardening
+        // {
+          ExecStart = "${pkgs.systemd}/lib/systemd/systemd-socket-proxyd --connections-max=64 ${lib.optionalString proxyProtocol "--proxy-protocol=v1 "}${destination}";
+          Type = "notify";
+          PrivateNetwork = true;
+          Slice = "site-files.slice";
+        }
+        // lib.optionalAttrs (backend == "site-files-web") {
+          SupplementaryGroups = [ "site-files-web" ];
+        };
     };
 in
 {
@@ -352,7 +356,6 @@ in
       (tools.httpserver {
         inherit (cfg) user;
         inherit home;
-        hostname = config.networking.hostName;
         port = cfg.temporaryPort;
         inherit (config.site.storage) persistRoot;
         inherit (cfg.temporary) blockedNames blockedPaths;

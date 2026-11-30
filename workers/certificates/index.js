@@ -2,9 +2,10 @@ import {authorized, reply} from "./auth.js";
 
 export default {
   async fetch(request, env) {
-    const path = new URL(request.url).pathname;
+    const url = new URL(request.url);
+    const path = url.pathname;
     const node = path.slice(path.lastIndexOf("/") + 1);
-    if (request.method !== "GET" || !/^[a-z][a-z0-9-]*$/.test(node)) return reply(null, 404);
+    if (request.method !== "GET" || url.protocol !== "https:" || !/^[a-z][a-z0-9-]*$/.test(node)) return reply(null, 404);
     if (!await authorized(request, env.ACCESS, node)) return reply(null, 401);
     try {
       const response = await fetch(`https://api.porkbun.com/api/json/v3/ssl/retrieve/${encodeURIComponent(env.PORKBUN_DOMAIN)}`, {

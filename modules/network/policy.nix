@@ -101,12 +101,7 @@ let
         cfg.dns.fakeIP.enable && cfg.dns.fakeIP.excludeFile != null
       ) "--fakeip-exclude ${lib.escapeShellArg cfg.dns.fakeIP.excludeFile}"
     } \
-    ${lib.optionalString cfg.singBox.enable "--base ${base} --provider ${lib.escapeShellArg cfg.providerFile} --sing-box ${pkgs.sing-box}/bin/sing-box"} \
-    ${
-      lib.optionalString (
-        cfg.purposeGroups != [ ]
-      ) "--selections ${lib.escapeShellArg cfg.selectionsFile}"
-    } \
+    ${lib.optionalString cfg.singBox.enable "--base ${base} --provider ${lib.escapeShellArg cfg.providerFile} --selections ${lib.escapeShellArg cfg.selectionsFile} --sing-box ${pkgs.sing-box}/bin/sing-box"} \
     ${lib.optionalString config.services.tailscale.enable "--tailscale"} \
     ${lib.optionalString cfg.lockdown.enable "--watch-underlay --wireguard-key /var/lib/site-network/gateway.key --wireguard-peer /var/lib/site-network/client.pub"} \
     --curl ${pkgs.curl}/bin/curl ${lib.optionalString cfg.singBox.enable "--download-proxy socks5h://127.0.0.1:10800"}
@@ -139,8 +134,8 @@ let
             ++ lib.optionals cfg.singBox.enable [
               "-${cfg.providerFile}"
               "-${builtins.dirOf cfg.providerFile}/chain.json"
+              "-${cfg.selectionsFile}"
             ]
-            ++ lib.optional (cfg.purposeGroups != [ ]) "-${cfg.selectionsFile}"
             ++ lib.optional (
               cfg.dns.fakeIP.enable && cfg.dns.fakeIP.excludeFile != null
             ) "-${cfg.dns.fakeIP.excludeFile}"

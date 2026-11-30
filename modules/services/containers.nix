@@ -87,7 +87,7 @@ in
           autoPrune = {
             enable = true;
             dates = "weekly";
-            flags = [ ];
+            flags = [ "--filter=label!=org.nixos-config.service" ];
           };
           daemon.settings = {
             bip = lib.mkDefault "${cfg.hostStoreCache.listenAddress}/16";
@@ -157,7 +157,10 @@ in
             TimeoutStopSec = "10s";
           };
         };
-        networking.firewall.interfaces.docker0.allowedTCPPorts = [ cfg.hostStoreCache.port ];
+        networking.firewall.extraInputRules = ''
+          iifname "docker0" tcp dport ${toString cfg.hostStoreCache.port} accept
+          iifname "br-*" tcp dport ${toString cfg.hostStoreCache.port} accept
+        '';
         networking.nftables.tables.site-host-store-cache = {
           family = "inet";
           content = ''

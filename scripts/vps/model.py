@@ -89,6 +89,17 @@ class Inventory:
         self.validate_nodes()
         self.validate_exits()
         self.validate_subscriptions()
+        if "workers" in self.data:
+            self.validate_workers()
+
+    def validate_workers(self):
+        workers = field(self.data, "workers", dict, "")
+        if "certificates" in workers:
+            worker = field(workers, "certificates", dict, "workers")
+            cert_url = field(worker, "url", str, "workers.certificates")
+            parsed = urlparse(cert_url)
+            require(parsed.scheme == "https" and bool(parsed.hostname),
+                    "workers.certificates.url", "expected an https:// URL")
 
     def validate_nodes(self):
         addresses, slots, snis = set(), set(), set()
@@ -118,9 +129,9 @@ class Inventory:
                 system = field(node, "system", str, path)
                 require(system == "x86_64-linux", path + ".system", "expected x86_64-linux")
             sni = field(node, "serverName", str, path)
-            require(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", sni) and sni not in snis,
+            require(re.fullmatch(r"[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?", sni) and sni.casefold() not in snis,
                     path + ".serverName", "use a unique DNS server name")
-            snis.add(sni)
+            snis.add(sni.casefold())
             ssh_host = field(node, "sshHost", str, path)
             require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", ssh_host),
                     path + ".sshHost", "expected a concrete SSH host alias")
@@ -130,7 +141,8 @@ class Inventory:
                     path + ".sshServer.rootAuthorizedKeys", "supply at least one public key")
             if "port" in ssh:
                 port = field(ssh, "port", int, path + ".sshServer")
-                require(1 <= port <= 65535, path + ".sshServer.port", "expected a TCP port")
+                require(1 <= port <= 65535 and port != 443, path + ".sshServer.port",
+                        "expected a TCP port distinct from 443")
             if "disk" in node:
                 disk = field(node, "disk", str, path)
                 require(disk.startswith("/dev/"), path + ".disk", "expected a /dev block path")
@@ -176,14 +188,19 @@ class Inventory:
                         f"secrets.{name}-http-origin-prefix",
                         "expected / followed by one URL-safe path segment")
             for hostname, upstream in field(node, "web", dict, path, {}).items():
-                require(isinstance(hostname, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", hostname)
-                        and hostname != sni, path + ".web", "use DNS names distinct from the proxy SNI")
+                require(isinstance(hostname, str) and re.fullmatch(r"[a-z0-9][a-z0-9.-]*", hostname),
+                        path + ".web", "use DNS names distinct from the proxy SNI")
                 try:
                     url = urlparse(upstream)
                     valid = url.scheme in {"http", "https"} and url.hostname in {"127.0.0.1", "::1", "localhost"}
                 except (ValueError, TypeError, AttributeError):
                     valid = False
                 require(valid, path + ".web." + hostname, "expected a local HTTP service URL")
+        for name, node in self.nodes.items():
+            path = f"nodes.{name}"
+            for hostname in node.get("web", {}):
+                require(hostname.casefold() not in snis, path + ".web",
+                        "use DNS names distinct from all proxy SNIs")
 
     def validate_exits(self):
         for name, exit_ in self.exits.items():
@@ -194,6 +211,8 @@ class Inventory:
             kind = field(exit_, "type", str, path)
             require(kind in {"native", "wireguard", "socks", "openvpn-client"}, path + ".type", "unsupported exit type")
             require(kind != "native" or len(carriers) == 1, path + ".nodes", "a native exit belongs to one node")
+            field(exit_, "ipv6", bool, path, False)
+            field(exit_, "udp", bool, path, True)
             options = field(exit_, "options", dict, path, {})
             secret_values(options, self.secrets, path + ".options")
 
@@ -377,7 +396,11 @@ class Inventory:
 
     def certificate_request(self, node):
         worker = self.worker("certificates")
-        return {"url": field(worker, "url", str, "workers.certificates").rstrip("/") + "/" + node,
+        cert_url = field(worker, "url", str, "workers.certificates")
+        parsed = urlparse(cert_url)
+        require(parsed.scheme == "https" and bool(parsed.hostname),
+                "workers.certificates.url", "expected an https:// URL")
+        return {"url": cert_url.rstrip("/") + "/" + node,
                 "token": self.secret(field(self.nodes[node], "certificateToken", str, f"nodes.{node}"), f"nodes.{node}.certificateToken"),
                 "serverName": self.nodes[node]["serverName"],
                 "names": [self.nodes[node]["serverName"], *self.nodes[node].get("web", {})]}

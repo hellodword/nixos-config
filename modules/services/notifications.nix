@@ -110,7 +110,6 @@ in
     };
   };
   config = lib.mkIf cfg.enable {
-    virtualisation.docker.autoPrune.flags = [ "--filter=label!=org.nixos-config.service" ];
     networking.networkmanager.unmanaged = [ "interface-name:site-notify" ];
     assertions = [
       {

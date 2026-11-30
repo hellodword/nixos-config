@@ -28,7 +28,6 @@
         "server": "dns-local"
       }
     ],
-    "final": "dns-proxy",
     "strategy": "ipv4_only"
   },
   "inbounds": [
@@ -51,7 +50,6 @@
   ],
   "route": {
     "auto_detect_interface": true,
-    "rule_set": [],
     "rules": [
       {
         "action": "sniff"
@@ -74,8 +72,7 @@
         "action": "route",
         "outbound": "direct"
       }
-    ],
-    "final": "proxy"
+    ]
   },
   "experimental": {
     "cache_file": {

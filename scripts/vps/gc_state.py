@@ -16,8 +16,14 @@ def system_roots(profiles_dir=Path("/nix/var/nix/profiles"), runtime_dir=Path("/
         runtime_dir / "booted-system",
         profiles_dir / "system",
     ]
-    if profiles_dir.is_dir():
-        roots.extend(sorted(profiles_dir.glob("system-*-link")))
+    if profiles_dir.exists():
+        roots.extend(
+            sorted(
+                entry
+                for entry in profiles_dir.iterdir()
+                if entry.name.startswith("system-") and entry.name.endswith("-link")
+            )
+        )
     return roots
 
 
@@ -27,28 +33,27 @@ def referenced_ids(roots):
     for candidate in roots:
         try:
             resolved = candidate.resolve(strict=True)
-        except OSError:
+        except FileNotFoundError:
             continue
         if resolved in seen_targets:
             continue
         seen_targets.add(resolved)
         unit_dir = resolved / "etc/systemd/system"
-        if not unit_dir.is_dir():
+        try:
+            entries = sorted(unit_dir.iterdir())
+        except FileNotFoundError:
             continue
-        for entry in unit_dir.iterdir():
+        for entry in entries:
             if entry.suffix != ".service":
                 continue
-            try:
-                text = entry.read_text(errors="replace")
-            except OSError:
-                continue
+            text = entry.read_text(errors="replace")
             releases.update(RELEASE_PATTERN.findall(text))
             certs.update(CERT_PATTERN.findall(text))
     return releases, certs
 
 
 def prune_directory(base, keep, *, grace_seconds=900, now=None):
-    if not base.is_dir():
+    if not base.is_dir() or base.is_symlink():
         return []
     now = time.time() if now is None else now
     removed = []
@@ -57,7 +62,7 @@ def prune_directory(base, keep, *, grace_seconds=900, now=None):
             continue
         try:
             stat_info = child.lstat()
-        except OSError:
+        except FileNotFoundError:
             continue
         if grace_seconds > 0 and now - stat_info.st_mtime < grace_seconds:
             continue
@@ -69,10 +74,29 @@ def prune_directory(base, keep, *, grace_seconds=900, now=None):
     return removed
 
 
+def prune_certificate_bundles(cert_dir, *, grace_seconds=900, now=None):
+    if not cert_dir.is_dir() or cert_dir.is_symlink():
+        return []
+    current = cert_dir / "current"
+    if not current.is_symlink():
+        return []
+    target = current.readlink()
+    if len(target.parts) != 1 or target.name in {".", ".."}:
+        return []
+    return prune_directory(
+        cert_dir,
+        {target.name, "current", ".current-next", "changed"},
+        grace_seconds=grace_seconds,
+        now=now,
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--releases-dir", type=Path, default=Path("/var/lib/site-vps/releases"))
     parser.add_argument("--certificates-dir", type=Path, default=Path("/var/lib/site-vps-certificate"))
+    parser.add_argument("--no-releases", action="store_true")
+    parser.add_argument("--no-certificates", action="store_true")
     parser.add_argument("--profiles-dir", type=Path, default=Path("/nix/var/nix/profiles"))
     parser.add_argument("--runtime-dir", type=Path, default=Path("/run"))
     parser.add_argument("--keep-release", action="append", default=[])
@@ -82,8 +106,15 @@ def main():
     releases, certs = referenced_ids(system_roots(args.profiles_dir, args.runtime_dir))
     releases.update(args.keep_release)
     certs.update(args.keep_certificate)
-    prune_directory(args.releases_dir, releases, grace_seconds=args.grace_seconds)
-    prune_directory(args.certificates_dir, certs, grace_seconds=args.grace_seconds)
+    if not args.no_releases:
+        prune_directory(args.releases_dir, releases, grace_seconds=args.grace_seconds)
+    if not args.no_certificates:
+        prune_directory(args.certificates_dir, certs, grace_seconds=args.grace_seconds)
+        for cert_id in sorted(certs):
+            prune_certificate_bundles(
+                args.certificates_dir / cert_id,
+                grace_seconds=args.grace_seconds,
+            )
 
 
 if __name__ == "__main__":

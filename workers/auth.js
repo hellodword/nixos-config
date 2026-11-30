@@ -14,8 +14,16 @@ export async function authorized(request, access, identity) {
   const candidate = match[1];
   const digest = async value => new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value)));
   const supplied = await digest(candidate);
-  const identities = JSON.parse(access);
-  for (const token of Object.hasOwn(identities, identity) ? identities[identity] : []) {
+  let identities;
+  try {
+    identities = JSON.parse(access);
+  } catch {
+    return false;
+  }
+  if (!identities || typeof identities !== "object" || Array.isArray(identities)) return false;
+  const tokens = Object.hasOwn(identities, identity) && Array.isArray(identities[identity]) ? identities[identity] : [];
+  for (const token of tokens) {
+    if (typeof token !== "string") continue;
     const expected = await digest(token);
     if (equalDigests(expected, supplied)) return true;
   }

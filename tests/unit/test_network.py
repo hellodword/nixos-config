@@ -149,3 +149,9 @@ class NetworkConfiguration(unittest.TestCase):
         plan = dns_policy.plan_resolvers(config)
         rendered = dns_policy.render_dnsdist(config, model, plan)
         self.assertIn('message:setExtra(\'{"response_source":"\' .. source .. \'"}\')', rendered)
+        self.assertEqual(plan["aliases"], {"cn": "cn", "global": "cn"})
+
+        tunneled_plan = dns_policy.plan_resolvers(config | {"tunnelGroups": ["global"]})
+        self.assertEqual(tunneled_plan["aliases"], {"cn": "cn", "global": "global"})
+        self.assertEqual({t["outbound"] for t in tunneled_plan["transports"]}, {"proxy"})
+        self.assertEqual(len(tunneled_plan["transports"]), 2)

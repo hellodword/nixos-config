@@ -104,7 +104,10 @@ in
     description = "Fetch the VPS TLS certificate";
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    onSuccess = [ "site-vps-certificate-reload.service" ];
+    onSuccess = [
+      "site-vps-certificate-reload.service"
+      "site-vps-certificate-gc.service"
+    ];
     path = [ pkgs.openssl ];
     environment.SSL_CERT_FILE = config.security.pki.caBundle;
     serviceConfig = hardened // {
@@ -112,7 +115,10 @@ in
       DynamicUser = false;
       User = "site-vps-certificate";
       Group = "site-vps-certificate";
-      StateDirectory = certDirectory;
+      StateDirectory = [
+        "site-vps-certificate"
+        certDirectory
+      ];
       StateDirectoryMode = "0700";
       LoadCredential = [ "request:${release}/certificate.json" ];
       ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/vps/certificate.py} --request %d/request --state ${certState} --ca-file ${config.security.pki.caBundle}";
@@ -189,19 +195,34 @@ in
     ];
   };
   systemd.services.site-vps-gc = {
-    description = "Prune unreferenced VPS release credentials and certificate directories";
+    description = "Prune unreferenced VPS release credentials";
     wantedBy = [ "multi-user.target" ];
+    wants = [ "site-vps-certificate-gc.service" ];
     after = [ "site-vps-proxy.service" ];
     serviceConfig = hardened // {
       Type = "oneshot";
       DynamicUser = false;
       User = "root";
       Group = "root";
-      ReadWritePaths = [
-        "-/var/lib/site-vps/releases"
-        "-/var/lib/site-vps-certificate"
-      ];
-      ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/vps/gc_state.py} --keep-release ${lib.escapeShellArg node.release} --keep-certificate ${lib.escapeShellArg node.certificateId}";
+      ReadWritePaths = [ "-/var/lib/site-vps/releases" ];
+      ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/vps/gc_state.py} --no-certificates --keep-release ${lib.escapeShellArg node.release}";
+    };
+  };
+  systemd.services.site-vps-certificate-gc = {
+    description = "Prune unreferenced VPS TLS certificate bundles";
+    wantedBy = [ "multi-user.target" ];
+    after = [
+      "site-vps-proxy.service"
+      "site-vps-certificate.service"
+    ];
+    serviceConfig = hardened // {
+      Type = "oneshot";
+      DynamicUser = false;
+      User = "site-vps-certificate";
+      Group = "site-vps-certificate";
+      StateDirectory = "site-vps-certificate";
+      StateDirectoryMode = "0700";
+      ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/vps/gc_state.py} --no-releases --keep-certificate ${lib.escapeShellArg node.certificateId}";
     };
   };
   systemd.timers.site-vps-gc = {

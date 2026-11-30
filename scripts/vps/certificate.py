@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -16,17 +18,31 @@ def check(*args):
     return subprocess.run(["openssl", *args], check=True, capture_output=True, timeout=15).stdout
 
 
+def https_opener(ca_file):
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler(context=ssl.create_default_context(cafile=str(ca_file))))
+    opener.add_handler(urllib.request.HTTPDefaultErrorHandler())
+    return opener
+
+
 def refresh(request_file, state, ca_file):
     settings = json.loads(request_file.read_text())
+    url = settings["url"]
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname:
+        raise ValueError("certificate endpoint must use https://")
     request = urllib.request.Request(
-        settings["url"],
+        url,
         headers={
             "Authorization": "Bearer " + settings["token"],
             "User-Agent": "site-vps-certificate",
         },
     )
-    with urllib.request.urlopen(request, timeout=30) as response:
-        bundle = json.loads(response.read(1024 * 1024))
+    with https_opener(ca_file).open(request, timeout=30) as response:
+        raw = response.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("certificate response exceeds 1 MiB")
+    bundle = json.loads(raw)
     current = state / "current"
     checkend = "0" if not current.exists() else "604800"
     with tempfile.TemporaryDirectory(prefix=".candidate-", dir=state) as temp:
@@ -45,8 +61,18 @@ def refresh(request_file, state, ca_file):
         if current.is_symlink() and current.readlink() == Path(identity):
             return False
         destination = state / identity
-        if not destination.exists():
-            shutil.copytree(candidate, destination)
+        if not ((destination / "tls.crt").is_file() and (destination / "tls.key").is_file()):
+            if destination.exists():
+                shutil.rmtree(destination)
+            staged = Path(tempfile.mkdtemp(prefix=".stage-", dir=state))
+            try:
+                staged.chmod(0o700)
+                shutil.copy2(cert, staged / "tls.crt")
+                shutil.copy2(key, staged / "tls.key")
+                os.replace(staged, destination)
+            except BaseException:
+                shutil.rmtree(staged, ignore_errors=True)
+                raise
         pending = state / ".current-next"
         pending.unlink(missing_ok=True)
         pending.symlink_to(identity)

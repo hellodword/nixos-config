@@ -95,7 +95,10 @@ in
       };
       networking = lib.mkIf exposeToBridge {
         nftables.enable = true;
-        firewall.interfaces.docker0.allowedTCPPorts = [ cfg.port ];
+        firewall.extraInputRules = ''
+          iifname "docker0" tcp dport ${toString cfg.port} accept
+          iifname "br-*" tcp dport ${toString cfg.port} accept
+        '';
         nftables.tables.site-oci-cache = {
           family = "inet";
           content = ''

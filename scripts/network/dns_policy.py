@@ -53,11 +53,18 @@ def plan_resolvers(config, ipv4_only=False):
             tunnels[-1]["network"] = transport
         return f"127.0.0.1:{listen}"
 
+    tunnel_groups = set(config.get("tunnelGroups", []))
+
+    def group_signature(group_name, group_settings):
+        tunneled = group_name in tunnel_groups
+        outbound = group_settings.get("outbound", "direct" if group_name == "cn" else "proxy") if tunneled else None
+        return json.dumps([tunneled, outbound, group_settings], sort_keys=True)
+
     # Only one race process and cache per resolver/egress combination.
     aliases, unique = {}, {}
     for group, settings in config["groups"].items():
-        signature = json.dumps(settings, sort_keys=True)
-        canonical = next((name for name, value in unique.items() if json.dumps(value, sort_keys=True) == signature), group)
+        signature = group_signature(group, settings)
+        canonical = next((name for name, value in unique.items() if group_signature(name, value) == signature), group)
         aliases[group] = canonical
         if canonical == group:
             unique[group] = settings

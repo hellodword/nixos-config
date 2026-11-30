@@ -48,7 +48,7 @@ def topology(ipv6_pending):
                                for a in link["addr_info"] if a["family"] == "inet6"}
                  for link in json.loads(run("ip", "-j", "address", "show").stdout)}
     for network in networks:
-        if network["Driver"] != "bridge" or (network.get("Labels") or {}).get("org.nixos-config.service"):
+        if network["Driver"] != "bridge" or network.get("Internal"):
             continue
         name = (network.get("Options") or {}).get("com.docker.network.bridge.name")
         name = name or ("docker0" if network["Name"] == "bridge" else "br-" + network["Id"][:12])
@@ -57,7 +57,11 @@ def topology(ipv6_pending):
         # Docker retains its IPAM configuration and the containers' addresses;
         # restore its gateway when the host enables IPv6 again.
         disabled = Path("/proc/sys/net/ipv6/conf") / name / "disable_ipv6"
-        if name in addresses and disabled.read_text().strip() == "0":
+        try:
+            ipv6_enabled = name in addresses and disabled.read_text().strip() == "0"
+        except OSError:
+            continue
+        if ipv6_enabled:
             if only4:
                 reconcile = True
                 continue
@@ -194,14 +198,25 @@ def notify():
             channel.sendall(b"READY=1")
 
 
+def ensure_site_direct():
+    inspected = run("docker", "network", "inspect", "site-direct", check=False)
+    if inspected.returncode:
+        run("docker", "network", "create", "--driver", "bridge",
+            "--label", "org.nixos-config.service=site-direct",
+            "--opt", "com.docker.network.bridge.name=br-site-direct", "site-direct")
+        inspected = run("docker", "network", "inspect", "site-direct")
+    direct = json.loads(inspected.stdout)[0]
+    if (
+        direct["Driver"] != "bridge"
+        or direct.get("Internal")
+        or direct.get("Options", {}).get("com.docker.network.bridge.name") != "br-site-direct"
+    ):
+        raise RuntimeError("site-direct must use the non-internal br-site-direct Docker bridge")
+
+
 def watch(dns, lockdown, local_access, ipv6_pending):
     if lockdown:
-        if run("docker", "network", "inspect", "site-direct", check=False).returncode:
-            run("docker", "network", "create", "--driver", "bridge",
-                "--opt", "com.docker.network.bridge.name=br-site-direct", "site-direct")
-        direct = json.loads(run("docker", "network", "inspect", "site-direct").stdout)[0]
-        if direct["Driver"] != "bridge" or direct.get("Options", {}).get("com.docker.network.bridge.name") != "br-site-direct":
-            raise RuntimeError("site-direct must use the br-site-direct Docker bridge")
+        ensure_site_direct()
     # Subscribe before the initial inventory. Periodic reconciliation also
     # observes address-family changes and an administrator's firewall reload.
     commands = [("docker", "events", "--filter", "type=network", "--format", "{{json .}}"),
@@ -218,8 +233,11 @@ def watch(dns, lockdown, local_access, ipv6_pending):
                 selector.register(process.stdout, selectors.EVENT_READ)
             previous = None
             previous_neighbors = None
+            notified = False
             rules("add")
             while True:
+                if lockdown:
+                    ensure_site_direct()
                 bridges, routes = topology(ipv6_pending)
                 routing(routes)
                 current = (bridges, routes)
@@ -233,7 +251,9 @@ def watch(dns, lockdown, local_access, ipv6_pending):
                     bridge_set("site_local_access", bridges)
                 if lockdown:
                     previous_neighbors = neighbors(bridges, previous_neighbors)
-                notify()
+                if not notified:
+                    notify()
+                    notified = True
                 for key, _ in selector.select(timeout=10):
                     if not os.read(key.fileobj.fileno(), 65536):
                         raise RuntimeError("network event stream ended")

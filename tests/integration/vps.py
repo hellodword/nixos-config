@@ -33,6 +33,7 @@ from tests.fixtures.network_fixture import http_server, socks_server, socks_http
 model = load_script("vps/model.py")
 clients = load_script("vps/clients.py")
 gc_state = load_script("vps/gc_state.py")
+cert_script = load_script("vps/certificate.py")
 SERVER_SING_BOX = "sing-box"
 CLIENT_SING_BOX = "sing-box"
 
@@ -116,11 +117,38 @@ class InventoryProtocol(unittest.TestCase):
             gc_state.prune_directory(certs_dir, found_cert, grace_seconds=900, now=2000)
             self.assertEqual({p.name for p in releases_dir.iterdir()}, {"rel-v1", "rel-v2", "rel-fresh"})
             self.assertEqual({p.name for p in certs_dir.iterdir()}, {"cert-a", "cert-b"})
+            bundle_active = certs_dir / "cert-a/active-hash"
+            bundle_stale = certs_dir / "cert-a/stale-hash"
+            bundle_fresh = certs_dir / "cert-a/.candidate-live"
+            for bundle in (bundle_active, bundle_stale, bundle_fresh):
+                bundle.mkdir()
+            os.utime(bundle_stale, (100, 100))
+            os.utime(bundle_fresh, (1950, 1950))
+            (certs_dir / "cert-a/changed").touch()
+            os.utime(certs_dir / "cert-a/changed", (100, 100))
+            (certs_dir / "cert-a/current").symlink_to("active-hash")
+            gc_state.prune_certificate_bundles(certs_dir / "cert-a", grace_seconds=900, now=2000)
+            self.assertEqual(
+                {p.name for p in (certs_dir / "cert-a").iterdir()},
+                {"active-hash", ".candidate-live", "changed", "current"},
+            )
+            with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+                with self.assertRaises(PermissionError):
+                    gc_state.referenced_ids(gc_state.system_roots(profiles, runtime))
+            bad_req = gc_root / "bad-cert-request.json"
+            bad_req.write_text(json.dumps({"url": "http://example.com/edge", "token": "tok", "serverName": "edge.example.com"}))
+            with self.assertRaisesRegex(ValueError, "https://"):
+                cert_script.refresh(bad_req, gc_root / "cert-state", gc_root / "ca.pem")
 
         invalid_cases = [
             (lambda d: d["nodes"]["edge"].update(udpSlot=True), "nodes.edge.udpSlot"),
             (lambda d: d["nodes"]["edge"].update(swapMiB=False), "nodes.edge.swapMiB"),
             (lambda d: d["nodes"]["edge"]["sshServer"].update(port=True), "nodes.edge.sshServer.port"),
+            (lambda d: d["nodes"]["edge"]["sshServer"].update(port=443), "nodes.edge.sshServer.port"),
+            (lambda d: d["nodes"]["west"].update(web={"edge.example.com": "http://127.0.0.1:8080"}), "nodes.west.web"),
+            (lambda d: d["exits"]["edge-native"].update(ipv6="false"), "exits.edge-native.ipv6"),
+            (lambda d: d["exits"]["edge-native"].update(udp="false"), "exits.edge-native.udp"),
+            (lambda d: d["workers"]["certificates"].update(url="http://example.com/cert"), "workers.certificates.url"),
             (lambda d: d["nodes"]["edge"].pop("uefi"), "nodes.edge.uefi"),
             (lambda d: d["nodes"]["edge"].update(uefi=1), "nodes.edge.uefi"),
             (lambda d: d["nodes"]["edge"].update(system="riscv64-linux"), "nodes.edge.system"),

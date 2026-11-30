@@ -20,7 +20,7 @@ export default {
     const rootMetadata = await env.ASSETS.fetch(new Request(new URL(`${path}/metadata.json`, url.origin)));
     if (!rootMetadata.ok) {
       await rootMetadata.body?.cancel();
-      return reply(null, 404);
+      return reply(null, rootMetadata.status === 404 ? 404 : 502);
     }
     let client = url.searchParams.get("client")?.toLowerCase();
     if (client === undefined) {
@@ -42,25 +42,32 @@ export default {
     const asset = await env.ASSETS.fetch(new Request(new URL(`${folder}/${filename}`, url.origin)));
     if (!asset.ok) {
       await rootMetadata.body?.cancel();
-      return reply(null, 404);
+      await asset.body?.cancel();
+      return reply(null, asset.status === 404 ? 404 : 502);
     }
-    const response = reply(asset.body, 200, contentType);
-    response.headers.set("Vary", "User-Agent");
+    let disposition = null;
     if (client === "shadowrocket" || client === "shadowrocket-config" || client === "sing-box") {
       const metadata = mode === "hy2"
         ? rootMetadata
         : await env.ASSETS.fetch(new Request(new URL(`${folder}/metadata.json`, url.origin)));
       if (mode !== "hy2") await rootMetadata.body?.cancel();
-      if (!metadata.ok) return reply(null, 404);
+      if (!metadata.ok) {
+        await metadata.body?.cancel();
+        await asset.body?.cancel();
+        return reply(null, metadata.status === 404 ? 404 : 502);
+      }
       const {id, name} = await metadata.json();
       const suffix = client === "sing-box" ? ".json" : ".conf";
       const asciiName = (mode === "hy2" ? id : `${id}-${mode}`) + suffix;
       const encodedName = encodeURIComponent(name + suffix).replace(/['()*]/g,
         character => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
-      response.headers.set("Content-Disposition", `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`);
+      disposition = `attachment; filename="${asciiName}"; filename*=UTF-8''${encodedName}`;
     } else {
       await rootMetadata.body?.cancel();
     }
+    const response = reply(asset.body, 200, contentType);
+    response.headers.set("Vary", "User-Agent");
+    if (disposition !== null) response.headers.set("Content-Disposition", disposition);
     return response;
   },
 };

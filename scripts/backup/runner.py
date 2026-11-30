@@ -67,6 +67,8 @@ def select(source, policy):
         if any(root == other or root in other.parents or other in root.parents for other in roots[index + 1:]):
             raise ValueError("backup roots must not overlap")
 
+    content_paths = set()
+
     def visit(path, root, rule):
         check_interrupted()
         item = path.lstat()
@@ -87,7 +89,10 @@ def select(source, policy):
             for child in children:
                 visit(child, root, rule)
         elif included and (stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode)):
-            selected[path.relative_to(source).as_posix()] = item.st_size if stat.S_ISREG(item.st_mode) else 0
+            key = path.relative_to(source).as_posix()
+            selected[key] = item.st_size if stat.S_ISREG(item.st_mode) else 0
+            if stat.S_ISLNK(item.st_mode) or item.st_size > 0:
+                content_paths.add(key)
         # Sockets, FIFOs and device nodes are runtime state, not backup content.
 
     for rule in policy["roots"]:
@@ -106,7 +111,10 @@ def select(source, policy):
                 raise ValueError("required backup root is missing: " + str(path))
             absent.append(str(name))
             continue
+        before = len(content_paths)
         visit(path, path, rule)
+        if rule.get("required", False) and len(content_paths) == before:
+            raise ValueError("required backup root selected no non-empty content: " + str(path))
     if not selected or not any(selected.values()):
         raise ValueError("refusing an empty backup selection")
     return {"paths": sorted(selected), "bytes": sum(selected.values()), "missingOptional": absent}
@@ -284,19 +292,17 @@ def restic(binary, arguments, state, *, cwd=None, recover_stale_locks=False):
 
 
 def transient_vanished_only(source, policy, paths, errors):
-    if any("no such file or directory" not in message.lower() for message in errors):
+    if not errors or any("no such file or directory" not in message.lower() for message in errors):
         return False
     source = source.resolve(strict=True)
     for rule in policy["roots"]:
         if rule.get("required", False) and not source.joinpath(*relative(rule["path"]).parts).exists():
             return False
-    vanished = False
     for rel in paths:
         candidate = source.joinpath(*PurePosixPath(rel).parts)
         try:
             info = candidate.lstat()
         except FileNotFoundError:
-            vanished = True
             continue
         except OSError:
             return False
@@ -305,10 +311,10 @@ def transient_vanished_only(source, policy, paths, errors):
                 with candidate.open("rb"):
                     pass
             except FileNotFoundError:
-                vanished = True
+                pass
             except OSError:
                 return False
-    return vanished or bool(errors)
+    return True
 
 
 def backup(args, policy, metadata, common):

@@ -40,6 +40,17 @@ class SelectionTest(unittest.TestCase):
                                 "bytes": len(b"importantcontents"), "missingOptional": ["optional-app"]})
         with self.assertRaises(ValueError):
             backup.select(self.root, {"roots": [{"path": "optional-app", "required": True}]})
+        (self.root / "empty-required").mkdir()
+        with self.assertRaisesRegex(ValueError, "required backup root selected no non-empty content"):
+            backup.select(self.root, {"roots": [
+                {"path": "data", "required": True},
+                {"path": "empty-required", "required": True},
+            ]})
+        with self.assertRaisesRegex(ValueError, "required backup root selected no non-empty content"):
+            backup.select(self.root, {"roots": [
+                {"path": "data", "required": True},
+                {"path": "empty-required", "required": True, "includePaths": ["ssh_host_*_key"]},
+            ]})
 
     def test_invalid_scope_is_rejected_before_reading_data(self):
         (self.root / "alias").symlink_to(self.root / "data", target_is_directory=True)
@@ -158,7 +169,12 @@ class RunnerReliabilityTest(unittest.TestCase):
                 f"mode = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
                 "if mode == 'partial-with-snapshot':\n"
                 f"    pathlib.Path({str(source / 'transient.wal')!r}).unlink(missing_ok=True)\n"
+                "    print(json.dumps({'message_type': 'error', 'error': {'message': 'open transient.wal: no such file or directory'}}))\n"
                 "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'abc12345'}))\n"
+                "    sys.exit(3)\n"
+                "if mode == 'unexplained-exit3-with-vanished-file':\n"
+                f"    pathlib.Path({str(source / 'transient.wal')!r}).unlink(missing_ok=True)\n"
+                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'mystery123'}))\n"
                 "    sys.exit(3)\n"
                 "if mode == 'permission-denied-with-snapshot':\n"
                 "    print(json.dumps({'message_type': 'error', 'error': {'message': 'open document: permission denied'}}))\n"
@@ -188,9 +204,11 @@ class RunnerReliabilityTest(unittest.TestCase):
 
             for bad_mode, expected_code in (
                 ("permission-denied-with-snapshot", 3),
+                ("unexplained-exit3-with-vanished-file", 3),
                 ("partial-without-snapshot", 3),
                 ("fatal-with-summary", 1),
             ):
+                (source / "transient.wal").write_text("ephemeral")
                 mode_file.write_text(bad_mode)
                 previous_success = (state / "backup-success.json").read_bytes()
                 with self.assertRaises(backup.ResticError):

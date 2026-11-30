@@ -18,10 +18,16 @@ from run_excluded import excluded
 
 
 def write_json(path, value, mode=0o600):
-    candidate = path.with_suffix(".new")
-    candidate.write_text(json.dumps(value))
-    candidate.chmod(mode)
-    candidate.replace(path)
+    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
+        candidate = Path(handle.name)
+        try:
+            json.dump(value, handle)
+            handle.flush()
+            os.fchmod(handle.fileno(), mode)
+            os.replace(candidate, path)
+        except BaseException:
+            candidate.unlink(missing_ok=True)
+            raise
 
 
 def settings(policy):
@@ -195,10 +201,11 @@ def main():
         process = subprocess.Popen(command)
         try:
             ready(process, policy["address"])
-            with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
-                address = os.environ["NOTIFY_SOCKET"]
-                channel.connect("\0" + address[1:] if address.startswith("@") else address)
-                channel.sendall(b"READY=1")
+            address = os.environ.get("NOTIFY_SOCKET")
+            if address:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+                    channel.connect("\0" + address[1:] if address.startswith("@") else address)
+                    channel.sendall(b"READY=1")
             return wait_command(process)
         finally:
             if process.poll() is None:
