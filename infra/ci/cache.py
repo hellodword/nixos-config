@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Classify store paths via local Ed25519 signature provenance and publish signed OCI caches."""
 
-import argparse
 import base64
 import fcntl
 from functools import cache
@@ -527,7 +526,7 @@ def start_publisher(
     (directory / "stop").unlink(missing_ok=True)
     with (state / "publisher.log").open("w") as log:
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "serve", "--state", str(state)],
+            [sys.executable, str(Path(__file__).resolve().parent), "cache", "serve", "--state", str(state)],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,
@@ -659,38 +658,6 @@ def stop_publisher(state):
             if not publisher_running(state):
                 break
     (directory / "post-build-hook").unlink(missing_ok=True)
-
-
-def publish_once(state, configuration, *, phase="publish"):
-    """Single-process end-of-phase cache verification and publication."""
-    state = Path(state).resolve()
-    directory = state / "cache"
-    directory.mkdir(parents=True, exist_ok=True)
-    started = time.monotonic()
-    returncode = 1
-    try:
-        publisher = Publisher(state, configuration)
-        publisher.phase = phase
-        publisher.reconcile()
-        publisher.upload(drain=True)
-        atomic_json(directory / "status.json", {"result": "success"})
-        returncode = 0
-        return sorted(publisher.published)
-    except BaseException as error:
-        message = f"{type(error).__name__}: {error}"
-        record(state, {"kind": "cache-error", "phase": phase, "error": message})
-        atomic_json(directory / "status.json", {"result": "failure", "error": message})
-        raise
-    finally:
-        record(
-            state,
-            {
-                "kind": "cache-checkpoint",
-                "phase": phase,
-                "seconds": time.monotonic() - started,
-                "returncode": returncode,
-            },
-        )
 
 
 def resolve_oranc_executable(state):
@@ -832,39 +799,5 @@ def run_cache_command(
         checkpoint(state, phase, finish=finish)
     elif operation == "stop":
         stop_publisher(state)
-    elif operation == "publish":
-        manifest = load_manifest(state)
-        cfg = build_publisher_configuration(
-            manifest,
-            oranc=resolve_oranc_executable(state),
-            no_ssl=no_ssl,
-        )
-        publish_once(state, cfg, phase=phase)
     else:
         raise ValueError(f"Unsupported cache operation: {operation}")
-
-
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "operation",
-        choices=["configure-client", "start", "serve", "checkpoint", "stop", "publish"],
-    )
-    parser.add_argument("--state", type=Path, required=True)
-    parser.add_argument("--phase", default="publication")
-    parser.add_argument("--finish", action="store_true")
-    parser.add_argument("--no-ssl", action="store_true")
-    parser.add_argument("--publish", action="store_true")
-    args = parser.parse_args(argv)
-    run_cache_command(
-        operation=args.operation,
-        state=args.state,
-        phase=args.phase,
-        finish=args.finish,
-        no_ssl=args.no_ssl,
-        publish=args.publish,
-    )
-
-
-if __name__ == "__main__":
-    main()

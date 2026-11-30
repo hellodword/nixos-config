@@ -57,6 +57,25 @@ GITCONFIG
   export NIX_USER_CONF_FILES=/ci/nix.conf
   export NIX_CONFIG="$nix_config"
 
+  delimiter="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  {
+    printf 'NIX_IMAGE=%s\n' "$NIX_DEFAULT_IMAGE"
+    printf 'NIX_CI_STATE=%s\n' "$state"
+    printf 'NIX_CI_BUILD_TMP=%s\n' "$build_tmp"
+    printf 'NIX_CI_ORANC_CACHE=%s\n' "$oranc_cache"
+    printf 'NIX_CI_CONTAINER=%s\n' "$container_name"
+    printf 'NIX_CI_PUBLISHER=%s\n' "$publisher_name"
+    printf 'NIX_CI_STORE_VOLUME=%s\n' "$store_volume"
+    printf 'NIX_CI_INFRA_DIR=%s\n' "$INFRA_DIR"
+    printf 'NIX_CI_PROJECT_DIR=%s\n' "$project_dir"
+    printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha"
+    printf 'NIX_CI_GIT_REMOTE=%s\n' "$git_remote"
+    printf 'NIX_USER_CONF_FILES=/ci/nix.conf\n'
+    printf 'ORANC_CACHE_MAX_BYTES=536870912\n'
+    printf 'NIX_CONFIG<<%s\n%s\n%s\n' "$delimiter" "$nix_config" "$delimiter"
+  } >> "$GITHUB_ENV"
+  printf 'state-dir=%s\n' "$state" >> "$GITHUB_OUTPUT"
+
   changed=true
   if [[ "$update_mode" == true ]]; then
     local update_state host_uid host_gid
@@ -97,27 +116,8 @@ BASH
     commit_sha="$(git -C "$project_dir" rev-parse HEAD)"
   fi
 
-  delimiter="EOF_$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')"
+  printf 'NIX_CI_COMMIT_SHA=%s\n' "$commit_sha" >> "$GITHUB_ENV"
   {
-    printf 'NIX_IMAGE=%s\n' "$NIX_DEFAULT_IMAGE"
-    printf 'NIX_CI_STATE=%s\n' "$state"
-    printf 'NIX_CI_BUILD_TMP=%s\n' "$build_tmp"
-    printf 'NIX_CI_ORANC_CACHE=%s\n' "$oranc_cache"
-    printf 'NIX_CI_CONTAINER=%s\n' "$container_name"
-    printf 'NIX_CI_PUBLISHER=%s\n' "$publisher_name"
-    printf 'NIX_CI_STORE_VOLUME=%s\n' "$store_volume"
-    printf 'NIX_CI_INFRA_DIR=%s\n' "$INFRA_DIR"
-    printf 'NIX_CI_PROJECT_DIR=%s\n' "$project_dir"
-    printf 'NIX_CI_COMMIT_SHA=%s\n' "$commit_sha"
-    printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha"
-    printf 'NIX_CI_GIT_REMOTE=%s\n' "$git_remote"
-    printf 'NIX_USER_CONF_FILES=/ci/nix.conf\n'
-    printf 'ORANC_CACHE_MAX_BYTES=536870912\n'
-    printf 'NIX_CONFIG<<%s\n%s\n%s\n' "$delimiter" "$nix_config" "$delimiter"
-  } >> "$GITHUB_ENV"
-
-  {
-    printf 'state-dir=%s\n' "$state"
     printf 'changed=%s\n' "$changed"
     printf 'commit-sha=%s\n' "$commit_sha"
   } >> "$GITHUB_OUTPUT"
@@ -158,10 +158,11 @@ cmd_prepare_host() {
     -- sleep infinity
 
   container_pid="$(docker inspect --format '{{.State.Pid}}' "$NIX_CI_CONTAINER")"
-  python3 "$NIX_CI_INFRA_DIR/ci" report monitor \
+  env -u RUNNER_TRACKING_ID setsid python3 "$NIX_CI_INFRA_DIR/ci" report monitor \
     --state "$NIX_CI_STATE" \
     --container-pid "$container_pid" \
-    > "$NIX_CI_STATE/monitor.log" 2>&1 &
+    > "$NIX_CI_STATE/monitor.log" 2>&1 < /dev/null &
+  printf '%s\n' "$!" > "$NIX_CI_STATE/monitor.pid"
 
   docker exec "$NIX_CI_CONTAINER" bash -euo pipefail -c \
     'nix eval --no-update-lock-file --raw /infra#oranc.outPath > /ci/oranc-root'
@@ -174,14 +175,9 @@ cmd_bootstrap_oranc() {
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 expected_oranc="$(cat /ci/oranc-root)"
 if compgen -G '/oranc-cache/*.narinfo' > /dev/null; then
-  if nix copy --from file:///oranc-cache --no-check-sigs "$expected_oranc"; then
-    echo 'Imported' > /ci/oranc-import
-  else
+  if ! nix copy --from file:///oranc-cache --no-check-sigs "$expected_oranc"; then
     echo '::warning::Unable to import the oranc cache; continuing with normal Nix build.'
-    echo 'Failed; using normal Nix build' > /ci/oranc-import
   fi
-else
-  echo 'No archive; using normal Nix build' > /ci/oranc-import
 fi
 oranc_root="$(nix build --no-update-lock-file --no-link --print-out-paths /infra#oranc)"
 printf '%s\n' "$oranc_root" > /ci/oranc-root
@@ -229,7 +225,6 @@ cmd_prepare_tools_and_manifest() {
       "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths /infra#ci-tools)"
 printf '%s\n' "$tools_root" > /ci/tools
-printf '%s/bin/python3\n' "$tools_root" > /ci/python
 export PATH="$tools_root/bin"
 export PYTHONNOUSERSITE=1
 
@@ -241,11 +236,20 @@ for line in sys.stdin:
     print(datetime.datetime.now(datetime.timezone.utc).isoformat() + " " + line.rstrip())
 ' > /ci/oranc.log 2>&1 &
 proxy_pid=$!
+proxy_ready=false
 for ((attempt=0; attempt<50; attempt++)); do
-  if (exec 3<>/dev/tcp/127.0.0.2/37515) 2>/dev/null; then break; fi
+  if (exec 3<>/dev/tcp/127.0.0.2/37515) 2>/dev/null; then
+    proxy_ready=true
+    break
+  fi
   kill -0 "$proxy_pid"
   sleep 0.1
 done
+if [[ "$proxy_ready" != true ]]; then
+  cat /ci/oranc.log >&2 || true
+  echo 'Local oranc cache proxy did not start listening on 127.0.0.2:37515.' >&2
+  exit 1
+fi
 
 nix-ci evaluate --project-dir /workspace --select "$INPUT_SELECT" --state /ci
 BASH
@@ -409,6 +413,16 @@ cmd_teardown() {
   fi
   rm -f -- "$state/oranc.netrc"
   touch "$state/monitor.stop"
+  if [[ -f "$state/monitor.pid" ]]; then
+    local monitor_pid
+    monitor_pid="$(cat "$state/monitor.pid")"
+    for ((attempt=0; attempt<50; attempt++)); do
+      if ! kill -0 "$monitor_pid" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+  fi
   if [[ -n "${NIX_CI_CONTAINER:-}" ]] && container_pid="$(docker inspect --format '{{.State.Pid}}' "$NIX_CI_CONTAINER" 2>/dev/null)"; then
     python3 "$NIX_CI_INFRA_DIR/ci" report sample --state "$state" --container-pid "$container_pid" || true
     docker inspect --format '{{json .State}}' "$NIX_CI_CONTAINER" || true
@@ -419,7 +433,13 @@ cmd_teardown() {
     sudo journalctl -u systemd-oomd --since "$(cat "$state/started")" --utc --no-pager -o short-iso \
       2>&1 | tee "$state/oom-userspace.log" > /dev/null || true
   fi
-  python3 "$NIX_CI_INFRA_DIR/ci" report summary --state "$state" | tee -a "$GITHUB_STEP_SUMMARY"
+  python3 "$NIX_CI_INFRA_DIR/ci" report summary --state "$state" | tee -a "$GITHUB_STEP_SUMMARY" || true
+  if [[ -f "$state/swap" ]]; then
+    if swapon --show=NAME --noheadings 2>/dev/null | grep -Fxq "$state/swap"; then
+      sudo swapoff "$state/swap" || true
+    fi
+    sudo rm -f -- "$state/swap" || true
+  fi
   if [[ -n "${NIX_CI_CONTAINER:-}" ]]; then
     docker rm -f "$NIX_CI_CONTAINER" >/dev/null 2>&1 || true
   fi

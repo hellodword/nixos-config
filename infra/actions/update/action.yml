@@ -149,12 +149,12 @@ runs:
       run: bash "${{ github.action_path }}/../../ci/runner.sh" exec-hook
 
     - name: Collect diagnostics, render summary, and tear down containers
-      if: always() && steps.init.outputs.changed == 'true'
+      if: always() && steps.init.outputs.state-dir != ''
       shell: bash
       run: bash "${{ github.action_path }}/../../ci/runner.sh" teardown
 
     - name: Upload CI diagnostics artifact
-      if: always() && steps.init.outputs.changed == 'true'
+      if: always() && steps.init.outputs.state-dir != ''
       uses: actions/upload-artifact@v7
       with:
         name: ${{ inputs.artifact-name }}-${{ github.run_attempt }}

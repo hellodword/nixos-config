@@ -161,7 +161,6 @@ def prepare(
     run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
     scope_label = select_obj.get("scope") or branch_prefix.rsplit("-", 1)[-1]
     branch = f"{branch_prefix}-{run_id}-{run_attempt}"
-    artifact = f"candidate-{scope_label}-{run_attempt}"
     record = {
         "base": base,
         "head": head,
@@ -172,14 +171,9 @@ def prepare(
         "select": select_obj,
     }
     (state / "update.json").write_text(json.dumps(record, indent=2) + "\n")
-    subprocess.run(
-        ["git", "bundle", "create", str(state / "candidate.bundle"), "HEAD", "^" + base],
-        cwd=project_dir,
-        check=True,
-    )
-    write_github_outputs(changed="true", sha=head, artifact=artifact)
+    write_github_outputs(changed="true", sha=head)
     print(f"Prepared update candidate {head} from base {base}.", flush=True)
-    return {"changed": True, **record, "artifact": artifact}
+    return {"changed": True, **record}
 
 
 def is_local_git_remote(project_dir, remote_name="origin"):
@@ -203,23 +197,13 @@ def merge(*, project_dir, state):
     commit_title = record.get("commitTitle", f"chore: update {scope_label} flake inputs")
     lockfiles = ", ".join(f"`{path}`" for path in record.get("lockfiles", ["flake.lock"]))
 
-    bundle = state / "candidate.bundle"
-    if run(["git", "rev-parse", "HEAD"], cwd=project_dir) != head and bundle.exists():
-        if run(["git", "status", "--porcelain"], cwd=project_dir):
-            raise RuntimeError("Working tree must be clean before checking out candidate.bundle")
-        subprocess.run(["git", "fetch", str(bundle), "HEAD"], cwd=project_dir, check=True)
-        fetched = run(["git", "rev-parse", "FETCH_HEAD"], cwd=project_dir)
-        if fetched != head:
-            raise RuntimeError(f"candidate.bundle FETCH_HEAD {fetched} != recorded head {head}")
-        subprocess.run(["git", "checkout", "--detach", head], cwd=project_dir, check=True)
-
     if run(["git", "rev-parse", "HEAD"], cwd=project_dir) != head or run(
         ["git", "status", "--porcelain"], cwd=project_dir
     ):
         raise RuntimeError("The verified candidate working tree must remain clean and at record['head']")
 
     current = run(["gh", "api", f"repos/{repository}/git/ref/heads/master", "--jq", ".object.sha"])
-    if current != base:
+    if current not in (base, head):
         print(
             f"Master advanced from {base} to {current}; skipping stale {scope_label} candidate {head}.",
             flush=True,
@@ -233,88 +217,112 @@ def merge(*, project_dir, state):
         write_github_outputs(merged="false", sha=head, remote_master=current)
         return {"merged": False, "reason": "master-advanced", "remoteMaster": current}
 
-    push_cmd = ["git"]
-    if not is_local_git_remote(project_dir, "origin"):
-        push_cmd += [
-            "-c",
-            "credential.helper=",
-            "-c",
-            "credential.helper=!gh auth git-credential",
-        ]
-    push_cmd += ["push", "origin", f"{head}:refs/heads/{branch}"]
-    subprocess.run(push_cmd, cwd=project_dir, check=True)
-
-    body = state / "pull-request.md"
-    server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-    run_id = os.environ.get("GITHUB_RUN_ID", "0")
-    run_url = f"{server_url}/{repository}/actions/runs/{run_id}"
-    body.write_text(
-        f"Update locked inputs in {lockfiles}.\n\n"
-        f"Validation passed at `{head}` from base `{base}`. [Validation run]({run_url}).\n"
-    )
     pr = run(
         [
             "gh",
             "pr",
-            "create",
+            "list",
             "--repo",
             repository,
-            "--base",
-            "master",
             "--head",
             branch,
-            "--title",
-            commit_title,
-            "--body-file",
-            str(body),
+            "--state",
+            "all",
+            "--json",
+            "url",
+            "--jq",
+            ".[0].url // empty",
         ],
         cwd=project_dir,
     )
-    try:
-        run(
-            [
-                "gh",
-                "api",
-                "--method",
-                "PATCH",
-                f"repos/{repository}/git/refs/heads/master",
-                "-f",
-                f"sha={head}",
-                "-F",
-                "force=false",
-            ],
-            cwd=project_dir,
-        )
-    except subprocess.CalledProcessError:
-        current = run(
-            ["gh", "api", f"repos/{repository}/git/ref/heads/master", "--jq", ".object.sha"],
-            cwd=project_dir,
-        )
-        if current != head:
-            subprocess.run(
-                ["gh", "pr", "close", pr, "--repo", repository, "--delete-branch"],
+    if current == base:
+        push_cmd = ["git"]
+        if not is_local_git_remote(project_dir, "origin"):
+            push_cmd += [
+                "-c",
+                "credential.helper=",
+                "-c",
+                "credential.helper=!gh auth git-credential",
+            ]
+        push_cmd += ["push", "origin", f"{head}:refs/heads/{branch}"]
+        subprocess.run(push_cmd, cwd=project_dir, check=True)
+
+        if not pr:
+            body = state / "pull-request.md"
+            server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+            run_id = os.environ.get("GITHUB_RUN_ID", "0")
+            run_url = f"{server_url}/{repository}/actions/runs/{run_id}"
+            body.write_text(
+                f"Update locked inputs in {lockfiles}.\n\n"
+                f"Validation passed at `{head}` from base `{base}`. [Validation run]({run_url}).\n"
+            )
+            pr = run(
+                [
+                    "gh",
+                    "pr",
+                    "create",
+                    "--repo",
+                    repository,
+                    "--base",
+                    "master",
+                    "--head",
+                    branch,
+                    "--title",
+                    commit_title,
+                    "--body-file",
+                    str(body),
+                ],
                 cwd=project_dir,
-                check=True,
             )
-            raise
-
-    deadline = time.monotonic() + 60
-    while True:
-        status = run(
-            ["gh", "pr", "view", pr, "--repo", repository, "--json", "state", "--jq", ".state"],
-            cwd=project_dir,
-        )
-        if status == "MERGED":
-            break
-        if time.monotonic() >= deadline:
-            raise RuntimeError(
-                f"Master advanced to {head}, but GitHub has not confirmed {pr} as merged; branch retained"
+        try:
+            run(
+                [
+                    "gh",
+                    "api",
+                    "--method",
+                    "PATCH",
+                    f"repos/{repository}/git/refs/heads/master",
+                    "-f",
+                    f"sha={head}",
+                    "-F",
+                    "force=false",
+                ],
+                cwd=project_dir,
             )
-        time.sleep(2)
+        except subprocess.CalledProcessError:
+            current = run(
+                ["gh", "api", f"repos/{repository}/git/ref/heads/master", "--jq", ".object.sha"],
+                cwd=project_dir,
+            )
+            if current != head:
+                subprocess.run(
+                    ["gh", "pr", "close", pr, "--repo", repository, "--delete-branch"],
+                    cwd=project_dir,
+                    check=True,
+                )
+                raise
 
-    run(
+    if pr:
+        deadline = time.monotonic() + 60
+        while True:
+            status = run(
+                ["gh", "pr", "view", pr, "--repo", repository, "--json", "state", "--jq", ".state"],
+                cwd=project_dir,
+            )
+            if status == "MERGED":
+                break
+            if time.monotonic() >= deadline:
+                raise RuntimeError(
+                    f"Master advanced to {head}, but GitHub has not confirmed {pr} as merged; branch retained"
+                )
+            time.sleep(2)
+
+    subprocess.run(
         ["gh", "api", "--method", "DELETE", f"repos/{repository}/git/refs/heads/{branch}"],
         cwd=project_dir,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
     )
     print(f"Merged {pr} at verified revision {head}.", flush=True)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):

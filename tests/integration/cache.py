@@ -1118,7 +1118,7 @@ def _run_suite(args):
                 assert fixture["innerPayload"]["path"] not in wrapper_publisher.seen
                 assert not wrapper_publisher.pending
 
-                # 3. End-of-phase single-shot mode (`publish_once` / `nix-ci cache publish`) parity
+                # 3. Incremental publisher skips substituted paths and uploads only newly built outputs
                 #    after clean-store substitution of previously published paths + fresh build of endPhaseItem.
                 run([
                     "nix-store",
@@ -1149,7 +1149,7 @@ def _run_suite(args):
                         fixture["endPhaseItem"]["drv"] + "^*",
                     ])
 
-                eop_state = work / "end-of-phase"
+                eop_state = work / "post-substitute"
                 eop_manifest = {
                     "roots": [
                         fixture["root"]["drv"],
@@ -1160,7 +1160,7 @@ def _run_suite(args):
                         "registry": f"127.0.0.1:{registry_port}",
                         "repository": "synthetic/cache-test",
                         "publicKey": public,
-                        "mode": "end-of-phase",
+                        "mode": "incremental",
                         "targetUri": target_uri,
                         "readSubstituters": read_substituters,
                         "trustedPublicKeys": trusted_public_keys,
@@ -1174,8 +1174,9 @@ def _run_suite(args):
                 eop_cfg["inventory"]["outputs"] = [
                     path for path in eop_cfg["inventory"]["outputs"] if f"-{work.name}-" in path
                 ]
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text()}):
-                    eop_published = cache.publish_once(eop_state, eop_cfg, phase="end-of-phase")
+                with publishing(eop_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
+                    checkpoint(eop_state, "post-substitute", finish=True)
+                eop_published = json.loads((eop_state / "published-paths.json").read_text())
                 assert eop_published == [fixture["endPhaseItem"]["path"]], eop_published
                 eop_pubs = [
                     e for e in read_records(eop_state / "timings.jsonl") if e["kind"] == "publication"
@@ -1322,9 +1323,9 @@ def _run_suite(args):
                 assert all(Path(path).read_bytes() == content for path, content in expected_bytes.items())
 
                 zero_dup_state = work / "post-restore-zero-upload"
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-                    re_published = cache.publish_once(zero_dup_state, eop_cfg, phase="post-restore")
-                assert re_published == [], f"Expected zero duplicate uploads after restore, got {re_published}"
+                zero_dup_state.mkdir()
+                with publishing(zero_dup_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
+                    checkpoint(zero_dup_state, "post-restore", finish=True)
                 assert not (zero_dup_state / "published-paths.json").exists()
 
                 # 4b. Background priority uploads larger regular artifacts ahead of smaller ones,
@@ -1592,11 +1593,11 @@ def _run_suite(args):
                     "  pkgs = import (builtins.storePath " + json.dumps(nixpkgs_out) + ") { inherit system; };\n"
                     "in {\n"
                     "  jobs = { sample = import " + json.dumps(concurrent_info["drv"]) + "; };\n"
-                    "  groups = [ { name = \"build\"; jobs = [ \"sample\" ]; required = true; vm = null; kvm = false; maxJobs = 1; } ];\n"
+                    "  groups = [ { name = \"build\"; jobs = [ \"sample\" ]; vm = null; kvm = false; maxJobs = 1; } ];\n"
                     "  cache = {\n"
                     "    repository = \"synthetic/unfree-leak\";\n"
                     "    publicKey = \"synthetic-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
-                    "    mode = \"end-of-phase\";\n"
+                    "    mode = \"incremental\";\n"
                     "    excludedPaths = [ (toString pkgs.vscode) ];\n"
                     "    excludedDerivations = [];\n"
                     "    bundles = [];\n"
@@ -1656,35 +1657,6 @@ def _run_suite(args):
                     else:
                         raise AssertionError("publication succeeded with an unavailable registry")
 
-                push_fail_state = work / "push-failure"
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-                    try:
-                        cache.publish_once(
-                            push_fail_state,
-                            {
-                                "inventory": {
-                                    "outputs": [fixture["late"]["path"]],
-                                    "derivations": [Path(fixture["late"]["drv"]).name],
-                                    "excluded": [],
-                                },
-                                **publisher_settings,
-                            },
-                            phase="push-unavailable-registry",
-                        )
-                    except subprocess.CalledProcessError:
-                        push_fail_events = read_records(push_fail_state / "timings.jsonl")
-                        assert any(
-                            event["kind"] == "cache-upload" and event["returncode"] != 0
-                            for event in push_fail_events
-                        )
-                        assert any(
-                            event["kind"] == "cache-error"
-                            and event["phase"] == "push-unavailable-registry"
-                            for event in push_fail_events
-                        )
-                    else:
-                        raise AssertionError("oranc push succeeded with an unavailable registry")
-
             rendered_summary = render(state)
             print(rendered_summary)
         finally:
@@ -1708,7 +1680,7 @@ def _run_suite(args):
                 "forged key-name and rotated-out signing key rejected and re-uploaded",
                 "file:// bootstrap cache preserves upstream signatures",
                 "restricted bundle exclusion and runtime reference truncation",
-                "incremental and end-of-phase publication parity",
+                "incremental selective publication after substitution",
                 "clean store multi-cache restore and zero duplicate upload on rerun",
                 "authenticated cache read and interrupted NAR fallback without credential leakage",
             ],

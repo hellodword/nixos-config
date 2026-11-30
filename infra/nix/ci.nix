@@ -46,7 +46,6 @@ let
         {
           name = buildName;
           jobs = builtins.attrNames build ++ (if driverKvm then [ ] else driverJobs);
-          required = true;
           vm = null;
           kvm = false;
           maxJobs = 1;
@@ -58,7 +57,6 @@ let
             {
               name = driverGroupName;
               jobs = driverJobs;
-              required = true;
               vm = null;
               kvm = true;
               maxJobs = 1;
@@ -70,7 +68,6 @@ let
       ++ map (group: {
         inherit (group) name;
         jobs = builtins.attrNames group.checks;
-        required = group.required or true;
         vm = "nixos";
         kvm = true;
         maxJobs = group.maxJobs or 1;

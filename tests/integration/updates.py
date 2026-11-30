@@ -106,7 +106,6 @@ class UpdateCandidate(unittest.TestCase):
                     self.assertEqual(values["changed"], "true")
                     self.assertEqual(values["sha"], git("rev-parse", "HEAD"))
                     self.assertEqual(json.loads(git("show", "HEAD:flake.lock")), candidate)
-                    git("bundle", "verify", str(state / "candidate.bundle"))
                     self.assertEqual(json.loads((state / "update.json").read_text())["base"], base)
                 else:
                     self.assertEqual(values, {"changed": "false"})
@@ -180,7 +179,6 @@ class UpdateCandidate(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
-                git(directory, "bundle", "verify", str(state / "candidate.bundle"))
                 return (
                     json.loads((state / "update.json").read_text()),
                     dict(line.split("=", 1) for line in output.read_text().splitlines()),
@@ -293,7 +291,8 @@ class UpdateCandidate(unittest.TestCase):
             self.assertEqual(laptop_rec["base"], remote_rec["head"])
             self.assertEqual(sorted(laptop_rec["lockfiles"]), ["flake.lock", "infra/flake.lock"])
             self.assertNotEqual(remote_rec["branch"], laptop_rec["branch"])
-            self.assertNotEqual(remote_out["artifact"], laptop_out["artifact"])
+            self.assertEqual(remote_out["sha"], remote_rec["head"])
+            self.assertEqual(laptop_out["sha"], laptop_rec["head"])
 
 
 if __name__ == "__main__":

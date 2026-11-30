@@ -134,7 +134,7 @@ def _target_identity(attempt, item):
     return (attempt, item["drv"], tuple(sorted(item.get("outputs") or ())))
 
 
-def evaluate_group_targets(manifest, events, pass_name, *, vm_only=False, required_only=False):
+def evaluate_group_targets(manifest, events, pass_name, *, vm_only=False):
     scoped = [event for event in events if event.get("pass") == pass_name]
     attempts = {event["phase"]: event["attempt"] for event in scoped if event["kind"] == "build-start"}
     completed = {event["attempt"]: event for event in scoped if event["kind"] == "build"}
@@ -147,13 +147,9 @@ def evaluate_group_targets(manifest, events, pass_name, *, vm_only=False, requir
     results = []
     for group in manifest.get("groups", []):
         group_name = group["name"]
-        group_required = group.get("required", True)
         for item in group.get("entries", []):
             is_vm = bool(item.get("vm") or group.get("vm"))
-            is_required = bool(item.get("required", group_required))
             if vm_only and not is_vm:
-                continue
-            if required_only and not is_required:
                 continue
             attempt = attempts.get(group_name)
             if attempt is None:
@@ -162,7 +158,6 @@ def evaluate_group_targets(manifest, events, pass_name, *, vm_only=False, requir
                     "phase": group_name,
                     "pass": pass_name,
                     "attempt": None,
-                    "required": is_required,
                     "vm": is_vm,
                     "success": False,
                     "source": "skipped",
@@ -196,7 +191,6 @@ def evaluate_group_targets(manifest, events, pass_name, *, vm_only=False, requir
                 "phase": group_name,
                 "pass": pass_name,
                 "attempt": attempt,
-                "required": is_required,
                 "vm": is_vm,
                 "success": success,
                 "source": canonical_source,
@@ -216,7 +210,7 @@ def verify_results(state, pass_name="candidate"):
         raise RuntimeError(f"CI manifest not found in {state}")
     manifest = load_manifest(state)
     events = read_records(state / "timings.jsonl")
-    required_targets = evaluate_group_targets(manifest, events, pass_name, required_only=True)
+    required_targets = evaluate_group_targets(manifest, events, pass_name)
     if not required_targets:
         raise RuntimeError(f"Manifest in {state} defines no required CI targets")
     completed = {

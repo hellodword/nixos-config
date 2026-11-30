@@ -101,7 +101,7 @@ def build_parser():
     add_state_argument(cache_parser, state_required=False)
     cache_parser.add_argument(
         "operation",
-        choices=["configure-client", "start", "serve", "checkpoint", "stop", "publish"],
+        choices=["configure-client", "start", "serve", "checkpoint", "stop"],
         help="Cache client or publication lifecycle operation",
     )
     cache_parser.add_argument("--phase", default="publication", help="Checkpoint or publication phase label")

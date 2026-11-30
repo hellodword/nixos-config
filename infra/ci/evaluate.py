@@ -239,7 +239,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
         if private_builds and not has_private_group:
             resolved_groups.append({
                 "name": "private",
-                "required": True,
                 "vm": None,
                 "kvm": False,
                 "maxJobs": 1,
@@ -248,7 +247,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                         "name": item["name"],
                         "drv": item["drv"],
                         "outputs": item["outputs"],
-                        "required": True,
                         "vm": False,
                     }
                     for item in private_builds
@@ -258,7 +256,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
         for group in raw_groups:
             group_name = group["name"]
             group_vm = group.get("vm")
-            group_required = bool(group.get("required", True))
             entries = []
             if group_name == "private" and private_builds:
                 entries.extend(
@@ -266,7 +263,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                         "name": item["name"],
                         "drv": item["drv"],
                         "outputs": item["outputs"],
-                        "required": group_required,
                         "vm": False,
                     }
                     for item in private_builds
@@ -277,7 +273,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                         "name": job_ref["name"],
                         "drv": job_ref["drv"],
                         "outputs": job_ref["outputs"],
-                        "required": group_required,
                         "vm": bool(group_vm),
                     })
                 else:
@@ -296,7 +291,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                         "name": target_name,
                         "drv": evaluated["drvPath"],
                         "outputs": list(evaluated["outputs"].values()),
-                        "required": group_required,
                         "vm": bool(group_vm),
                     }
                     if prepares_name is not None:
@@ -313,7 +307,6 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                     entries.append(entry_item)
             resolved_groups.append({
                 "name": group_name,
-                "required": group_required,
                 "vm": group_vm,
                 "kvm": bool(group.get("kvm", False)),
                 "maxJobs": group.get("maxJobs", 1),
