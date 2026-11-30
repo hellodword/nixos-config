@@ -13,9 +13,6 @@ let
     };
   sans = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.sansSerif;
   tailscaleTool = (import ../nix/desktop-tools.nix { inherit pkgs; }).tailscale;
-  localTimeZone = lib.optionalAttrs (nixosConfig.time.timeZone != null) {
-    timezone = nixosConfig.time.timeZone;
-  };
 in
 {
   config = lib.mkIf (cfg.enable && cfg.sway.enable) {
@@ -145,7 +142,7 @@ in
             critical = 50;
           };
         };
-        "clock#local" = localTimeZone // {
+        "clock#local" = {
           format = "{:%m-%d %H:%M %Z}";
           tooltip-format = "{:%A, %Y-%m-%d %H:%M %Z}\n\n<tt>{calendar}</tt>";
           calendar = {

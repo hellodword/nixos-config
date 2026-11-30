@@ -67,6 +67,7 @@ let
       enable_android=0
       pull_policy="missing"
       net_none=0
+      has_tz_arg=0
       docker_args=()
       while (($# > 0)); do
         case "$1" in
@@ -102,6 +103,18 @@ let
             docker_args+=("$1")
             shift
             ;;
+          -e | --env)
+            if (($# >= 2)) && [[ "$2" == TZ || "$2" == TZ=* ]]; then
+              has_tz_arg=1
+            fi
+            docker_args+=("$1")
+            shift
+            ;;
+          -eTZ | -eTZ=* | --env=TZ | --env=TZ=*)
+            has_tz_arg=1
+            docker_args+=("$1")
+            shift
+            ;;
           *)
             docker_args+=("$1")
             shift
@@ -123,7 +136,19 @@ let
       ro_mounts=()
       cache_mounts=()
       cache_dirs=()
+      tz_env_args=()
       cache_env_args=()
+
+      if ((has_tz_arg == 0)); then
+        if [[ -n "''${TZ:-}" ]]; then
+          tz_env_args+=(-e "TZ=$TZ")
+        else
+          tz_target="$(realpath -e /etc/localtime 2>/dev/null || true)"
+          if [[ "$tz_target" == */zoneinfo/* ]]; then
+            tz_env_args+=(-e "TZ=''${tz_target#*/zoneinfo/}")
+          fi
+        fi
+      fi
 
       if ((net_none == 0)); then
         if [[ -n "$local_cache_addr" ]]; then
@@ -284,6 +309,7 @@ let
         "''${cache_mounts[@]}"
         "''${android_args[@]}"
         -w "/workspaces/$repo_name"
+        "''${tz_env_args[@]}"
         "''${cache_env_args[@]}"
         "''${docker_args[@]}"
         "$image_id"

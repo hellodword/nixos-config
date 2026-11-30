@@ -430,6 +430,20 @@ in
             "profile=$(sed -n 's/.*\\(--profile=[^ ]*\\).*/\\1/p' \"$(command -v firefox)\") && "
             "test -n \"$profile\" && /run/wrappers/bin/firejail --quiet \"$profile\" -- test ! -e /persist/firejail-canary.txt",
         )
+        original_localtime = machine.succeed("readlink /etc/localtime").strip()
+        try:
+            machine.succeed("ln -sfn /etc/zoneinfo/Asia/Tokyo /etc/localtime")
+            xpcshell_expr = (
+                'const sb = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), { wantGlobalProperties: [] }); '
+                'print(Cu.evalInSandbox("JSON.stringify([Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(Date.UTC(2026, 0, 15)).getTimezoneOffset()])", sb)); '
+                'quit(0);'
+            )
+            tokyo_out = user(machine, f"firefox --xpcshell -e {shlex.quote(xpcshell_expr)} 2>/dev/null").strip().splitlines()[-1]
+            assert json.loads(tokyo_out) == ["Asia/Tokyo", -540], tokyo_out
+            london_out = user(machine, f"TZ=Europe/London firefox --xpcshell -e {shlex.quote(xpcshell_expr)} 2>/dev/null").strip().splitlines()[-1]
+            assert json.loads(london_out) == ["Europe/London", 0], london_out
+        finally:
+            machine.succeed(f"ln -sfn {shlex.quote(original_localtime)} /etc/localtime")
 
     failures = []
     outcomes = []
