@@ -67,6 +67,8 @@ in
 
         start_all()
         server.wait_for_unit("site-files-browser.service")
+        server.wait_for_unit("site-files-dav.service")
+        server.wait_until_succeeds("test -S /run/site-files-browser/filebrowser.sock && test -S /run/site-files-dav/dufs.sock")
         server.wait_for_unit("site-files-smb.service")
         server.wait_for_unit("docker.service")
         server.succeed("site-files-certificate")
@@ -77,7 +79,7 @@ in
             client.succeed("umask 077; cat > /tmp/" + destination + " <<'CERT'\n" + server.succeed("cat /var/lib/site-files/private/clients/devices/workstation/" + source) + "CERT")
         base = "curl --max-time 30 --fail --silent --show-error --cacert /tmp/ca.crt "
         identity = "--cert /tmp/device.crt --key /tmp/device.key "
-        root = "/home/developer/Downloads/dufs"
+        root = "/home/developer/Downloads/shared"
 
         def request(args, path="/", port=8443):
             return client.succeed(base + (identity if port == 8443 else "") + args + " " + shlex.quote(f"https://files.test:{port}{path}"))
@@ -93,32 +95,69 @@ in
             client.fail(base + "-H 'Host: files.test:8444' https://files.test:8443/")
 
         def login(account, password):
-            request(f"-c /tmp/{account}.cookies -F act=login -F uname={account} -F cppwd={password} -F uhash=x")
+            headers = request(
+                f"-D - -o /dev/null -c /tmp/{account}.cookies -X POST -H " + shlex.quote(f"X-Password: {password}"),
+                f"/api/auth/login?username={account}",
+            ).lower()
+            cookies = [line for line in headers.splitlines() if line.startswith("set-cookie:") and "filebrowser_quantum_jwt=" in line]
+            assert cookies, headers
+            for line in cookies:
+                assert "httponly" in line and "secure" in line and "samesite=lax" in line, line
+                assert "domain=" not in line and "samesite=strict" not in line, line
             client.succeed(f"test -s /tmp/{account}.cookies")
+
+        def browser_read(account):
+            return json.loads(
+                request(f"-b /tmp/{account}.cookies", "/api/resources?source=files&path=/browser.txt&content=true")
+            )["content"]
 
         with subtest("browser sessions and WebDAV share the file tree"):
             for account, path in (("admin", "/"), ("user", "/user/")):
                 login(account, account + "-test-password")
-                request(f"-b /tmp/{account}.cookies -X PUT -H 'Content-Type: text/plain' --data 'browser upload'", path + "browser.txt")
-                assert request(f"-b /tmp/{account}.cookies", path + "browser.txt") == "browser upload"
+                request(
+                    f"-b /tmp/{account}.cookies -X POST -H 'Content-Type: text/plain' --data 'browser upload'",
+                    "/api/resources?source=files&path=/browser.txt&override=true",
+                )
+                assert browser_read(account) == "browser upload"
                 auth = f"-u {account}:{account}-test-password"
+                assert request(auth, path + "browser.txt") == "browser upload"
                 request(auth + " -X MKCOL", path + "webdav")
                 request(auth + " -X PUT --data 'WebDAV upload'", path + "webdav/file.txt")
                 assert request(auth, path + "webdav/file.txt") == "WebDAV upload"
                 request(auth + " -X PROPFIND -H 'Depth: 1'", path + "webdav/")
                 request(auth + " -X MOVE -H 'Destination: https://files.test:8443" + path + "webdav/moved.txt'", path + "webdav/file.txt")
                 request(auth + " -X DELETE", path + "webdav/moved.txt")
+            request(
+                "-b /tmp/admin.cookies -X POST -H 'Content-Type: text/plain' --data 'admin only'",
+                "/api/resources?source=files&path=/admin-only.txt&override=true",
+            )
+            for target, allowed in (
+                ("-b /tmp/user.cookies 'https://files.test:8443/api/resources?source=files&path=/admin-only.txt&content=true'", ("403", "404")),
+                ("-b /tmp/user.cookies 'https://files.test:8443/api/resources?source=files&path=/..%2Fadmin-only.txt&content=true'", ("403", "404")),
+                ("-u user:user-test-password 'https://files.test:8443/admin-only.txt'", ("401", "403")),
+                ("-u user:user-test-password 'https://files.test:8443/browser.txt'", ("401", "403")),
+            ):
+                status = client.succeed("curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt " + identity + "-o /dev/null -w '%{http_code}' " + target)
+                assert status in allowed, (target, status)
             server.succeed("systemctl restart site-files-accounts")
             server.wait_for_unit("site-files-browser.service")
-            client.wait_until_succeeds(base + identity + "-b /tmp/admin.cookies https://files.test:8443/browser.txt")
+            server.wait_for_unit("site-files-dav.service")
+            client.wait_until_succeeds(
+                base + identity + "-b /tmp/admin.cookies 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
+            )
             server.succeed("printf 'changed-test-password' > /run/files-fixture/user; systemctl restart site-files-accounts")
             server.wait_for_unit("site-files-browser.service")
+            server.wait_for_unit("site-files-dav.service")
             client.wait_until_succeeds(base + identity + "-u user:changed-test-password https://files.test:8443/user/browser.txt")
             # A credential change revokes sessions issued under the old account set.
-            status = client.succeed("curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt " + identity + "-b /tmp/user.cookies -w '%{http_code}' -o /tmp/old-session https://files.test:8443/user/browser.txt")
+            status = client.succeed(
+                "curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt "
+                + identity
+                + "-b /tmp/user.cookies -w '%{http_code}' -o /tmp/old-session 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
+            )
             assert status in ("401", "403"), status
             login("user", "changed-test-password")
-            assert request("-b /tmp/user.cookies", "/user/browser.txt") == "browser upload"
+            assert browser_read("user") == "browser upload"
 
         with subtest("SMB chooses the authenticated user's root"):
             client.succeed("printf 'SMB upload' > /tmp/input.txt")
@@ -182,11 +221,11 @@ in
             client.wait_until_succeeds("! systemctl is-active --quiet files-enrollment", timeout=130)
             client.succeed("test \"$(systemctl show -p ExecMainStatus --value files-enrollment)\" = 0")
             server.succeed("systemctl restart site-files-web")
-            assert request("-b /tmp/user.cookies", "/user/browser.txt") == "browser upload"
+            assert browser_read("user") == "browser upload"
             assert "phone\trevoked" in server.succeed("site-files-client list")
             status = client.succeed("curl --silent --show-error --cacert /tmp/ca.crt --cert-type P12 --cert /tmp/phone.p12:export-test-password -o /dev/null -w '%{http_code}' https://files.test:8443/")
             assert status == "403", status
-            assert request("-b /tmp/user.cookies", "/user/browser.txt") == "browser upload"
+            assert browser_read("user") == "browser upload"
 
         with subtest("HTTPS diagnostics describe the completed request"):
             body = "x" * 5000

@@ -1,6 +1,6 @@
 # 文件服务
 
-长期共享目录是 `~/Downloads/dufs`，普通账号的目录是其中的 `user`。浏览器、WebDAV 和 SMB 操作同一份文件。
+长期共享目录是 `~/Downloads/shared`，普通账号的目录是其中的 `user`。浏览器、WebDAV 和 SMB 操作同一份文件。
 
 | 入口 | 认证与范围 |
 | --- | --- |
@@ -12,7 +12,7 @@
 
 在两个端口输入 `http://` 地址，GET 和 HEAD 请求都会跳转到相同主机、实际端口、路径与查询参数的 HTTPS 地址。上传、登录和访问码提交使用 HTTPS。
 
-8443 的网页登录使用安全 Cookie，浏览器保留登录状态，Cookie 在最后访问三十天后过期。服务重启和主机重启保留会话；修改密码并部署后需要重新登录。普通退出清除当前浏览器的登录，账户页也提供退出该账号所有会话的按钮。WebDAV 使用设备证书与同一账号密码；SMB 使用账号密码。
+8443 的网页登录使用 Host-only、`SameSite=Lax` 安全 Cookie，浏览器保留登录状态，会话有效期九十天，支持通过书签打开或由 `http://` 跳转直达。服务重启和主机重启保留会话；修改密码并部署后需要重新登录。退出操作清除当前登录会话。同端口 WebDAV 使用设备证书与同一账号密码；SMB 使用账号密码。
 
 ## 配置服务端证书
 
@@ -114,7 +114,7 @@ sudo site-files-client revoke iphone
 
 证书、私钥、设备授权、账号与会话状态保存在 `/var/lib/site-files`，随 laptop profile 持久保存并纳入备份。恢复时保留 CA、私钥和授权状态的配套文件，客户端可继续使用原有信任。共享目录沿用 Downloads 的持久化；需要备份的共享资料按[备份范围](backup.md)另行选择。
 
-服务准备共享目录的属主、共享组与组继承权限，网页和 SMB 创建的文件允许本机用户通过共享组读写。本机新建或移入的文件沿用其 Unix 权限；可用 `namei -l ~/Downloads/dufs/user` 检查目录权限。
+服务准备共享目录的属主、共享组与组继承权限，网页、WebDAV 和 SMB 创建的文件允许本机用户通过共享组读写。本机新建或移入的文件沿用其 Unix 权限；可用 `namei -l ~/Downloads/shared/user` 检查目录权限。
 
 ## 临时分享
 
@@ -167,9 +167,9 @@ smbclient //localhost/files -U user --client-protection=encrypt
 
 ```sh
 sudo journalctl -u site-files-web.service --all -f -o cat
-sudo journalctl -u site-files-browser.service -f -o cat
+sudo journalctl -u site-files-browser.service -u site-files-dav.service -f -o cat
 ```
 
 请求日志随系统 journal 持久保存和轮转；空闲临时入口的 404 也会记录。服务状态可从 `systemctl status 'site-files-*'` 查看。
 
-Copyparty 通过卷权限区分两个账号，Samba 按认证身份选择共享根目录。文件后端与 HAProxy 前端各有独立的文件系统视图和私有网络空间，主机端口由 systemd 转发；PROXY protocol 保留客户端 IP 与入口端口。访问来源沿用[本地网络策略](network.md)。
+`:8443` 由前置 HAProxy 按请求特征在同端口分流：网页界面由 FileBrowser Quantum 按账号目录范围隔离，WebDAV 与命令行 HTTP Basic/Digest 请求由 Dufs 按路径权限处理；Samba 按认证身份选择共享根目录。各后端与 HAProxy 前端均有独立的文件系统视图和私有网络空间，主机端口由 systemd 转发；PROXY protocol 保留客户端 IP 与入口端口。访问来源沿用[本地网络策略](network.md)。

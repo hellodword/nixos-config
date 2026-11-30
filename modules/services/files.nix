@@ -62,37 +62,6 @@ let
       removeAttrs sambaSettings [ "global" ]
     ))
   ];
-  browserConfig = pkgs.writeText "site-files-browser.conf" ''
-    [global]
-      i: unix:660:site-files-web:/run/site-files-browser/copyparty.sock
-      http-only
-      no-crt
-      rproxy: 1
-      usernames
-      logout: 720
-      ses-db: ${state}/browser/sessions.db
-      hist: ${state}/browser/history
-      chmod-f: 660
-      chmod-d: 2770
-      xvol
-      no-html
-      no-mime
-      no-readme
-      no-logues
-      no-thumb
-      dav-auth
-      daw
-
-    [/]
-      /srv/files
-      accs:
-        rwmd.: admin
-
-    [/user]
-      /srv/files/user
-      accs:
-        rwmd.: admin, user
-  '';
   webConfig = pkgs.writeText "site-files-haproxy.conf" ''
     global
       nbthread 1
@@ -153,6 +122,9 @@ let
       acl device_present ssl_c_used
       acl device_verified ssl_c_verify 0
       acl device_allowed ssl_c_der,sha2(256),hex -m str -f /run/credentials/site-files-web.service/devices
+      acl webdav_auth req.hdr(Authorization) -m beg -i "basic " "digest "
+      acl webdav_method method PROPFIND PROPPATCH MKCOL COPY MOVE LOCK UNLOCK OPTIONS
+      acl browser_session req.cook(filebrowser_quantum_jwt) -m found
       acl text_body req.hdr(Content-Type),field(1,;),lower -m reg ^text/ ^application/(.*[+])?(json|xml)$ ^application/(x-www-form-urlencoded|javascript|x-javascript|graphql|yaml|x-yaml|toml|x-ndjson)$
       acl encoded_body req.hdr(Content-Encoding) -m found
       acl plain_body req.hdr(Content-Encoding) -i identity
@@ -176,10 +148,16 @@ let
       http-after-response set-header X-Content-Type-Options nosniff if !temporary
       http-after-response set-var(txn.response_headers) res.hdrs
       use_backend temporary if temporary
+      use_backend webdav if webdav_auth or webdav_method !browser_session
       default_backend browser
 
     backend browser
-      server browser /run/site-files-browser/copyparty.sock
+      http-response replace-header Set-Cookie ^(.*?);\s*Domain=[^;]+(.*)$ \1\2
+      http-response replace-header Set-Cookie ^(.*?);\s*SameSite=Strict(.*)$ \1;\ SameSite=Lax\2
+      server browser /run/site-files-browser/filebrowser.sock
+
+    backend webdav
+      server webdav /run/site-files-dav/dufs.sock
 
     backend temporary
       # Browser cookies are shared across ports on the same host.
@@ -247,7 +225,7 @@ in
     };
     root = lib.mkOption {
       type = lib.types.str;
-      default = "${home}/Downloads/dufs";
+      default = "${home}/Downloads/shared";
     };
     adminPasswordFile = lib.mkOption {
       type = lib.types.str;
@@ -394,22 +372,33 @@ in
           UMask = "0007";
         };
         script = ''
-          ${pkgs.coreutils}/bin/install -d -m 2770 -o site-files-admin -g site-files-admin ${lib.escapeShellArg cfg.root}
+          ${pkgs.coreutils}/bin/install -d -m 2770 -o ${lib.escapeShellArg cfg.user} -g site-files-admin ${lib.escapeShellArg cfg.root}
           ${pkgs.coreutils}/bin/install -d -m 2770 -o site-files-user -g site-files-share ${lib.escapeShellArg "${cfg.root}/user"}
         '';
       };
       site-files-accounts = {
         description = "Load native file-service accounts";
         wantedBy = [ "multi-user.target" ];
-        after = [ "sops-install-secrets.service" ];
+        requires = [ "site-files-directories.service" ];
+        after = [
+          "sops-install-secrets.service"
+          "site-files-directories.service"
+        ];
         path = [
-          pkgs.copyparty-min
+          pkgs.filebrowser-quantum
+          pkgs.openssl
           pkgs.samba
         ];
         serviceConfig = isolated // {
           Type = "oneshot";
           RemainAfterExit = true;
           Restart = "no";
+          RestrictSUIDSGID = false;
+          CapabilityBoundingSet = [
+            "CAP_CHOWN"
+            "CAP_DAC_OVERRIDE"
+            "CAP_FOWNER"
+          ];
           RuntimeDirectory = "site-files-smb";
           RuntimeDirectoryMode = "0750";
           RuntimeDirectoryPreserve = true;
@@ -419,16 +408,19 @@ in
             "${state}/browser"
             "/run/site-files-smb"
           ];
+          BindReadOnlyPaths = isolated.BindReadOnlyPaths ++ [
+            "${cfg.root}:/srv/files"
+          ];
           LoadCredential = [
             "admin:${cfg.adminPasswordFile}"
             "user:${cfg.userPasswordFile}"
           ];
           Environment = "XDG_CONFIG_HOME=/tmp";
-          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/files/accounts.py} ${sambaConfig} ${state}";
+          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/files/accounts.py} ${sambaConfig} ${state} site-files-browser";
         };
       };
       site-files-browser = {
-        description = "Authenticated file browser and WebDAV";
+        description = "Authenticated web file manager";
         wantedBy = [ "multi-user.target" ];
         requires = [
           "site-files-directories.service"
@@ -446,7 +438,7 @@ in
             "site-files-admin"
             "site-files-share"
           ];
-          # Copyparty creates directories with the shared parent's setgid bit.
+          # Preserve the shared parent's setgid bit when creating directories.
           RestrictSUIDSGID = false;
           RuntimeDirectory = "site-files-browser";
           RuntimeDirectoryMode = "0750";
@@ -456,18 +448,53 @@ in
             "${state}/browser"
             "/run/site-files-browser"
           ];
-          LoadCredential = [ "accounts:${state}/accounts/copyparty.conf" ];
+          LoadCredential = [ "config.yaml:${state}/accounts/filebrowser.yaml" ];
           Environment = "XDG_CONFIG_HOME=${state}/browser";
-          ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.copyparty-min}/bin/copyparty -c ${browserConfig} -c /run/credentials/site-files-browser.service/accounts";
+          ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.filebrowser-quantum}/bin/filebrowser-quantum -c /run/credentials/site-files-browser.service/config.yaml --no-input";
+        };
+      };
+      site-files-dav = {
+        description = "Authenticated WebDAV file endpoint";
+        wantedBy = [ "multi-user.target" ];
+        requires = [
+          "site-files-directories.service"
+          "site-files-accounts.service"
+        ];
+        after = [
+          "site-files-directories.service"
+          "site-files-accounts.service"
+        ];
+        partOf = [ "site-files-accounts.service" ];
+        serviceConfig = isolated // {
+          User = "site-files-browser";
+          Group = "site-files-web";
+          SupplementaryGroups = [
+            "site-files-admin"
+            "site-files-share"
+          ];
+          RestrictSUIDSGID = false;
+          RuntimeDirectory = "site-files-dav";
+          RuntimeDirectoryMode = "0750";
+          RuntimeDirectoryPreserve = true;
+          BindPaths = [
+            "${cfg.root}:/srv/files"
+            "/run/site-files-dav"
+          ];
+          LoadCredential = [ "config.yaml:${state}/accounts/dufs.yaml" ];
+          ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.dufs}/bin/dufs -c /run/credentials/site-files-dav.service/config.yaml";
         };
       };
       site-files-web = {
         description = "File-service HTTPS endpoints";
         wantedBy = [ "multi-user.target" ];
-        wants = [ "site-files-browser.service" ];
+        wants = [
+          "site-files-browser.service"
+          "site-files-dav.service"
+        ];
         requires = [ "site-files-client-authority.service" ];
         after = [
           "site-files-browser.service"
+          "site-files-dav.service"
           "site-files-client-authority.service"
         ];
         unitConfig.ConditionPathExists = "${state}/server.crt";
@@ -479,6 +506,7 @@ in
           BindPaths = [ "/run/site-files-web" ];
           BindReadOnlyPaths = isolated.BindReadOnlyPaths ++ [
             "/run/site-files-browser"
+            "/run/site-files-dav"
             "/run/site-httpserver/socket"
             "/run/systemd/journal/dev-log"
           ];
