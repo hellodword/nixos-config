@@ -1001,13 +1001,21 @@ in
         for name, command in (
             ("collector", "${devTools.dns-collector}/bin/go-dnscollector -config collector.json"),
             ("dnsproxy", "${devTools.dnsproxy}/bin/dnsproxy --config-path proxy.json"),
+        ):
+            target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
+        target.wait_until_succeeds(f"test -S {directory}/dnstap.sock")
+        target.wait_for_open_port(11554, addr="127.0.0.1")
+        for name, command in (
             ("dnsdist", "${devTools.dnsdist}/bin/dnsdist --supervised --disable-syslog -C dnsdist.conf"),
             ("proxy", "${devTools.sing-box}/bin/sing-box run -c sing-box.json"),
         ):
             target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
-        target.wait_until_succeeds("dig @127.0.0.1 -p 11553 +short tools.example.org | grep -Fx 192.168.1.20")
+        target.wait_for_open_port(11080, addr="127.0.0.1")
+        target.wait_until_succeeds(
+            "dig @127.0.0.1 -p 11553 +short tools.example.org | grep -Fx 192.168.1.20 && "
+            "journalctl -u devtools-collector --no-pager | grep -q tools.example.org"
+        )
         target.succeed("curl --fail --max-time 15 --proxy socks5h://127.0.0.1:11080 http://198.51.100.30:18080/")
-        target.wait_until_succeeds("journalctl -u devtools-collector --no-pager | grep tools.example.org")
         target.succeed("systemctl stop devtools-collector devtools-dnsproxy devtools-dnsdist devtools-proxy")
   '')
   + indentBody ''

@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 from urllib.parse import urlsplit
 
@@ -96,50 +97,61 @@ def collect_targets(catalog):
     return targets
 
 
-def probe_single(url, output, *, curl, timeout):
-    result = subprocess.run(
-        [
-            curl,
-            "--http2",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            str(timeout),
-            "--retry",
-            "2",
-            "--retry-delay",
-            "1",
-            "--max-filesize",
-            "33554432",
-            "--proto",
-            "=http,https",
-            "--proto-redir",
-            "=http,https",
-            "--output",
-            str(output),
-            "--write-out",
-            "%{http_code}",
-            url,
-        ],
-        capture_output=True,
-        text=True,
-        timeout=timeout * 3 + 15,
-    )
-    code = result.stdout.strip()
-    if result.returncode != 0:
-        detail = result.stderr.strip() or f"curl exit {result.returncode}"
-        return f"{detail} (HTTP {code})" if code and code != "000" else detail
-    if code != "200":
-        return f"HTTP {code}"
-    if not output.is_file() or output.stat().st_size == 0:
-        return "empty response body"
-    return None
+PERMANENT_HTTP_ERRORS = {"400", "401", "404", "410"}
 
 
-def fetch_all(urls, stage, *, curl="curl", parallel_max=6, timeout=60):
+def probe_single(url, output, *, curl, timeout, retry_delays=(1.5, 3.0, 6.0)):
+    last_error = "request failed"
+    for delay in (0.0, *retry_delays):
+        if delay > 0:
+            time.sleep(delay)
+        output.unlink(missing_ok=True)
+        result = subprocess.run(
+            [
+                curl,
+                "--http2",
+                "--location",
+                "--silent",
+                "--show-error",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                str(timeout),
+                "--max-filesize",
+                "33554432",
+                "--proto",
+                "=http,https",
+                "--proto-redir",
+                "=http,https",
+                "--output",
+                str(output),
+                "--write-out",
+                "%{http_code}",
+                url,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 15,
+        )
+        code = result.stdout.strip()
+        if result.returncode == 0 and code == "200":
+            if output.is_file() and output.stat().st_size > 0:
+                return None
+            last_error = "empty response body"
+            continue
+        if code in PERMANENT_HTTP_ERRORS:
+            output.unlink(missing_ok=True)
+            return f"HTTP {code}"
+        if result.returncode != 0:
+            detail = result.stderr.strip() or f"curl exit {result.returncode}"
+            last_error = f"{detail} (HTTP {code})" if code and code != "000" else detail
+        else:
+            last_error = f"HTTP {code}"
+    output.unlink(missing_ok=True)
+    return last_error
+
+
+def fetch_all(urls, stage, *, curl="curl", parallel_max=2, timeout=60, retry_delays=(1.5, 3.0, 6.0)):
     unique = list(dict.fromkeys(urls))
     if not unique:
         return {}, {}
@@ -152,7 +164,7 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=6, timeout=60):
     config_path = stage / "curl-batch.cfg"
     config_path.write_text("".join(config_lines))
 
-    batch = subprocess.run(
+    subprocess.run(
         [
             curl,
             "--http2",
@@ -168,7 +180,7 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=6, timeout=60):
             "--max-time",
             str(timeout),
             "--retry",
-            "3",
+            "2",
             "--retry-delay",
             "1",
             "--max-filesize",
@@ -187,9 +199,14 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=6, timeout=60):
 
     errors = {}
     for url, path in paths.items():
-        if batch.returncode != 0 or not path.is_file() or path.stat().st_size == 0:
-            path.unlink(missing_ok=True)
-            error = probe_single(url, path, curl=curl, timeout=timeout)
+        if not path.is_file() or path.stat().st_size == 0:
+            error = probe_single(
+                url,
+                path,
+                curl=curl,
+                timeout=timeout,
+                retry_delays=retry_delays,
+            )
             if error is not None:
                 errors[url] = error
     return paths, errors
@@ -275,7 +292,16 @@ def validate_shadowrocket(target, path):
         raise ValueError("Shadowrocket rule list contains no active rules")
 
 
-def check_catalog(catalog, *, curl="curl", sing_box="sing-box", regex_tool="route-regex", parallel_max=6, timeout=60):
+def check_catalog(
+    catalog,
+    *,
+    curl="curl",
+    sing_box="sing-box",
+    regex_tool="route-regex",
+    parallel_max=2,
+    timeout=60,
+    retry_delays=(1.5, 3.0, 6.0),
+):
     if isinstance(catalog, Path):
         catalog = tomllib.loads(catalog.read_text())
     targets = collect_targets(catalog)
@@ -288,6 +314,7 @@ def check_catalog(catalog, *, curl="curl", sing_box="sing-box", regex_tool="rout
             curl=curl,
             parallel_max=parallel_max,
             timeout=timeout,
+            retry_delays=retry_delays,
         )
         validated_cache = {}
         pattern_owners = {}
@@ -386,7 +413,7 @@ def main():
     parser.add_argument("--curl", default="curl")
     parser.add_argument("--sing-box", default="sing-box")
     parser.add_argument("--regex-tool", default="route-regex")
-    parser.add_argument("--parallel-max", type=int, default=6)
+    parser.add_argument("--parallel-max", type=int, default=2)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
 

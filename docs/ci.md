@@ -41,7 +41,7 @@
 | 阶段 | 内容 |
 | --- | --- |
 | 准备与启动缓存 | 磁盘清理、swap/KVM/Nix 卷初始化，按 `infra#oranc.outPath` 恢复或构建 `oranc` 闭包（`master` 未命中且归档不超过 `512 MiB` 时写回 Actions Cache） |
-| 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、按作用域选择 `nixpkgs` 或 `nixpkgs-remote` 的 `tests.integration.cache` 与 `tests.integration.rule_sets`，以及 `tests.integration.updates`） |
+| 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、按作用域选择 `nixpkgs` 或 `nixpkgs-remote` 的 `tests.integration.cache`、`tests.integration.updates`，以及 `laptop` 作用域的 `tests.integration.rule_sets`） |
 | `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含 `lint`、领域检查与未命中缓存 VM 的 `.driver` 准备目标），完成 `publish-dependencies` 检查点后按 `maxJobs = 1` 顺序执行 `vm-network-backup`（`vm-network-dns`、`vm-network`、`vm-backup`、`vm-files`）、`vm-desktop`（`vm-desktop-sway`、`vm-desktop-plasma`）、`vm-applications`（`vm-applications-sway`、`vm-applications-plasma`） |
 | `remote` 执行组 | 先构建无 KVM 需求的 `dependencies`，当 `vm-vps` 未命中缓存时在 `kvm = true` 组构建 `vm-vps-driver`（含 `vpsBootstrap` BIOS/UEFI 磁盘镜像）并以 `maxJobs = 1` 执行 `vm-vps` |
 | 汇总、交付与收尾 | 核对必需目标、排空 `publish-results` 检查点、（`update` 下执行 `preflight` 与 PR 原子快进、）运行可选 `release` 钩子、采集内核/OOM 日志、输出 Summary 并上传诊断制品 |

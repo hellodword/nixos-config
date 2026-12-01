@@ -182,9 +182,18 @@ class NetworkConfiguration(unittest.TestCase):
                 "/html.list": (200, b"<!doctype html><html><body>not a rule list</body></html>"),
             }
 
+            counts = {}
+            lock = threading.Lock()
+
             class Handler(BaseHTTPRequestHandler):
                 def do_GET(self):
-                    code, body = payloads.get(self.path, (404, b"Not Found"))
+                    with lock:
+                        hit = counts.get(self.path, 0) + 1
+                        counts[self.path] = hit
+                    if self.path == "/flaky.list":
+                        code, body = (403, b"Forbidden") if hit == 1 else (200, b"DOMAIN-SUFFIX,flaky.example.com\n")
+                    else:
+                        code, body = payloads.get(self.path, (404, b"Not Found"))
                     self.send_response(code)
                     self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
@@ -207,7 +216,7 @@ class NetworkConfiguration(unittest.TestCase):
                     "rule_sets": {
                         "bin-set": {
                             "url": f"{base}/domain.srs",
-                            "shadowrocket": [f"RULE-SET,{base}/domain.list"],
+                            "shadowrocket": [f"RULE-SET,{base}/flaky.list"],
                         },
                         "src-set": {
                             "url": f"{base}/domain.json",
@@ -220,9 +229,11 @@ class NetworkConfiguration(unittest.TestCase):
                         },
                     },
                 }
-                passed = checker.check_catalog(valid_catalog, timeout=10)
+                passed = checker.check_catalog(valid_catalog, timeout=10, retry_delays=(0.05,))
                 self.assertEqual(passed["failures"], [])
                 self.assertEqual(passed["checked_targets"], 6)
+                self.assertEqual(counts["/domain.srs"], 1)
+                self.assertGreaterEqual(counts["/flaky.list"], 2)
 
                 broken_catalog = {
                     "rule_set_defaults": {"type": "remote", "format": "binary"},
@@ -240,7 +251,7 @@ class NetworkConfiguration(unittest.TestCase):
                         },
                     },
                 }
-                failed = checker.check_catalog(broken_catalog, timeout=10)
+                failed = checker.check_catalog(broken_catalog, timeout=10, retry_delays=(0.05,))
                 by_pair = {(item["tag"], item["client"]): item["error"] for item in failed["failures"]}
                 self.assertIn("404", by_pair[("missing-set", "sing-box")])
                 self.assertIn("HTML", by_pair[("missing-set", "shadowrocket")])
