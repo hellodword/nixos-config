@@ -161,6 +161,14 @@ in
           directory = ".ssh";
           mode = "0700";
         }
+        {
+          directory = ".pki";
+          mode = "0700";
+        }
+        {
+          directory = ".config/site-files";
+          mode = "0700";
+        }
         ".config/git"
         ".config/mozilla/firefox"
         ".cache/mozilla/firefox"

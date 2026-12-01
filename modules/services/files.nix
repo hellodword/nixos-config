@@ -7,6 +7,7 @@
 let
   cfg = config.site.files;
   tools = import ../../nix/files.nix { inherit pkgs; };
+  clientTool = tools.client cfg.user;
   hardening = import ../../lib/service-hardening.nix;
   home = config.users.users.${cfg.user}.home;
   state = "/var/lib/site-files";
@@ -253,6 +254,7 @@ in
         default = [
           ".ssh"
           ".gnupg"
+          ".pki"
           ".aws"
           ".kube"
           ".docker"
@@ -278,6 +280,7 @@ in
           "${state}/browser"
           "/etc/ssh"
           "${home}/.config/sops"
+          "${home}/.config/site-files"
         ];
         description = "Absolute paths excluded from temporary sharing, including bind-mount aliases.";
       };
@@ -328,8 +331,14 @@ in
         group = "site-files-web";
       };
     };
+    programs.chromium.extraOpts.AutoSelectCertificateForUrls = [
+      (builtins.toJSON {
+        pattern = "https://*:${toString cfg.httpsPort}";
+        filter.ISSUER.CN = "File service device CA";
+      })
+    ];
     environment.systemPackages = [
-      tools.client
+      clientTool
       (tools.certificate cfg.certificateConfigFile)
       (tools.httpserver {
         inherit (cfg) user;
@@ -528,7 +537,7 @@ in
           Type = "oneshot";
           RemainAfterExit = true;
           UMask = "0077";
-          ExecStart = "${tools.client}/bin/site-files-client init";
+          ExecStart = "${clientTool}/bin/site-files-client init";
         };
       };
       site-files-smb = {

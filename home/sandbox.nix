@@ -72,6 +72,7 @@ let
         noblacklist ''${PICTURES}
         mkdir ''${HOME}/dev
         mkdir ''${HOME}/share
+        mkdir ''${HOME}/.pki
         mkdir ''${HOME}/.config/google-chrome-direct
         mkdir ''${HOME}/.cache/google-chrome-direct
         whitelist ''${HOME}/dev

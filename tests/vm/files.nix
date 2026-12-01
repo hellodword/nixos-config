@@ -30,13 +30,16 @@ in
     };
     system.activationScripts.files-fixture.text = ''
       install -d -m 0700 /run/files-fixture
-      printf 'admin-test-password' > /run/files-fixture/admin
-      printf 'user-test-password' > /run/files-fixture/user
+      printf '%s' 'admin$test-password' > /run/files-fixture/admin
+      printf '%s' 'user$test-password' > /run/files-fixture/user
       cp ${credentials} /run/files-fixture/certificate.yaml
     '';
     virtualisation.memorySize = 2048;
     virtualisation.diskSize = 4096;
-    environment.systemPackages = [ pkgs.curl ];
+    environment.systemPackages = [
+      pkgs.curl
+      pkgs.nssTools
+    ];
     networking.firewall.allowedTCPPorts = [
       445
       8443
@@ -45,8 +48,18 @@ in
   };
   nodes.client = {
     networking.hosts."192.168.1.2" = [ "files.test" ];
+    programs.chromium = {
+      enable = true;
+      extraOpts.AutoSelectCertificateForUrls = [
+        (builtins.toJSON {
+          pattern = "https://*:8443";
+          filter.ISSUER.CN = "File service device CA";
+        })
+      ];
+    };
     environment.systemPackages = [
       pkgs.curl
+      pkgs.nssTools
       pkgs.samba
       pkgs.openssl
       pkgs.chromium
@@ -64,6 +77,10 @@ in
         import json
         import re
         import shlex
+        import urllib.parse
+
+        admin_pw = "admin$test-password"
+        user_pw = "user$test-password"
 
         start_all()
         server.wait_for_unit("site-files-browser.service")
@@ -72,6 +89,13 @@ in
         server.wait_for_unit("site-files-smb.service")
         server.wait_for_unit("docker.service")
         server.succeed("site-files-certificate")
+        server.succeed(
+            "runuser -u developer -- sh -c '"
+            "install -d -m 0700 ~/.config/mozilla/firefox/default && "
+            "printf \"[Profile0]\\nName=default\\nIsRelative=1\\nPath=default\\nDefault=1\\n\" > ~/.config/mozilla/firefox/profiles.ini'"
+        )
+        server.succeed("site-files-client install")
+        server.succeed("site-files-client install")
         server.succeed("site-files-client issue workstation")
         server.wait_for_open_port(8443)
         client.succeed("cat > /tmp/ca.crt <<'CERT'\n" + server.succeed("cat /var/lib/site-files/ca.crt") + "CERT")
@@ -95,8 +119,9 @@ in
             client.fail(base + "-H 'Host: files.test:8444' https://files.test:8443/")
 
         def login(account, password):
+            encoded = urllib.parse.quote(password, safe="")
             headers = request(
-                f"-D - -o /dev/null -c /tmp/{account}.cookies -X POST -H " + shlex.quote(f"X-Password: {password}"),
+                f"-D - -o /dev/null -c /tmp/{account}.cookies -X POST -H " + shlex.quote(f"X-Password: {encoded}"),
                 f"/api/auth/login?username={account}",
             ).lower()
             cookies = [line for line in headers.splitlines() if line.startswith("set-cookie:") and "filebrowser_quantum_jwt=" in line]
@@ -111,15 +136,15 @@ in
                 request(f"-b /tmp/{account}.cookies", "/api/resources?source=files&path=/browser.txt&content=true")
             )["content"]
 
-        with subtest("browser sessions and WebDAV share the file tree"):
-            for account, path in (("admin", "/"), ("user", "/user/")):
-                login(account, account + "-test-password")
+        with subtest("browser sessions, local client install, and WebDAV share the file tree"):
+            for account, password, path in (("admin", admin_pw, "/"), ("user", user_pw, "/user/")):
+                login(account, password)
                 request(
                     f"-b /tmp/{account}.cookies -X POST -H 'Content-Type: text/plain' --data 'browser upload'",
                     "/api/resources?source=files&path=/browser.txt&override=true",
                 )
                 assert browser_read(account) == "browser upload"
-                auth = f"-u {account}:{account}-test-password"
+                auth = "-u " + shlex.quote(f"{account}:{password}")
                 assert request(auth, path + "browser.txt") == "browser upload"
                 request(auth + " -X MKCOL", path + "webdav")
                 request(auth + " -X PUT --data 'WebDAV upload'", path + "webdav/file.txt")
@@ -131,11 +156,23 @@ in
                 "-b /tmp/admin.cookies -X POST -H 'Content-Type: text/plain' --data 'admin only'",
                 "/api/resources?source=files&path=/admin-only.txt&override=true",
             )
+            assert "server\tenabled" in server.succeed("site-files-client list")
+            for db in ("/home/developer/.pki/nssdb", "/home/developer/.config/mozilla/firefox/default"):
+                certs = server.succeed(f"runuser -u developer -- certutil -L -d sql:{db}")
+                assert "Private file sharing CA" in certs and "site-files (server)" in certs, certs
+            local_body = server.succeed(
+                "runuser -u developer -- curl --max-time 30 --fail --silent --show-error "
+                "--cacert /home/developer/.config/site-files/ca.crt "
+                "--cert /home/developer/.config/site-files/client.crt "
+                "--key /home/developer/.config/site-files/client.key "
+                "-u " + shlex.quote(f"admin:{admin_pw}") + " https://localhost:8443/admin-only.txt"
+            )
+            assert local_body == "admin only", local_body
             for target, allowed in (
                 ("-b /tmp/user.cookies 'https://files.test:8443/api/resources?source=files&path=/admin-only.txt&content=true'", ("403", "404")),
                 ("-b /tmp/user.cookies 'https://files.test:8443/api/resources?source=files&path=/..%2Fadmin-only.txt&content=true'", ("403", "404")),
-                ("-u user:user-test-password 'https://files.test:8443/admin-only.txt'", ("401", "403")),
-                ("-u user:user-test-password 'https://files.test:8443/browser.txt'", ("401", "403")),
+                ("-u " + shlex.quote(f"user:{user_pw}") + " 'https://files.test:8443/admin-only.txt'", ("401", "403")),
+                ("-u " + shlex.quote(f"user:{user_pw}") + " 'https://files.test:8443/browser.txt'", ("401", "403")),
             ):
                 status = client.succeed("curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt " + identity + "-o /dev/null -w '%{http_code}' " + target)
                 assert status in allowed, (target, status)
@@ -145,10 +182,11 @@ in
             client.wait_until_succeeds(
                 base + identity + "-b /tmp/admin.cookies 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
             )
-            server.succeed("printf 'changed-test-password' > /run/files-fixture/user; systemctl restart site-files-accounts")
+            server.succeed("printf '%s' 'changed$test-password' > /run/files-fixture/user; systemctl restart site-files-accounts")
+            user_pw = "changed$test-password"
             server.wait_for_unit("site-files-browser.service")
             server.wait_for_unit("site-files-dav.service")
-            client.wait_until_succeeds(base + identity + "-u user:changed-test-password https://files.test:8443/user/browser.txt")
+            client.wait_until_succeeds(base + identity + "-u " + shlex.quote(f"user:{user_pw}") + " https://files.test:8443/user/browser.txt")
             # A credential change revokes sessions issued under the old account set.
             status = client.succeed(
                 "curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt "
@@ -156,13 +194,14 @@ in
                 + "-b /tmp/user.cookies -w '%{http_code}' -o /tmp/old-session 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
             )
             assert status in ("401", "403"), status
-            login("user", "changed-test-password")
+            login("admin", admin_pw)
+            login("user", user_pw)
             assert browser_read("user") == "browser upload"
 
         with subtest("SMB chooses the authenticated user's root"):
             client.succeed("printf 'SMB upload' > /tmp/input.txt")
-            for account, password, directory in (("admin", "admin-test-password", root),
-                                                  ("user", "changed-test-password", root + "/user")):
+            for account, password, directory in (("admin", admin_pw, root),
+                                                  ("user", user_pw, root + "/user")):
                 smb = "smbclient --configfile=/dev/null //server/files --client-protection=encrypt -U "
                 connection = smb + shlex.quote(account + "%" + password) + " -c "
                 client.succeed(connection + shlex.quote("put /tmp/input.txt smb.txt; get smb.txt /tmp/output.txt; mkdir folder"))
@@ -170,8 +209,8 @@ in
                 assert server.succeed(f"cat {directory}/smb.txt") == "SMB upload"
                 client.succeed(connection + shlex.quote("rename smb.txt renamed.txt; del renamed.txt; rmdir folder"))
             server.succeed(f"runuser -u developer -- sh -c 'printf local > {root}/local.txt; printf local > {root}/user/local.txt'")
-            assert request("-u admin:admin-test-password", "/local.txt") == "local"
-            assert request("-u user:changed-test-password", "/user/local.txt") == "local"
+            assert request("-u " + shlex.quote(f"admin:{admin_pw}"), "/local.txt") == "local"
+            assert request("-u " + shlex.quote(f"user:{user_pw}"), "/user/local.txt") == "local"
 
         def share(argument):
             server.succeed("systemd-run --unit=files-share --property=User=developer --property=WorkingDirectory=/home/developer/share "
@@ -197,7 +236,7 @@ in
                     assert "content-type: image/png" in request("-I", "/image.png", 8444).lower()
                 stop_share(container)
 
-        with subtest("browser navigation delivers a device profile for certificate authentication"):
+        with subtest("browser navigation delivers a device profile and logs into 8443 via NSS mTLS"):
             server.succeed("site-files-client issue phone")
             server.succeed("printf 'export-test-password\\nexport-test-password\\n' | setsid --fork --wait env SUDO_UID=$(id -u developer) SUDO_GID=$(id -g developer) site-files-client export phone --output-dir /home/developer/share/phone", timeout=30)
             container = share("--code Enrollment-42 /home/developer/share/phone/phone.mobileconfig")
@@ -210,8 +249,12 @@ in
             server.wait_until_succeeds("journalctl -u files-share --all -o cat --no-pager | grep -E 'Access code: ([A-Z2-9]{4}-){2}[A-Z2-9]{4}'")
             output = server.succeed("journalctl -u files-share --all -o cat --no-pager")
             code = re.findall(r"Access code: ([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})", output)[-1]
-            client.succeed("systemd-run --unit=files-enrollment --setenv=PATH=/run/current-system/sw/bin python3 ${./files-browser.py} ${pkgs.chromium}/bin/chromium " + shlex.quote(code))
-            client.wait_until_succeeds("test -e /tmp/device-connection-ready || ! systemctl is-active --quiet files-enrollment", timeout=90)
+            client.succeed(
+                "systemd-run --unit=files-enrollment --setenv=HOME=/root --setenv=PATH=/run/current-system/sw/bin "
+                "python3 ${./files-browser.py} ${pkgs.chromium}/bin/chromium "
+                + shlex.quote(code) + " " + shlex.quote(admin_pw) + " " + shlex.quote(user_pw)
+            )
+            client.wait_until_succeeds("test -e /tmp/device-connection-ready || ! systemctl is-active --quiet files-enrollment", timeout=120)
             client.succeed("test -e /tmp/device-connection-ready")
             assert "https://192.168.1.2:8444/" in output, output
             fingerprint = server.succeed("${pkgs.openssl}/bin/openssl x509 -in /var/lib/site-files/server.crt -noout -sha256 -fingerprint").strip().split("=", 1)[1]
@@ -239,7 +282,7 @@ in
                 "",
             )
             after_arg = (" --after-cursor=" + shlex.quote(cursor)) if cursor else ""
-            request("-u admin:admin-test-password -X PUT -H 'Content-Type: text/plain' -H 'X-Trace: files-vm' --data " + shlex.quote(body), "/logged.txt?probe=1")
+            request("-u " + shlex.quote(f"admin:{admin_pw}") + " -X PUT -H 'Content-Type: text/plain' -H 'X-Trace: files-vm' --data " + shlex.quote(body), "/logged.txt?probe=1")
             server.wait_until_succeeds("journalctl -u site-files-web" + after_arg + " -o cat --no-pager | grep -F '/logged.txt?probe=1'")
             events = [json.loads(line)["MESSAGE"] for line in server.succeed("journalctl -u site-files-web --all -o json --no-pager" + after_arg).splitlines()]
             records = [json.loads(message) for message in events if message.startswith('{')]

@@ -32,13 +32,14 @@ files:
 
 `sops-nix` 按 `files/certificateNames` 单字段提取至 root 私有的 `/run/secrets/files-certificate-config`（不含其他系统凭据），签发命令自动区分域名和 IP。服务端证书私钥仅 root 可读。
 
-构建并切换系统，重新登录以加载共享组成员身份，再手动签发证书：
+构建并切换系统，重新登录以加载共享组成员身份，再签发服务端证书并为本机安装客户端证书：
 
 ```sh
 sudo site-files-certificate
+sudo site-files-client install
 ```
 
-服务端 CA 保存在 `/var/lib/site-files/ca.crt`，有效期二十年；服务端证书有效期 825 天。地址变更时编辑 SOPS 字段并部署，再运行同一命令；证书到期时直接重新签发。签发复用原 CA 并重启 HTTPS 服务。
+服务端 CA 保存在 `/var/lib/site-files/ca.crt`，有效期二十年；服务端证书有效期 825 天。地址变更时编辑 SOPS 字段并部署，再运行 `sudo site-files-certificate`；证书到期时直接重新签发。签发复用原 CA 并重启 HTTPS 服务。`site-files-client install` 默认按主机名签发或复用本机设备身份，并将服务端信任根与客户端身份同步至本机用户的 Chrome/Chromium NSS 库（`~/.pki/nssdb`）、Firefox 各 profile NSS 库及 `~/.config/site-files/`；若浏览器正处于打开状态，重启浏览器即可加载新证书。
 
 ## 为设备安装证书
 
@@ -146,10 +147,10 @@ httpserver --code '自行指定的访问码' ./directory
 
 ## 访问与排查
 
-Linux 上可使用自己导出目录中的 P12 验证证书并读写文件；curl 会交互询问 P12 密码和账号密码：
+本机终端在执行 `sudo site-files-client install` 后可直接使用 `~/.config/site-files/` 访问；其他 Linux 设备可使用自己导出目录中的 P12 验证证书并读写文件：
 
 ```sh
-curl --cacert /var/lib/site-files/ca.crt --cert-type P12 --cert ./linux/linux.p12 \
+curl --cacert ~/.config/site-files/ca.crt --cert ~/.config/site-files/client.crt --key ~/.config/site-files/client.key \
   --user admin --upload-file ./report.pdf https://localhost:8443/user/report.pdf
 curl --cacert /var/lib/site-files/ca.crt --cert-type P12 --cert ./linux/linux.p12 \
   --user user https://localhost:8443/user/report.pdf

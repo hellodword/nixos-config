@@ -74,17 +74,21 @@ in
           } "$@"
       '';
     };
-  client = pkgs.writeShellApplication {
-    name = "site-files-client";
-    runtimeInputs = [
-      pkgs.python3
-      pkgs.openssl
-      pkgs.systemd
-    ];
-    text = ''
-      exec python3 ${../scripts/files/client.py} "$@"
-    '';
-  };
+  client =
+    user:
+    pkgs.writeShellApplication {
+      name = "site-files-client";
+      runtimeInputs = [
+        pkgs.python3
+        pkgs.openssl
+        pkgs.nssTools
+        pkgs.systemd
+      ];
+      text = ''
+        export SITE_FILES_USER=${pkgs.lib.escapeShellArg user}
+        exec python3 ${../scripts/files/client.py} "$@"
+      '';
+    };
   certificate =
     configFile:
     pkgs.writeShellApplication {

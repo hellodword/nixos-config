@@ -27,7 +27,7 @@ def crypt_salt(master_salt, role):
     return "".join(CRYPT_ALPHABET[byte & 63] for byte in digest)
 
 
-def filebrowser_config(admin_password):
+def filebrowser_config():
     document = {
         "http": {
             "socket": "/run/site-files-browser/filebrowser.sock",
@@ -65,8 +65,6 @@ def filebrowser_config(admin_password):
         },
         "auth": {
             "tokenExpirationHours": 2160,
-            "adminUsername": "admin",
-            "adminPassword": admin_password,
             "methods": {
                 "password": {
                     "enabled": True,
@@ -120,6 +118,10 @@ def reconcile_sqlite(db_path, revoke_sessions):
             raw = row[0].decode() if isinstance(row[0], bytes) else row[0]
             data = json.loads(raw)
             data["showFirstLogin"] = False
+            data.setdefault("settings", {})["showFirstLogin"] = False
+            data.setdefault("profile", {}).setdefault("account", {})[
+                "requirePasswordChange"
+            ] = False
             data["backendScopes"] = [
                 {
                     "path": "/srv/files",
@@ -169,11 +171,11 @@ def main():
             not password
             or password != password.strip()
             or any(ord(c) < 32 or ord(c) == 127 for c in password)
-            or len(f"{role}:{password}".encode()) > 255
+            or len(password.encode()) > 72
         ):
             raise ValueError(
                 f"{role}: supply a single-line password without surrounding whitespace, "
-                f"at most {254 - len(role)} UTF-8 bytes"
+                "at most 72 UTF-8 bytes"
             )
         passwords[role] = password
 
@@ -203,7 +205,7 @@ def main():
     write_private(state / "accounts/dufs.yaml", dufs_config(dufs_hashes))
 
     fb_config = state / "accounts/filebrowser.yaml"
-    write_private(fb_config, filebrowser_config(passwords["admin"]))
+    write_private(fb_config, filebrowser_config())
 
     for role, extra in (("admin", ["--admin"]), ("user", [])):
         result = subprocess.run(
