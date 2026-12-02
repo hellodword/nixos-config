@@ -517,7 +517,7 @@ in
                 controller.wait_until_succeeds(remote(machine, "getent ahostsv4 dot-failover.fixture.example"), timeout=45)
             controller.succeed("grep dot-failover /run/vps-dns-1.jsonl; systemctl start vps-dns-0.service")
         with subtest("Wrangler bundles both Workers with isolated files and persistent account state"):
-            controller.succeed("test -s /run/vps/v1/workers/subscriptions/wrangler.json && test -s /run/vps/v1/workers/certificates/secrets.json")
+            controller.succeed("test -s /run/vps/v1/workers/subscriptions/wrangler.json && test -s /run/vps/v1/secrets/certificates.json")
             controller.succeed("runuser -u publisher -- ${python}/bin/python3 ${source}/tests/integration/wrangler.py", timeout=120)
         def deploy(release, goal, target="edge,west"):
             status, output = controller.execute(

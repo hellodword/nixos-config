@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,13 @@ class InventoryProtocol(unittest.TestCase):
                 cwd=prep_root,
                 check=True,
                 capture_output=True,
+            )
+            certificate_secrets = prep_root / "tmp/vps/secrets/certificates.json"
+            self.assertTrue(certificate_secrets.is_file())
+            self.assertEqual(stat.S_IMODE(certificate_secrets.stat().st_mode), 0o600)
+            self.assertEqual(
+                {p.name for p in (prep_root / "tmp/vps/workers/certificates").iterdir()},
+                {"index.js", "auth.js", "wrangler.json", ".wrangler"},
             )
             prefix_file = prep_root / "tmp/vps/nodes/edge" / origin_meta["edge"]["release"] / "http-origin-prefix"
             self.assertEqual(prefix_file.read_text().strip(), "/origin-segment_1")

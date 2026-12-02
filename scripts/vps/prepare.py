@@ -64,7 +64,7 @@ def generate(vps, directory):
     # Credential bindings are uploaded using Wrangler's native secret command.
     cert_settings = vps.worker("certificates")
     cert_auth = {node: [vps.certificate_request(node)["token"]] for node in vps.nodes}
-    write(certificate / "secrets.json", {
+    write(directory / "secrets/certificates.json", {
         "ACCESS": json.dumps(cert_auth), "PORKBUN_DOMAIN": field(cert_settings, "domain", str, "workers.certificates"),
         "PORKBUN_API_KEY": vps.secret(field(cert_settings, "apiKey", str, "workers.certificates"), "workers.certificates.apiKey"),
         "PORKBUN_SECRET_KEY": vps.secret(field(cert_settings, "secretKey", str, "workers.certificates"), "workers.certificates.secretKey"),

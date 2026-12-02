@@ -22,7 +22,12 @@ def main():
             subprocess.run([sys.executable, str(ROOT / "scripts/vps/prepare.py")],
                            stdin=declaration, cwd=root, check=True)
         prepared = root / "tmp/vps"
-        hidden = [str(private), str(prepared / "metadata.json"), str(Path(__file__))]
+        hidden = [
+            str(private),
+            str(prepared / "metadata.json"),
+            str(prepared / "secrets/certificates.json"),
+            str(Path(__file__)),
+        ]
         probe = """
 const fs = require('node:fs');
 const assert = require('node:assert/strict');

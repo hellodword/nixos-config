@@ -28,6 +28,7 @@ sops decrypt secrets/vps.sops.yaml | python3 scripts/vps/prepare.py
 - `metadata.json`：供 Nix 与 Colmena `--impure` 求值（含节点拓扑、端口及根据节点服务配置计算出的 `release` 摘要）；
 - `nodes/<节点>/<release>/`：`proxy.json`、`certificate.json` 及启用 `modules/vps/http-origin.nix` 时的 `http-origin-prefix`，由 Colmena `deployment.keys` 以 `0600` 权限直接上传至目标机 `/var/lib/site-vps/releases/<release>/`，密文与渲染凭据均不进入目标 VPS 的 `/nix/store`，部署阶段也无需再次调用 SOPS；
 - `workers/{certificates,subscriptions}/`：两个独立的 Cloudflare Worker 发布目录；
+- `secrets/certificates.json` 保存证书 Worker 凭据，供 `wrangler secret bulk` 从标准输入读取。
 - `subscriptions/<名称>/`：生成的 `hy2`、`trojan`、`trojan-chain` 各端配置。
 
 ### 2. 日常更新范围速查
@@ -85,7 +86,7 @@ wrangler login --device --browser=false \
 发布证书 Worker 并在本机验证节点取证（首次部署需在 Cloudflare 控制台绑定与 `workers.certificates.url` 对应的 `<route-uuid>*` 路由）：
 
 ```sh
-(cd tmp/vps/workers/certificates && wrangler deploy && wrangler secret bulk secrets.json)
+(cd tmp/vps/workers/certificates && wrangler deploy && wrangler secret bulk < ../../secrets/certificates.json)
 
 release=$(jq -r --arg node "$node" '.nodes[$node].release' tmp/vps/metadata.json)
 python3 scripts/vps/certificate.py \
