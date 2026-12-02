@@ -235,33 +235,33 @@ let
       rule_real="$(realpath -e -- "$rule_base")"
       primary_real="$(realpath -e -- "$workdir")"
 
-      add_workspace_guards() {
-        local ws_dir="$1" ws_name="$2" guard_target rule
+      add_devcontainer_guard() {
+        local ws_dir="$1" ws_name="$2" guard_target
         if [[ -e "$ws_dir/.devcontainer" ]]; then
           guard_target="$(realpath -e -- "$ws_dir/.devcontainer")"
           ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/.devcontainer:ro")
         fi
-        if [[ "$ws_dir" != "$rule_real" ]]; then
-          for rule in AGENTS.md .agents; do
-            if [[ -L "$ws_dir/$rule" ]]; then
-              echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
-              exit 1
-            elif [[ -d "$ws_dir/$rule" ]]; then
-              if [[ -n "$(ls -A -- "$ws_dir/$rule")" ]]; then
-                echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
-                exit 1
-              fi
-            elif [[ -s "$ws_dir/$rule" ]]; then
-              echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
-              exit 1
-            fi
-            guard_target="$(realpath -e -- "$rule_base/$rule")"
-            ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/$rule:ro")
-          done
-        fi
       }
 
-      add_workspace_guards "$primary_real" "$repo_name"
+      add_devcontainer_guard "$primary_real" "$repo_name"
+      if [[ "$primary_real" != "$rule_real" ]]; then
+        for rule in AGENTS.md .agents; do
+          if [[ -L "$primary_real/$rule" ]]; then
+            echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
+            exit 1
+          elif [[ -d "$primary_real/$rule" ]]; then
+            if [[ -n "$(ls -A -- "$primary_real/$rule")" ]]; then
+              echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
+              exit 1
+            fi
+          elif [[ -s "$primary_real/$rule" ]]; then
+            echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
+            exit 1
+          fi
+          target="$(realpath -e -- "$rule_base/$rule")"
+          ro_mounts+=(-v "$target:/workspaces/$repo_name/$rule:ro")
+        done
+      fi
 
       peer_mounts=()
       tilde='~'
@@ -324,7 +324,7 @@ let
           peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name:ro")
         else
           peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name")
-          add_workspace_guards "$peer_dir" "$peer_name"
+          add_devcontainer_guard "$peer_dir" "$peer_name"
         fi
       done
 

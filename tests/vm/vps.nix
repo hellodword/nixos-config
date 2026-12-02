@@ -122,15 +122,21 @@ let
     security.pki.certificateFiles = [ tls.ca.cert ];
     services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
   };
+  v4FixtureText = ''
+    ${builtins.readFile inputs.cloudflare-ips-v4}
+    192.0.2.32/28
+  '';
+  v6FixtureText = ''
+    ${builtins.readFile inputs.cloudflare-ips-v6}
+    2001:db8:1::32/128
+  '';
   originInputs = inputs // {
-    cloudflare-ips-v4 = builtins.toFile "cloudflare-v4-fixture" ''
-      ${builtins.readFile inputs.cloudflare-ips-v4}
-      192.0.2.32/28
-    '';
-    cloudflare-ips-v6 = builtins.toFile "cloudflare-v6-fixture" ''
-      ${builtins.readFile inputs.cloudflare-ips-v6}
-      2001:db8:1::32/128
-    '';
+    cloudflare-ips-v4 = pkgs.writeText "cloudflare-v4-fixture" v4FixtureText // {
+      text = v4FixtureText;
+    };
+    cloudflare-ips-v6 = pkgs.writeText "cloudflare-v6-fixture" v6FixtureText // {
+      text = v6FixtureText;
+    };
   };
   bootstrap =
     lib.mapAttrs (_: system: system.extendModules { modules = [ testNetwork ]; })

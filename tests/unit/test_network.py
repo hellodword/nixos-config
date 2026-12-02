@@ -161,6 +161,14 @@ class NetworkConfiguration(unittest.TestCase):
         import threading
 
         checker = load_script("network/check_rule_sets.py")
+        self.assertEqual(
+            checker.resolve_check_url("https://cdn.jsdelivr.net/gh/owner/repo@release/rules/docker.conf"),
+            "https://raw.githubusercontent.com/owner/repo/release/rules/docker.conf",
+        )
+        self.assertEqual(
+            checker.resolve_check_url("https://fastly.jsdelivr.net/gh/owner/repo/rules/pcdn.json"),
+            "https://raw.githubusercontent.com/owner/repo/HEAD/rules/pcdn.json",
+        )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source_json = json.dumps(

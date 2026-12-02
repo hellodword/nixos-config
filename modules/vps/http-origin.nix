@@ -7,7 +7,12 @@
   ...
 }:
 let
-  ranges = input: lib.filter (line: line != "") (lib.splitString "\n" (builtins.readFile input));
+  ranges =
+    input:
+    let
+      raw = if builtins.isAttrs input && input ? text then input.text else builtins.readFile input;
+    in
+    lib.filter (line: line != "") (lib.splitString "\n" raw);
   ipv4 = ranges inputs.cloudflare-ips-v4;
   ipv6 = ranges inputs.cloudflare-ips-v6;
   release = "/var/lib/site-vps/releases/${node.release}";

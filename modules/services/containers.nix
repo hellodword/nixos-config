@@ -15,16 +15,21 @@ let
   stateRoot = "${userHome}/.local/state/devcontainers";
   cacheRoot = "${stateRoot}/cache";
   persistRoot = config.site.storage.persistRoot;
-  prunePkg = pkgs.writeShellApplication {
+  pruneBin = pkgs.writeShellApplication {
     name = "devcontainer-cache-prune";
     runtimeInputs = [
       config.virtualisation.docker.package
       pkgs.python3
     ];
     text = ''
-      exec python3 -I ${../../scripts/containers}/prune_caches.py "$@"
+      exec python3 -sE ${../../scripts/containers}/prune_caches.py "$@"
     '';
   };
+  prunePkg = pkgs.runCommand "devcontainer-cache-prune" { } ''
+    ${pruneBin}/bin/devcontainer-cache-prune --help >/dev/null
+    mkdir -p "$out/bin"
+    ln -s ${pruneBin}/bin/devcontainer-cache-prune "$out/bin/devcontainer-cache-prune"
+  '';
 in
 {
   imports = [

@@ -43,6 +43,20 @@ SHADOWROCKET_RULE_KINDS = {
 }
 
 
+JSDELIVR_GH_RE = re.compile(
+    r"^https?://(?:cdn|fastly|gcore|testingcf)\.jsdelivr\.net/gh/([^/@]+)/([^/@]+)(?:@([^/]+))?/(.+)$"
+)
+FAIL_FAST_HTTP_ERRORS = {"404", "410"}
+
+
+def resolve_check_url(url):
+    match = JSDELIVR_GH_RE.match(url)
+    if not match:
+        return url
+    owner, repo, ref, path = match.groups()
+    return f"https://raw.githubusercontent.com/{owner}/{repo}/{ref or 'HEAD'}/{path}"
+
+
 def referenced_tags(rule):
     tags = set(rule.get("rule_set", []))
     for child in rule.get("rules", []):
@@ -73,7 +87,7 @@ def collect_targets(catalog):
                 {
                     "tag": tag,
                     "client": "sing-box",
-                    "url": url,
+                    "url": resolve_check_url(url),
                     "format": fmt,
                     "scopes": scopes,
                 }
@@ -89,7 +103,7 @@ def collect_targets(catalog):
                     {
                         "tag": tag,
                         "client": "shadowrocket",
-                        "url": sr_url,
+                        "url": resolve_check_url(sr_url),
                         "format": "shadowrocket",
                         "scopes": scopes,
                     }
@@ -97,10 +111,7 @@ def collect_targets(catalog):
     return targets
 
 
-PERMANENT_HTTP_ERRORS = {"400", "401", "404", "410"}
-
-
-def probe_single(url, output, *, curl, timeout, retry_delays=(1.5, 3.0, 6.0)):
+def probe_single(url, output, *, curl, timeout, retry_delays=(2.0, 5.0, 10.0)):
     last_error = "request failed"
     for delay in (0.0, *retry_delays):
         if delay > 0:
@@ -139,7 +150,7 @@ def probe_single(url, output, *, curl, timeout, retry_delays=(1.5, 3.0, 6.0)):
                 return None
             last_error = "empty response body"
             continue
-        if code in PERMANENT_HTTP_ERRORS:
+        if code in FAIL_FAST_HTTP_ERRORS:
             output.unlink(missing_ok=True)
             return f"HTTP {code}"
         if result.returncode != 0:
@@ -151,7 +162,7 @@ def probe_single(url, output, *, curl, timeout, retry_delays=(1.5, 3.0, 6.0)):
     return last_error
 
 
-def fetch_all(urls, stage, *, curl="curl", parallel_max=2, timeout=60, retry_delays=(1.5, 3.0, 6.0)):
+def fetch_all(urls, stage, *, curl="curl", parallel_max=4, timeout=60, retry_delays=(2.0, 5.0, 10.0)):
     unique = list(dict.fromkeys(urls))
     if not unique:
         return {}, {}
@@ -298,9 +309,9 @@ def check_catalog(
     curl="curl",
     sing_box="sing-box",
     regex_tool="route-regex",
-    parallel_max=2,
+    parallel_max=4,
     timeout=60,
-    retry_delays=(1.5, 3.0, 6.0),
+    retry_delays=(2.0, 5.0, 10.0),
 ):
     if isinstance(catalog, Path):
         catalog = tomllib.loads(catalog.read_text())
@@ -413,7 +424,7 @@ def main():
     parser.add_argument("--curl", default="curl")
     parser.add_argument("--sing-box", default="sing-box")
     parser.add_argument("--regex-tool", default="route-regex")
-    parser.add_argument("--parallel-max", type=int, default=2)
+    parser.add_argument("--parallel-max", type=int, default=4)
     parser.add_argument("--timeout", type=int, default=60)
     args = parser.parse_args()
 

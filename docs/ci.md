@@ -11,7 +11,7 @@
 | `push` 到 `master` | `./infra/actions/verify` | 分别验证 `laptop` 和 `remote`，构建期间由独立旁路容器增量发布签名缓存 |
 | 手动运行 `Verify and cache` | `./infra/actions/verify` | 可选 `laptop`、`remote` 或 `all`；在 `master` 分支运行时传入签名密钥同步发布缓存 |
 | 定时或手动运行 `Update flake inputs` | `./infra/actions/update` | 按 `nix/ci.nix` 的 `update.targets` 先更新并验证 `remote`（根 `flake.lock`），合并后再以最新 `master` 为基线更新 `laptop`（同步推进 `infra/flake.lock` 的共享 `nixpkgs` 与根 `flake.lock` 的桌面输入）；无实质锁变更时直接退出 |
-| 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 独立于构建并发锁，每日定时拉取 `purposes.toml` 声明的全部 `sing-box` 与 `Shadowrocket` 远程规则集并执行原生编译与语法校验 |
+| 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 独立于构建并发锁，每日定时将 `purposes.toml` 声明的全部 `sing-box` 与 `Shadowrocket` 远程规则集映射至上游 GitHub `raw.githubusercontent.com` 源站拉取，执行原生编译、正则与语法校验 |
 
 候选仅在包含受管锁文件白名单（`update.allowedLockfiles`）内的实质输入变更（且不全为 `ignoreOnlyInputs` 声明的纯规则快照变化）时进入构建验证。验证与可选 `preflight` 钩子通过后，`nix-ci update merge` 先核对远端 `refs/heads/master`：若已等于当前 `head`（前次推送合并已完成）则幂等确认合并提交并清理残留临时分支；若仍等于候选基线 `base` 则推送候选分支、创建附带验证运行链接的 PR、调用非强制 `force=false` 原子快进合并并清理临时分支；若 `master` 已前进到其他提交则记录原因并以退出码 `0` 结束。合并确认后执行可选 `release` 钩子。
 
