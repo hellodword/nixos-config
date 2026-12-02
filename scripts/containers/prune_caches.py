@@ -3,16 +3,14 @@
 import argparse
 import json
 import os
-import re
 import stat
 import subprocess
 import sys
 from pathlib import Path
 
+from cache_layout import CACHE_LAYOUT_LABEL, parse_cache_layout
+
 DEFAULT_IMAGE = "ghcr.io/hellodword/devcontainers-dev:latest"
-CACHE_LAYOUT_LABEL = "devcontainers.nix.cache-layout"
-MOUNT_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
-MODE_RE = re.compile(r"^0[0-7]{3}$")
 
 
 def reject_symlink(path: Path) -> None:
@@ -24,56 +22,6 @@ def reject_symlink(path: Path) -> None:
         raise RuntimeError(f"refusing symlinked cache directory: {path}")
     if not stat.S_ISDIR(st.st_mode):
         raise RuntimeError(f"cache path is not a directory: {path}")
-
-
-def parse_cache_layout(raw_json: str, source: str) -> list[tuple[str, str, int]]:
-    try:
-        data = json.loads(raw_json)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"invalid cache layout JSON from {source}: {exc}") from exc
-
-    if not isinstance(data, dict):
-        raise TypeError(f"cache layout in {source} must be a JSON object")
-    if "version" in data and (type(data["version"]) is not int or data["version"] != 1):
-        raise RuntimeError(f"unsupported cache layout version in {source}")
-    mounts = data.get("mounts")
-    if not isinstance(mounts, list):
-        raise TypeError(f"cache layout mounts in {source} must be a list")
-    if not mounts:
-        raise RuntimeError(f"empty cache layout mounts in {source}")
-
-    seen_ids: set[str] = set()
-    seen_targets: set[str] = set()
-    parsed: list[tuple[str, str, int]] = []
-    for entry in mounts:
-        if not isinstance(entry, dict):
-            raise TypeError(f"invalid cache mount entry in {source}")
-        mount_id = entry.get("id")
-        target = entry.get("target")
-        mode_str = entry.get("mode")
-        if not isinstance(mount_id, str):
-            raise TypeError(f"cache mount id in {source} must be a string")
-        if not MOUNT_ID_RE.match(mount_id):
-            raise RuntimeError(f"invalid cache mount id in {source}: {mount_id!r}")
-        if mount_id in seen_ids:
-            raise RuntimeError(f"duplicate cache mount id in {source}: {mount_id!r}")
-        if not isinstance(target, str):
-            raise TypeError(f"cache mount target in {source} must be a string")
-        if (
-            not target.startswith(("/home/vscode/", "/var/cache/"))
-            or ".." in Path(target).parts
-        ):
-            raise RuntimeError(f"invalid cache mount target in {source}: {target!r}")
-        if target in seen_targets:
-            raise RuntimeError(f"duplicate cache mount target in {source}: {target!r}")
-        if not isinstance(mode_str, str):
-            raise TypeError(f"cache mount mode in {source} must be a string")
-        if not MODE_RE.match(mode_str):
-            raise RuntimeError(f"invalid cache mount mode in {source}: {mode_str!r}")
-        seen_ids.add(mount_id)
-        seen_targets.add(target)
-        parsed.append((mount_id, target, int(mode_str, 8)))
-    return parsed
 
 
 def inspect_image_layout(image: str) -> tuple[bool, str, str]:

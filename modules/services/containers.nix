@@ -22,7 +22,7 @@ let
       pkgs.python3
     ];
     text = ''
-      exec python3 ${../../scripts/containers/prune_caches.py} "$@"
+      exec python3 -I ${../../scripts/containers}/prune_caches.py "$@"
     '';
   };
 in

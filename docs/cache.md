@@ -1,6 +1,6 @@
 # 构建缓存
 
-仓库通过 `infra/` 子 flake 的 `lib.cache`（[infra/nix/cache.nix](../infra/nix/cache.nix) 与 [infra/nix/public-caches.nix](../infra/nix/public-caches.nix)）为 laptop 主机、开发容器、CI 及下游仓库提供统一的公共 HTTPS 缓存与签名 GHCR 二进制缓存（[oranc](https://github.com/linyinfeng/oranc)）配置。本仓缓存身份在 [cache-identity.json](../nix/cache-identity.json) 声明，连接配置与再分发策略分别由 [cache-config.nix](../nix/cache-config.nix) 和 [cache-policy.nix](../nix/cache-policy.nix) 生成。
+仓库通过 `infra/` 子 flake 的 `lib.cache`（[infra/nix/cache.nix](../infra/nix/cache.nix)、[infra/nix/public-caches.json](../infra/nix/public-caches.json) 与核心缓存身份 [infra/nix/cache-identity.json](../infra/nix/cache-identity.json)）为 laptop 主机、开发容器、CI 及下游仓库提供统一的公共 HTTPS 缓存与签名 GHCR 二进制缓存（[oranc](https://github.com/linyinfeng/oranc)）配置。本仓连接配置与再分发策略分别由 [cache-config.nix](../nix/cache-config.nix) 和 [cache-policy.nix](../nix/cache-policy.nix) 生成。
 
 ## 查看状态与客户端配置
 
@@ -69,7 +69,7 @@ PATH="$ci_tools/bin:$PATH" python3 -m tests.integration.cache --nixpkgs-input ni
 )
 ```
 
-将输出的公钥填入 `nix/cache-identity.json` 的 `publicKey`，并将私钥离线备份后写入 GitHub Actions Secret：
+将输出的公钥填入 `infra/nix/cache-identity.json` 的 `publicKey`，并将私钥离线备份后写入 GitHub Actions Secret：
 
 ```sh
 signing_key="${XDG_STATE_HOME:-$HOME/.local/state}/nixos-config/cache/nixos-config-1.secret"

@@ -1,6 +1,11 @@
 # Shared signed OCI cache configuration renderer and redistribution policy builder.
 let
   basePublic = import ./public-caches.nix;
+  coreIdentity = builtins.fromJSON (builtins.readFile ./cache-identity.json);
+  nixCacheScript = builtins.path {
+    path = ../scripts/nix-cache.sh;
+    name = "infra-nix-cache.sh";
+  };
 
   dedupe =
     list: builtins.foldl' (acc: item: if builtins.elem item acc then acc else acc ++ [ item ]) [ ] list;
@@ -32,10 +37,7 @@ let
       substituters,
       trustedPublicKeys,
       optionalInclude ? null,
-      trustedUsers ? [
-        "root"
-        "vscode"
-      ],
+      trustedUsers ? [ "root" ],
     }:
     ''
       experimental-features = nix-command flakes
@@ -56,6 +58,7 @@ let
       ciListenAddress ? "127.0.0.2",
       port ? 37515,
       optionalInclude ? null,
+      daemonTrustedUsers ? [ "root" ],
       publicDefaults ? basePublic,
     }:
     let
@@ -128,6 +131,7 @@ let
           substituters = publicSettings.substituters;
           trustedPublicKeys = allTrustedKeys;
           inherit optionalInclude;
+          trustedUsers = daemonTrustedUsers;
         };
       };
       local = mkProxyScope listenAddress;
@@ -221,5 +225,10 @@ in
   publicSettings = basePublic // {
     require-sigs = true;
   };
-  inherit mkCacheConfig mkPolicy;
+  inherit
+    coreIdentity
+    mkCacheConfig
+    mkPolicy
+    nixCacheScript
+    ;
 }

@@ -1,7 +1,7 @@
 # Host, container, and CI cache configuration rendered through infra.lib.cache.
 let
   cacheLib = import ../infra/nix/cache.nix;
-  identity = builtins.fromJSON (builtins.readFile ./cache-identity.json);
+  identity = cacheLib.coreIdentity;
   project = identity // {
     listenAddress = "172.17.0.1";
     port = 37515;

@@ -101,7 +101,7 @@ mkManifest {
         maxJobs = 1;
         checks = lib.genAttrs group.names (name: checks.${name});
       }) laptopVMGroups;
-  cacheIdentity = builtins.fromJSON (builtins.readFile ./cache-identity.json);
+  cacheIdentity = (import ../infra/nix/cache.nix).coreIdentity;
   cacheConfig = import ./cache-config.nix;
   cachePolicy = import ./cache-policy.nix { inherit flake hostName scope; };
   update =

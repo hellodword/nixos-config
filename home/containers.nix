@@ -61,6 +61,7 @@ let
       coreutils
       docker
       jq
+      python3
     ];
     text = ''
       mode="run"
@@ -68,6 +69,7 @@ let
       pull_policy="missing"
       net_none=0
       has_tz_arg=0
+      add_dirs=()
       docker_args=()
       while (($# > 0)); do
         case "$1" in
@@ -78,6 +80,18 @@ let
           --android)
             enable_android=1
             shift
+            ;;
+          --add-dir=*)
+            add_dirs+=("''${1#--add-dir=}")
+            shift
+            ;;
+          --add-dir)
+            if (($# < 2)); then
+              echo "devc: --add-dir requires a directory name or path" >&2
+              exit 2
+            fi
+            add_dirs+=("$2")
+            shift 2
             ;;
           --pull=*)
             pull_policy="''${1#--pull=}"
@@ -200,22 +214,9 @@ let
       fi
 
       parsed_mounts="$(
-        jq -er '
-          if type != "object" or (((has("version") | not) or .version == 1) | not) or (.mounts | type) != "array" or (.mounts | length) == 0 then
-            error("invalid cache-layout schema")
-          else
-            .mounts[]
-            | if (.id | type) != "string" or (.id | test("^[a-z0-9][a-z0-9._-]*$") | not) then
-                error("invalid cache mount id")
-              elif (.target | type) != "string" or (.target | test("^/(home/vscode|var/cache)/") | not) or (.target | test("(^|/)\\.\\.(/|$)")) then
-                error("invalid cache mount target")
-              elif (.mode | type) != "string" or (.mode | test("^0[0-7]{3}$") | not) then
-                error("invalid cache mount mode")
-              else
-                [.id, .target, .mode] | @tsv
-              end
-          end
-        ' <<<"$layout_json"
+        python3 -I ${../scripts/containers}/cache_layout.py \
+          "image $image ($image_id) label devcontainers.nix.cache-layout" \
+          <<<"$layout_json"
       )"
 
       while IFS=$'\t' read -r cache_id cache_target cache_mode; do
@@ -224,11 +225,6 @@ let
         cache_dirs+=("$cache_mode:$state_root/cache/$cache_id")
       done <<<"$parsed_mounts"
 
-      if [[ -e "$workdir/.devcontainer" ]]; then
-        target="$(realpath -e -- "$workdir/.devcontainer")"
-        ro_mounts+=(-v "$target:/workspaces/$repo_name/.devcontainer:ro")
-      fi
-
       rule_base="$HOME/dev/workspace/agents-misc"
       for rule in AGENTS.md .agents; do
         if [[ ! -e "$rule_base/$rule" ]]; then
@@ -236,24 +232,101 @@ let
           exit 1
         fi
       done
-      if [[ "$(realpath -e -- "$workdir")" != "$(realpath -e -- "$rule_base")" ]]; then
-        for rule in AGENTS.md .agents; do
-          if [[ -L "$workdir/$rule" ]]; then
-            echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
-            exit 1
-          elif [[ -d "$workdir/$rule" ]]; then
-            if [[ -n "$(ls -A -- "$workdir/$rule")" ]]; then
-              echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
+      rule_real="$(realpath -e -- "$rule_base")"
+      primary_real="$(realpath -e -- "$workdir")"
+
+      add_workspace_guards() {
+        local ws_dir="$1" ws_name="$2" guard_target rule
+        if [[ -e "$ws_dir/.devcontainer" ]]; then
+          guard_target="$(realpath -e -- "$ws_dir/.devcontainer")"
+          ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/.devcontainer:ro")
+        fi
+        if [[ "$ws_dir" != "$rule_real" ]]; then
+          for rule in AGENTS.md .agents; do
+            if [[ -L "$ws_dir/$rule" ]]; then
+              echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
+              exit 1
+            elif [[ -d "$ws_dir/$rule" ]]; then
+              if [[ -n "$(ls -A -- "$ws_dir/$rule")" ]]; then
+                echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
+                exit 1
+              fi
+            elif [[ -s "$ws_dir/$rule" ]]; then
+              echo "devc: refusing to shadow non-empty $ws_dir/$rule" >&2
               exit 1
             fi
-          elif [[ -s "$workdir/$rule" ]]; then
-            echo "devc: refusing to shadow non-empty $workdir/$rule" >&2
-            exit 1
+            guard_target="$(realpath -e -- "$rule_base/$rule")"
+            ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/$rule:ro")
+          done
+        fi
+      }
+
+      add_workspace_guards "$primary_real" "$repo_name"
+
+      peer_mounts=()
+      tilde='~'
+      declare -A peer_sources=() peer_modes=()
+      for spec in "''${add_dirs[@]}"; do
+        raw_spec="$spec"
+        peer_ro=0
+        if [[ "$raw_spec" == *:ro ]]; then
+          peer_ro=1
+          raw_spec="''${raw_spec%:ro}"
+        fi
+        if [[ -z "$raw_spec" ]]; then
+          echo "devc: --add-dir target cannot be empty" >&2
+          exit 2
+        fi
+        if [[ "$raw_spec" == "$tilde" ]]; then
+          candidate="$HOME"
+        elif [[ "$raw_spec" == "$tilde/"* ]]; then
+          candidate="$HOME/''${raw_spec#"$tilde"/}"
+        elif [[ "$raw_spec" != */* && "$raw_spec" != .* && -d "$HOME/dev/workspace/$raw_spec" ]]; then
+          candidate="$HOME/dev/workspace/$raw_spec"
+        else
+          candidate="$raw_spec"
+        fi
+        if ! peer_dir="$(realpath -e -- "$candidate" 2>/dev/null)" || [[ ! -d "$peer_dir" ]]; then
+          echo "devc: --add-dir directory does not exist: $raw_spec" >&2
+          exit 2
+        fi
+        peer_name="$(basename "$peer_dir")"
+        if [[ -z "$peer_name" || "$peer_name" == "/" ]]; then
+          echo "devc: --add-dir cannot mount filesystem root: $raw_spec" >&2
+          exit 2
+        fi
+        if [[ "$peer_dir" == "$primary_real" ]]; then
+          if ((peer_ro == 1)); then
+            echo "devc: --add-dir cannot mount primary workspace read-only: $peer_name" >&2
+            exit 2
           fi
-          target="$(realpath -e -- "$rule_base/$rule")"
-          ro_mounts+=(-v "$target:/workspaces/$repo_name/$rule:ro")
-        done
-      fi
+          continue
+        fi
+        if [[ "$peer_name" == "$repo_name" ]]; then
+          echo "devc: --add-dir basename collides with primary workspace /workspaces/$repo_name: $peer_dir" >&2
+          exit 2
+        fi
+        existing_src="''${peer_sources[$peer_name]:-}"
+        if [[ -n "$existing_src" ]]; then
+          if [[ "$existing_src" != "$peer_dir" ]]; then
+            echo "devc: --add-dir basename collision on /workspaces/$peer_name: $existing_src vs $peer_dir" >&2
+            exit 2
+          fi
+          if [[ "''${peer_modes[$peer_name]}" != "$peer_ro" ]]; then
+            echo "devc: conflicting --add-dir access modes for $peer_dir" >&2
+            exit 2
+          fi
+          continue
+        fi
+        peer_sources["$peer_name"]="$peer_dir"
+        peer_modes["$peer_name"]="$peer_ro"
+        if ((peer_ro == 1)); then
+          peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name:ro")
+        else
+          peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name")
+          add_workspace_guards "$peer_dir" "$peer_name"
+        fi
+      done
 
       android_dir="$HOME/.android"
       android_args=()
@@ -300,6 +373,7 @@ let
         --cap-drop=ALL
         --security-opt=no-new-privileges:true
         -v "$workdir:/workspaces/$repo_name"
+        "''${peer_mounts[@]}"
         "''${ro_mounts[@]}"
         -v "$codex_dir:/home/vscode/.codex"
         -v "$gemini_dir:/home/vscode/.gemini"
@@ -369,11 +443,34 @@ let
 
           words=("''${words[@]:0:$cword+1}")
 
-          local prev_args=() has_android=0 has_dry_run=0 i
+          local prev_args=() has_android=0 has_dry_run=0 completing_add_dir=0 i
+          local -A seen_peers=()
+          local cur_repo=""
+          cur_repo="$(basename "$(pwd -P 2>/dev/null || printf '/')" 2>/dev/null || true)"
+          [[ -n "$cur_repo" && "$cur_repo" != "/" ]] && seen_peers["$cur_repo"]=1
+
+          _devc_record_peer() {
+            local raw="''${1%:ro}" base
+            [[ -n "$raw" ]] || return 0
+            base="$(basename -- "$raw" 2>/dev/null || true)"
+            [[ -n "$base" && "$base" != "/" && "$base" != "." && "$base" != ".." ]] && seen_peers["$base"]=1
+          }
+
           for ((i = 1; i < cword; i++)); do
             case "''${words[i]}" in
               --android) has_android=1 ;;
               --dry-run) has_dry_run=1 ;;
+              --add-dir=*)
+                _devc_record_peer "''${words[i]#--add-dir=}"
+                ;;
+              --add-dir)
+                if ((i + 1 < cword)); then
+                  _devc_record_peer "''${words[i + 1]}"
+                  ((i++))
+                else
+                  completing_add_dir=1
+                fi
+                ;;
               *) prev_args+=("''${words[i]}") ;;
             esac
           done
@@ -384,6 +481,59 @@ let
           fi
 
           if [[ "$cur" == --android=* || "$cur" == --dry-run=* ]]; then
+            ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
+            return
+          fi
+
+          if ((completing_add_dir)) || [[ "$cur" == --add-dir=* ]]; then
+            local val_cur="$cur" eq_prefix=""
+            if [[ "$cur" == --add-dir=* ]]; then
+              val_cur="''${cur#--add-dir=}"
+              eq_prefix="--add-dir="
+            fi
+            if [[ "$val_cur" == *:* ]]; then
+              local base_spec="''${val_cur%:*}"
+              mapfile -t COMPREPLY < <(compgen -W "''${eq_prefix}''${base_spec}:ro" -- "$cur")
+              if declare -F __ltrim_colon_completions >/dev/null 2>&1; then
+                __ltrim_colon_completions "$cur"
+              fi
+              ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
+              return
+            fi
+            local tilde='~'
+            if [[ "$val_cur" == /* || "$val_cur" == .* || "$val_cur" == "$tilde"* ]]; then
+              local expanded="$val_cur" dir_item
+              if [[ "$expanded" == "$tilde" || "$expanded" == "$tilde/"* ]]; then
+                expanded="$HOME''${expanded#"$tilde"}"
+              fi
+              mapfile -t COMPREPLY < <(compgen -d -- "$expanded")
+              if [[ "$val_cur" == "$tilde"* ]]; then
+                for ((i = 0; i < ''${#COMPREPLY[@]}; i++)); do
+                  dir_item="''${COMPREPLY[i]}"
+                  if [[ "$dir_item" == "$HOME"* ]]; then
+                    COMPREPLY[i]="$tilde''${dir_item#"$HOME"}"
+                  fi
+                done
+              fi
+              if [[ -n "$eq_prefix" && "''${COMP_WORDBREAKS:-}" != *=* ]]; then
+                COMPREPLY=("''${COMPREPLY[@]/#/$eq_prefix}")
+              fi
+              ((suppress_files)) && { compopt -o filenames +o default 2>/dev/null || true; }
+              return
+            fi
+            local ws_root="$HOME/dev/workspace" candidates=() entry name
+            if [[ -d "$ws_root" ]]; then
+              for entry in "$ws_root"/*; do
+                [[ -d "$entry" ]] || continue
+                name="$(basename "$entry")"
+                [[ -n "''${seen_peers[$name]:-}" ]] && continue
+                candidates+=("''${eq_prefix}''${name}")
+              done
+            fi
+            mapfile -t COMPREPLY < <(compgen -W "''${candidates[*]}" -- "$cur")
+            if [[ -n "$eq_prefix" && "''${COMP_WORDBREAKS:-}" == *=* ]]; then
+              COMPREPLY=("''${COMPREPLY[@]#"$eq_prefix"}")
+            fi
             ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
             return
           fi
@@ -431,6 +581,7 @@ let
             fi
             if ((at_option_slot)); then
               local extra=() extra_str
+              [[ --add-dir == "$cur"* ]] && extra+=($'--add-dir\tMount additional workspace directory under /workspaces/<name>[:ro]')
               ((has_android == 0)) && [[ --android == "$cur"* ]] && extra+=($'--android\tEnable USB debugging and read-only adbkey mounts')
               ((has_dry_run == 0)) && [[ --dry-run == "$cur"* ]] && extra+=($'--dry-run\tPrint docker run command without starting container')
               if ((''${#extra[@]} > 0)); then

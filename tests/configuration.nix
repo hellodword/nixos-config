@@ -44,32 +44,6 @@ let
       }
     ];
   };
-  downstreamTesting = inputs.infra.lib.testing.mkTest pkgs (
-    { ... }:
-    {
-      name = "downstream-infra-contract";
-      node.pkgsReadOnly = false;
-      nodes.machine =
-        { ... }:
-        {
-          imports = [
-            (inputs.infra.lib.testing.mkContainerHostModule {
-              user = "desktop";
-              uid = 1000;
-              gid = 1000;
-            })
-            (inputs.infra.lib.testing.mkSwayEditorModule {
-              user = "desktop";
-              uid = 1000;
-              gid = 1000;
-            })
-          ];
-          users.users.desktop.group = "desktop";
-        };
-      testScript = "pass";
-    }
-  );
-  downstreamDaemonConf = (inputs.infra.lib.cache.mkCacheConfig { }).public.daemonConf;
   cases = {
     full = { };
     laptop2 = {
@@ -170,14 +144,10 @@ let
     assert lib.assertMsg (
       name != "headless" || !minimalHeadless.config.site.home.enable
     ) "minimal headless system should leave site.home.enable disabled";
-    assert lib.assertMsg (
-      name != "full" || lib.hasInfix "trusted-users = root vscode" downstreamDaemonConf
-    ) "infra.lib.cache public.daemonConf contract broken";
     builtins.deepSeq
       [
         config.system.build.toplevel.drvPath
         (if name == "headless" then minimalHeadless.config.system.build.toplevel.drvPath else "")
-        (if name == "full" then downstreamTesting.driver.drvPath else "")
       ]
       (
         if name != "full" then

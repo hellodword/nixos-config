@@ -31,7 +31,9 @@ jobs:
             rm -rf -- "$state"
           }
           trap finish EXIT
-          cat > "$state/nix.conf" <<'CONFIG'
+          public_substituters="$(jq -er '.substituters | join(" ")' ./infra/nix/public-caches.json)"
+          public_keys="$(jq -er '."trusted-public-keys" | join(" ")' ./infra/nix/public-caches.json)"
+          cat > "$state/nix.conf" <<CONFIG
           experimental-features = nix-command flakes
           sandbox = false
           accept-flake-config = false
@@ -40,8 +42,8 @@ jobs:
           fallback = true
           max-substitution-jobs = 4
           http-connections = 8
-          substituters = https://cache.nixos.org https://nix-community.cachix.org https://cache.numtide.com
-          trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+          substituters = ${public_substituters}
+          trusted-public-keys = ${public_keys}
           require-sigs = true
           CONFIG
           cat > "$state/gitconfig" <<'GITCONFIG'

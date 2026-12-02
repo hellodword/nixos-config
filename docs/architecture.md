@@ -35,7 +35,7 @@ Home Manager 使用系统的 `pkgs`，通过 NixOS 模块构建和激活用户�
 | 桌面电源菜单 | [桌面配置](../home/desktop.nix) | [进程提醒与电源操作](../scripts/desktop/power.py) |
 | 壁纸 | [会话与定时任务](../modules/desktop/wallpaper.nix) | [恢复、轮换与下载](../scripts/desktop/wallpaper.py) |
 | SSH/GPG | [系统和用户服务](../modules/core/cli.nix) | [公钥发布与身份注册](../scripts/secrets/identity.py) |
-| 开发容器与临时端口转发 | [用户容器包装](../home/containers.nix) | [前台端口转发 CLI](../scripts/containers/port_forward.py) |
+| 开发容器与临时端口转发 | [用户容器包装](../home/containers.nix) | [缓存布局解析](../scripts/containers/cache_layout.py)、[前台端口转发 CLI](../scripts/containers/port_forward.py) |
 | 开发容器缓存回收 | [容器服务与定时任务](../modules/services/containers.nix) | [空闲检测与隔离容器清理](../scripts/containers/prune_caches.py) |
 | CI | [工作流](../.github/workflows)、[verify Action](../infra/actions/verify/action.yml)、[update Action](../infra/actions/update/action.yml) | [清单求值、构建、缓存与更新](../infra/ci) |
 | VPS 与订阅 | [节点和服务](../modules/vps)、[部署](../nix/vps.nix) | [部署材料与客户端生成](../scripts/vps)、[Worker](../workers) |

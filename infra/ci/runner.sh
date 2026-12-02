@@ -15,6 +15,7 @@ cmd_init() {
   local project_dir run_tag state build_tmp oranc_cache
   local container_name publisher_name store_volume
   local infra_sha git_remote nix_config delimiter changed commit_sha
+  local public_substituters public_keys
 
   project_dir="$(cd -- "${GITHUB_WORKSPACE}/${INPUT_PROJECT_DIR:-.}" && pwd)"
   run_tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
@@ -26,9 +27,11 @@ cmd_init() {
   store_volume="nix-ci-store-${run_tag}"
   infra_sha="$(git -C "$INFRA_DIR" rev-parse HEAD 2>/dev/null || true)"
   git_remote="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git"
+  public_substituters="$(jq -er '.substituters | join(" ")' "$INFRA_DIR/nix/public-caches.json")"
+  public_keys="$(jq -er '."trusted-public-keys" | join(" ")' "$INFRA_DIR/nix/public-caches.json")"
 
   mkdir -p "$state" "$build_tmp" "$oranc_cache"
-  cat > "$state/nix-base.conf" <<'CONFIG'
+  cat > "$state/nix-base.conf" <<CONFIG
 experimental-features = nix-command flakes
 sandbox = false
 accept-flake-config = false
@@ -38,8 +41,8 @@ cores = 0
 fallback = true
 max-substitution-jobs = 4
 http-connections = 8
-substituters = https://cache.nixos.org https://nix-community.cachix.org https://cache.numtide.com
-trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY= nix-community.cachix.org-1:mB9FSh9qf2dCimDSUo8Zy7bkq5CX+/rkCWyvRCYg3Fs= niks3.numtide.com-1:DTx8wZduET09hRmMtKdQDxNNthLQETkc/yaX7M4qK0g=
+substituters = ${public_substituters}
+trusted-public-keys = ${public_keys}
 require-sigs = true
 CONFIG
   cp "$state/nix-base.conf" "$state/nix.conf"
@@ -108,6 +111,17 @@ BASH
     if [[ -f "$update_state/update.json" ]]; then
       changed=true
       commit_sha="$(jq -r '.head' "$update_state/update.json")"
+      if [[ -f "$project_dir/flake.lock" && "$INFRA_DIR" != "$project_dir/infra" ]]; then
+        local locked_core infra_repo
+        locked_core="$(jq -r '.nodes[.nodes.root.inputs.core // "core"].locked.rev // empty' "$project_dir/flake.lock")"
+        infra_repo="$(git -C "$INFRA_DIR" rev-parse --show-toplevel 2>/dev/null || true)"
+        if [[ "$locked_core" =~ ^[0-9a-f]{40}$ && -n "$infra_repo" && "$locked_core" != "$infra_sha" ]]; then
+          git -C "$infra_repo" fetch --depth=1 origin "$locked_core"
+          git -C "$infra_repo" checkout --detach "$locked_core"
+          infra_sha="$locked_core"
+          printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha" >> "$GITHUB_ENV"
+        fi
+      fi
     else
       changed=false
       commit_sha="$(git -C "$project_dir" rev-parse HEAD)"
