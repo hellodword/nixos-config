@@ -112,7 +112,9 @@ let
         devcontainerPrune = config.systemd.timers ? site-devcontainer-cache-prune;
         displayManager = config.systemd.services ? display-manager;
         browser = config.programs.chromium.enable;
-        cli = config.programs.nix-index.enable;
+        cli =
+          config.programs.gnupg.agent.enable
+          && builtins.any (p: (p.pname or p.name or "") == "nix-locate") config.environment.systemPackages;
         sessions =
           lib.filter
             (

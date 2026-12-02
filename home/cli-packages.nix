@@ -6,6 +6,7 @@
 }:
 let
   bwrap = import ../nix/bwrap.nix { inherit pkgs; };
+  p7zip = pkgs.p7zip.override { enableUnfree = true; };
   gitSigning = pkgs.writeShellApplication {
     name = "git-signing";
     runtimeInputs = [ pkgs.git ];
@@ -88,23 +89,35 @@ in
 {
   home.packages =
     (with pkgs; [
-      screen
-      fzf
-      fd
-      ripgrep
-      hyperfine
-      aria2
+      (bwrap {
+        package = pkgs.fd;
+        mode = "ro-host";
+      })
+      (bwrap {
+        package = pkgs.ripgrep;
+        name = "rg";
+        executable = "rg";
+        mode = "ro-host";
+      })
+      (bwrap {
+        package = pkgs.aria2;
+        name = "aria2c";
+        executable = "aria2c";
+        mode = "scoped";
+        network = true;
+        rwBinds = [
+          "$HOME/Downloads"
+          "$HOME/share"
+          "/tmp"
+        ];
+      })
       sysstat
       usbutils
       wget
       tcpdump
-      ipset
       inotify-tools
-      inetutils
+      iputils
       netcat-openbsd
-      nix-prefetch
-      nix-prefetch-scripts
-      (p7zip.override { enableUnfree = true; })
       (bwrap {
         package = pkgs.qrencode;
         mode = "hermetic";
@@ -128,5 +141,20 @@ in
       gitSigning
       gitBackup
     ])
+    ++
+      map
+        (
+          name:
+          bwrap {
+            package = p7zip;
+            inherit name;
+            mode = "rw-work";
+          }
+        )
+        [
+          "7z"
+          "7za"
+          "7zr"
+        ]
     ++ (import ./containers.nix { inherit pkgs lib nixosConfig; });
 }

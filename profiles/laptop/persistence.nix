@@ -80,7 +80,6 @@ in
       }
       "/var/lib/sddm"
       "/var/lib/docker"
-      "/var/lib/waydroid"
       {
         directory = "/etc/NetworkManager/system-connections";
         mode = "0700";
@@ -142,7 +141,6 @@ in
         ".local/share/opencode"
         ".agents-viewer"
         ".cache/nix"
-        ".cache/nix-index"
         "Desktop"
         "Documents"
         "Downloads"
@@ -193,10 +191,8 @@ in
         ".config/kanshi"
         ".config/VirtualBox"
         "VirtualBox VMs"
-        ".local/share/waydroid"
         ".android"
         ".config/anytype"
-        ".config/blender"
         ".config/libreoffice"
         ".config/remmina"
         ".local/share/remmina"

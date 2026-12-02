@@ -45,10 +45,10 @@ let
           git
           openssh
           nix
-          nixfmt
+          tools.nixfmt
           nix-eval-jobs
-          ruff
-          shellcheck
+          tools.ruff
+          tools.shellcheck
           curl
           bubblewrap
           wireguard-tools
@@ -59,10 +59,10 @@ let
         ++ lib.optionals laptop [
           (import ./route-regex.nix { inherit pkgs; })
           go
-          hujsonfmt
-          restic
+          tools.hujsonfmt
+          tools.restic
           mkpasswd
-          distribution
+          tools.distribution
           tools.oranc
           tools.dnsdist
           tools.dnsproxy
@@ -70,9 +70,9 @@ let
         ]
         ++ lib.optionals (!laptop) [
           netcat-openbsd
-          openvpn
+          tools.openvpn
           inputs.self.packages.${system}.wrangler
-          inputs.colmena.packages.${system}.default
+          tools.colmena
         ];
     };
 in

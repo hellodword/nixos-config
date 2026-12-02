@@ -14,6 +14,8 @@
   usbDevices ? false,
   roBinds ? [ ],
   rwBinds ? [ ],
+  # When this variable is unset, provide a writable XDG_CACHE_HOME/<name>.
+  cacheDirEnv ? null,
   passEnvironment ? [ ],
   extraEnvironment ? { },
 }:
@@ -45,7 +47,8 @@ let
     "COLORTERM"
     "NO_COLOR"
   ]
-  ++ passEnvironment;
+  ++ passEnvironment
+  ++ lib.optional (cacheDirEnv != null) cacheDirEnv;
   environmentArgs = lib.concatLists (
     lib.mapAttrsToList (key: value: [
       "--setenv"
@@ -60,6 +63,7 @@ assert lib.elem mode [
   "rw-work"
   "scoped"
 ];
+assert cacheDirEnv == null || mode == "rw-work";
 assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
   variables ++ builtins.attrNames extraEnvironment
 );
@@ -95,6 +99,7 @@ pkgs.writeTextFile {
 
     declare -A ro=() rw=() granted=() views=() slots=() raw_masks=() masks=() remount=()
     protected=()
+    home_work_dirs=("''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev})
     within() { [[ $1 == "$2" || $1 == "''${2%/}/"* ]]; }
     working_root() {
       case $1 in
@@ -149,15 +154,19 @@ pkgs.writeTextFile {
         done
       }
       # Linked worktrees and submodules identify their root with a .git file.
-      starts=("$cwd")
-      logical_cwd=$(realpath -ms -- "$PWD")
-      if [[ $logical_cwd != "$cwd" ]]; then starts+=("$logical_cwd"); fi
-      for repo in "''${starts[@]}"; do
+      protect_parent_repos() {
+        local repo=$1
         while [[ -n $repo ]]; do
           if [[ -d "$repo/.git" || -f "$repo/.git" ]]; then protect_repo "$repo"; fi
           repo=''${repo%/*}
         done
-      done
+      }
+      logical_cwd=$(realpath -ms -- "$PWD")
+      logical_tmpdir=$(realpath -ms -- "''${TMPDIR:-/tmp}")
+      protect_parent_repos "$cwd"
+      protect_parent_repos "$tmpdir"
+      if [[ $logical_cwd != "$cwd" ]]; then protect_parent_repos "$logical_cwd"; fi
+      if [[ $logical_tmpdir != "$tmpdir" ]]; then protect_parent_repos "$logical_tmpdir"; fi
       if [[ ( $mode == ro-host || $mode == rw-work ) && -d "$home/dev" ]]; then
         scan_dev_repos
       fi
@@ -170,15 +179,15 @@ pkgs.writeTextFile {
       if [[ -d $home ]] && working_root "$home" && ! sensitive "$home"; then ro["$home"]=1; fi
       if [[ $mode == rw-work ]]; then
         if [[ $home != /tmp ]]; then rw[/tmp]=1; fi
-        for path in "''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev}; do
+        for path in "''${home_work_dirs[@]}"; do
           if [[ -d $path && ! -L $path ]] && working_root "$path" && ! sensitive "$path"; then rw["$path"]=1; fi
         done
       fi
       if working_root "$cwd" && ! within "$cwd" "$home" && ! sensitive "$PWD" && ! sensitive "$cwd"; then
         if [[ $mode == rw-work ]]; then rw["$cwd"]=1; else ro["$cwd"]=1; fi
       fi
-      if [[ -d $tmpdir ]] && working_root "$tmpdir" && ! sensitive "$tmpdir"; then
-        if [[ $mode == rw-work && $tmpdir != "$home" ]] && mounted "$tmpdir" rw; then
+      if [[ -d $tmpdir ]] && working_root "$tmpdir" && ! sensitive "$tmpdir" && ! sensitive "$logical_tmpdir"; then
+        if [[ $mode == rw-work ]] && { ! within "$tmpdir" "$home" || mounted "$tmpdir" rw; }; then
           rw["$tmpdir"]=1
         elif ! within "$tmpdir" /tmp && ! within "$tmpdir" "$home"; then
           ro["$tmpdir"]=1
@@ -186,7 +195,31 @@ pkgs.writeTextFile {
       fi
     fi
 
+    ${lib.optionalString (cacheDirEnv != null) ''
+      if [[ -z ''${${cacheDirEnv}:-} ]]; then
+        cache_home=/tmp
+        if [[ ''${XDG_CACHE_HOME:-} == /* && -d $XDG_CACHE_HOME ]] && cache_root=$(realpath -e -- "$XDG_CACHE_HOME"); then
+          cache_dir=$cache_root/${lib.escapeShellArg name}
+          protect_parent_repos "$cache_root"
+          if working_root "$cache_root" && ! sensitive "$cache_dir" && [[ ! -L $cache_dir ]] &&
+             { ! within "$cache_dir" "$home" || mounted "$cache_dir" rw; } &&
+             mkdir -p -m 0700 -- "$cache_dir" 2>/dev/null && [[ -w $cache_dir && -x $cache_dir ]]; then
+            rw["$cache_dir"]=1
+            cache_home=$cache_root
+          fi
+        fi
+        args+=(--setenv XDG_CACHE_HOME "$cache_home")
+      fi
+    ''}
+
     ${lib.optionalString (mode == "scoped") ''
+      scoped_home_write() {
+        local root
+        for root in "''${home_work_dirs[@]}" "''${!rw[@]}"; do
+          if within "$root" "$home" && within "$1" "$root"; then return 0; fi
+        done
+        return 1
+      }
       scoped_bind() {
         local kind=$1 path=$2 prefix=''${2%%/*}
         case $prefix in
@@ -202,20 +235,28 @@ pkgs.writeTextFile {
           exit 1
         fi
         path=$(realpath -ms -- "$path")
-        if [[ $2 == \$PWD || $2 == \$TMPDIR ]]; then working_root "$path" || return 0; fi
-        if [[ $path == / ]]; then echo "A scoped bind requires a path below /" >&2; exit 1; fi
-        if [[ $kind == rw && ! -e $path && ! -L $path && -O $home ]] && within "$(realpath -m -- "$path")" "$home"; then
-          (
-            umask 077
-            # The explicit mode protects the state directory on hosts with default ACLs.
-            # shellcheck disable=SC2174
-            mkdir -p -m 0700 -- "$path"
-          )
-        fi
-        if [[ -e $path ]]; then
+        if [[ $2 == \$PWD || $2 == \$TMPDIR ]]; then
+          [[ -d $path ]] && working_root "$path" && ! sensitive "$path" || return 0
+          if [[ $2 == \$PWD && $PWD != "$path" ]] && { sensitive "$PWD" || sensitive "$logical_cwd"; }; then return 0; fi
+          if [[ $2 == \$TMPDIR && $logical_tmpdir != "$path" ]] && sensitive "$logical_tmpdir"; then return 0; fi
+          if [[ $kind == rw ]]; then
+            if within "$home" "$path"; then return 0; fi
+            if within "$path" "$home" && ! scoped_home_write "$path"; then return 0; fi
+          fi
+        else
+          if [[ $path == / ]]; then echo "A scoped bind requires a path below /" >&2; exit 1; fi
+          if [[ $kind == rw && ! -e $path && ! -L $path && -O $home ]] && within "$(realpath -m -- "$path")" "$home"; then
+            (
+              umask 077
+              # The explicit mode protects the state directory on hosts with default ACLs.
+              # shellcheck disable=SC2174
+              mkdir -p -m 0700 -- "$path"
+            )
+          fi
+          [[ -e $path ]] || return 0
           granted["$path"]=1
-          if [[ $kind == rw ]]; then rw["$path"]=1; else ro["$path"]=1; fi
         fi
+        if [[ $kind == rw ]]; then rw["$path"]=1; else ro["$path"]=1; fi
       }
       for path in ${lib.escapeShellArgs roBinds}; do scoped_bind ro "$path"; done
       for path in ${lib.escapeShellArgs rwBinds}; do scoped_bind rw "$path"; done
@@ -353,7 +394,7 @@ pkgs.writeTextFile {
              --setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt)
     ''}
     sandbox_tmp=/tmp
-    ${lib.optionalString (mode == "scoped") ''
+    ${lib.optionalString (mode == "scoped" || mode == "rw-work") ''
       if [[ -d $tmpdir ]] && mounted "$tmpdir" rw; then
         sandbox_tmp=$tmpdir
         path=$tmpdir

@@ -43,7 +43,7 @@ nix develop .#laptop --command sudo python3 scripts/backup/runner.py plan \
 ## 独立恢复演练
 
 1. 从离线介质取得仓库 URL、Restic 密码、S3 访问凭据及 SOPS age 私钥。
-2. 配置受限环境文件与密码文件，执行 `restic snapshots --tag site:<主机名>` 核对快照时间与范围。
+2. 在配置仓库中运行 `nix develop .#laptop` 取得 Restic。将受限环境文件与密码文件放在沙箱可读的目录中，执行 `restic snapshots --tag site:<主机名>` 核对快照时间与范围。
 3. 恢复至独立空目录并校验内容完整性：
    ```sh
    restic restore <snapshot-id> --target <empty-recovery-directory> --verify

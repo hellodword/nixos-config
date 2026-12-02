@@ -15,11 +15,10 @@ in
       enable = true;
       unmanaged = [
         "interface-name:${lockdown.interface}"
-        "interface-name:tailscale0"
+        "interface-name:${config.services.tailscale.interfaceName or "tailscale0"}"
         "interface-name:docker0"
         "interface-name:br-*"
         "interface-name:veth*"
-        "interface-name:waydroid0"
       ];
     };
     users.users.${userName}.extraGroups = [ "networkmanager" ];

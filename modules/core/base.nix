@@ -120,10 +120,10 @@ in
       pciutils
       lm_sensors
       sops
-      nix-output-monitor
-      nix-tree
-      nixfmt
-      nixd
+      (import ../../nix/bwrap.nix { inherit pkgs; } {
+        package = pkgs.nixfmt;
+        mode = "rw-work";
+      })
       just
     ];
     programs.fuse.userAllowOther = true;

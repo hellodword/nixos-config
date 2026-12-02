@@ -3,13 +3,16 @@
 import json
 import os
 from pathlib import Path
+import re
 import runpy
 import select
 import shlex
+import shutil
 import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -39,12 +42,14 @@ class Arguments:
 
 class Sandbox(unittest.TestCase):
     def setUp(self):
-        # Nix builders can put TMPDIR under /nix/var, a restricted working root.
-        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="sandbox-test-"))).resolve()
+        # Keep work outside the implicit /tmp bind, including in unsandboxed Nix builders.
+        work = "/build" if os.access("/build", os.W_OK) else "/var/tmp"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir=work, prefix="sandbox-test-"))).resolve()
         self.home = root / "home"
         self.repo = self.home / "dev/project with spaces"
         self.tmp = self.home / "Downloads/temporary"
-        self.runtime = root / "runtime"
+        runtime_root = self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="sandbox-test-"))
+        self.runtime = Path(runtime_root).resolve() / "runtime"
         for path in (self.tmp, self.repo / "nested", self.home / ".ssh", self.home / "backups",
                      self.repo / ".secrets", self.repo / "tmp/vps", self.repo / "private", self.runtime / "pulse"):
             path.mkdir(mode=0o700, parents=True)
@@ -139,6 +144,83 @@ class Sandbox(unittest.TestCase):
                 else:
                     self.assertTrue(output.startswith(b"\x89PNG\r\n\x1a\n"))
 
+    def test_adb_server_listener(self):
+        command = shlex.split(config["adbServerExecStart"])
+        self.assertEqual(command, [config["adb"], "-L", "tcp:localhost:5037", "nodaemon", "server"])
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        command[2] = f"tcp:localhost:{port}"
+        client = [config["adb"], "-L", f"tcp:127.0.0.1:{port}"]
+        key = self.home / ".android/adbkey"
+        key.parent.mkdir(mode=0o700)
+        env = self.env | {"ADB_VENDOR_KEYS": str(key)}
+        invoke([*client, "keygen", key], cwd=self.repo, env=env, timeout=10)
+        self.assertGreater(key.stat().st_size, 0)
+        self.assertGreater(key.with_suffix(".pub").stat().st_size, 0)
+        with subprocess.Popen(command, cwd=self.repo, env=env) as server:
+            try:
+                deadline = time.monotonic() + 10
+                while time.monotonic() < deadline:
+                    self.assertIsNone(server.poll(), "adb exited before its listener was ready")
+                    listeners = set()
+                    for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
+                        _, local, _, state, *_ = line.split()
+                        address, hex_port = local.split(":")
+                        if state == "0A" and int(hex_port, 16) == port:
+                            listeners.add(address)
+                    if listeners:
+                        self.assertEqual(listeners, {"0100007F"})
+                        break
+                    time.sleep(0.05)
+                else:
+                    self.fail(f"adb did not listen on port {port} within 10 seconds")
+                devices = invoke([*client, "devices"], env=env, cwd=self.repo, text=True, timeout=10)
+                self.assertIn("List of devices attached", devices.splitlines())
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    raise
+
+    def test_adb_wrapper(self):
+        wrapper = config["adbWrapper"]
+        for args in (["-a"], ["-H", "localhost"], ["-P", "5038"], ["-L", "tcp:localhost:5038"],
+                     ["server"], ["nodaemon"], ["fork-server"]):
+            with self.subTest(args=args):
+                result = subprocess.run([wrapper, *args], cwd=self.repo, env=self.env,
+                                        capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("adb-server.service", result.stderr)
+
+        # Follow the host wrapper into its generated client and record both external calls.
+        driver = rf'''
+function {config["systemctl"]} {{ printf '%s\0' "$@"; }}
+function exec {{
+  (( $# )) || return 0
+  if [[ $1 == {config["bwrap"]} ]]; then
+    printf '%s\0' "$@"
+  else
+    source "$@"
+  fi
+}}
+source "$@"
+'''
+        socket_spec = "tcp:127.0.0.1:5037"
+        key = str(self.home / ".android/test key")
+        for command, service_args in ((["keygen", key], []), (["devices"], ["--user", "start", "adb-server.service"])):
+            with self.subTest(command=command):
+                data = invoke(["bash", "-c", driver, "adb-test", wrapper, *command], cwd=self.repo,
+                              env=self.env | {"ADB_SERVER_SOCKET": "tcp:127.0.0.1:5038"}, timeout=10)
+                calls = data.decode().removesuffix("\0").split("\0")
+                boundary = calls.index(config["bwrap"])
+                self.assertEqual(calls[:boundary], service_args)
+                args = Arguments(calls[boundary + 1:])
+                self.assertEqual(args.command, [config["adb"], "-L", socket_spec, *command])
+                self.assertEqual(args.env["ADB_SERVER_SOCKET"], socket_spec)
+
     def assert_directory_mask(self, args, path, parent):
         mask = args.index("--tmpfs", path)
         self.assertLess(parent, mask)
@@ -190,6 +272,7 @@ class Sandbox(unittest.TestCase):
                 self.env["TMPDIR"] = str(cwd)
                 args = self.wrapper("rw-work", cwd=cwd)
                 self.assertNotIn(("--bind", str(cwd), str(cwd)), args.options)
+                self.assertEqual(args.env["TMPDIR"], "/tmp")
         cwd = self.repo / "nested"
         args = self.wrapper("rw-work", cwd=cwd)
         self.assertNotIn(("--bind", str(cwd), str(cwd)), args.options)
@@ -211,6 +294,16 @@ class Sandbox(unittest.TestCase):
                 self.assert_directory_mask(args, self.runtime, args.index(flag, "/tmp", "/tmp"))
                 for bind in ("--ro-bind", "--bind"):
                     self.assertNotIn((bind, str(self.runtime), str(self.runtime)), args.options)
+
+    def test_rw_work_preserves_external_tmpdir_above_cwd(self):
+        tmp = self.home.parent / "checkout/tmp/.cache/shell/tmp"
+        source = tmp / "sub/source"
+        source.mkdir(parents=True)
+        self.assertFalse(tmp.is_relative_to("/tmp"))
+        self.env["TMPDIR"] = str(tmp)
+        args = self.wrapper("rw-work", cwd=source)
+        self.assertLess(args.index("--bind", tmp, tmp), args.index("--bind", source, source))
+        self.assertEqual(args.env["TMPDIR"], str(tmp))
 
     def test_ssh_socket_masks(self):
         ssh = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ssh-")))
@@ -266,8 +359,7 @@ class Sandbox(unittest.TestCase):
         (checkout / ".git").mkdir()
         granted = inner / "granted"
         granted.symlink_to(self.home / "input")
-        self.env["TMPDIR"] = str(self.home)
-        args = self.wrapper("scoped", cwd=checkout)
+        args = self.wrapper("scoped-nested-grants", cwd=checkout)
         home_bind = args.index("--bind", self.home, self.home)
         for path in (outer, self.repo / ".secrets", self.repo / "tmp/vps"):
             self.assert_directory_mask(args, path, home_bind)
@@ -320,6 +412,55 @@ class Sandbox(unittest.TestCase):
         args.index("--ro-bind", self.repo, self.repo)
         args.index("--tmpfs", "/tmp")
         self.assertEqual(args.env["TMPDIR"], "/tmp")
+
+    def test_scoped_writable_cwd_under_home(self):
+        for path in (self.home, self.home.parent, self.home / "backups", self.home / ".local"):
+            with self.subTest(path=path):
+                path.mkdir(exist_ok=True)
+                self.env["TMPDIR"] = str(path)
+                args = self.wrapper("scoped-rw-cwd", cwd=path)
+                for flag in ("--bind", "--ro-bind"):
+                    self.assertNotIn((flag, str(path), str(path)), args.options)
+                args.index("--dir", path)
+                args.index("--chdir", path)
+                self.assertEqual(args.env["TMPDIR"], "/tmp")
+        self.env["TMPDIR"] = str(self.tmp)
+        args = self.wrapper("scoped-rw-cwd")
+        for path in (self.repo, self.tmp):
+            args.index("--bind", path, path)
+        tmp = self.home / "state with spaces/tmp"
+        tmp.mkdir(parents=True)
+        self.env["TMPDIR"] = str(tmp)
+        args = self.wrapper("scoped")
+        args.index("--bind", tmp, tmp)
+        self.assertEqual(args.env["TMPDIR"], str(tmp))
+
+    def test_scoped_working_paths_preserve_secrets(self):
+        vps = self.repo / "tmp/vps"
+        child = vps / "subdir"
+        child.mkdir()
+        for mode, bind in (("scoped-ro-cwd", "--ro-bind"), ("scoped-rw-cwd", "--bind")):
+            for path in (self.home / ".ssh", self.repo / ".secrets"):
+                with self.subTest(mode=mode, cwd=path):
+                    self.env["TMPDIR"] = str(child)
+                    args = self.wrapper(mode, cwd=path)
+                    for restricted in (path, child):
+                        for flag in ("--bind", "--ro-bind"):
+                            self.assertNotIn((flag, str(restricted), str(restricted)), args.options)
+                    self.assertEqual(args.env["TMPDIR"], "/tmp")
+            with self.subTest(mode=mode, tmpdir=vps):
+                self.env["TMPDIR"] = str(vps)
+                args = self.wrapper(mode)
+                self.assert_directory_mask(args, vps, args.index(bind, self.repo, self.repo))
+                for flag in ("--ro-bind", "--bind"):
+                    self.assertNotIn((flag, str(vps), str(vps)), args.options)
+                self.assertEqual(args.env["TMPDIR"], "/tmp")
+
+        alias = self.home / ".ssh/checkout"
+        alias.symlink_to(self.repo, target_is_directory=True)
+        self.env["PWD"] = str(alias)
+        args = self.wrapper("scoped-rw-cwd", cwd=self.repo)
+        self.assertNotIn(("--bind", str(self.repo), str(self.repo)), args.options)
 
     def test_invalid_audio_runtime(self):
         for runtime in (os.path.relpath(self.runtime, self.repo), f"{self.runtime}/../runtime"):
@@ -378,6 +519,126 @@ class Sandbox(unittest.TestCase):
                 self.assertLess(args.index("--remount-ro", private), args.index("--remount-ro", self.repo / "tmp"))
                 self.assertNotIn(("--tmpfs", str(cwd)), args.options)
 
+    def test_colmena_ssh_and_deployment_files(self):
+        vps = self.repo / "tmp/vps"
+        for name in ("secrets", "subscriptions"):
+            (vps / name).mkdir()
+        self.env.update(NIX_CONFIG="warn-dirty = false", SSH_CONFIG_FILE=str(self.home / ".ssh/config"))
+        _, _, argv = self.record(config["colmena"], "eval")
+        args = Arguments(argv)
+        args.index("--share-net")
+        args.index("--ro-bind", "/nix/store", "/nix/store")
+        grant = args.index("--ro-bind", vps, vps)
+        self.assertLess(args.index("--tmpfs", self.repo / "tmp"), grant)
+        for name in ("secrets", "subscriptions"):
+            self.assert_directory_mask(args, vps / name, grant)
+        args.index("--ro-bind", self.home / ".ssh", self.home / ".ssh")
+        args.index("--ro-bind", self.agent, self.agent)
+        for name in ("SSH_AUTH_SOCK", "SSH_CONFIG_FILE", "NIX_CONFIG"):
+            self.assertEqual(args.env[name], self.env[name])
+        self.assertEqual(shutil.which("nc", path=args.env["PATH"]), config["netcat"])
+        # A Nix builder may lack both host directories. Check the installed policy too.
+        launcher = shlex.split(Path(config["colmena"]).read_text(), comments=True)
+        policy_file, = (Path(arg) for arg in launcher if arg.endswith("-sandbox.json"))
+        policy = json.loads(policy_file.read_text())
+        for path in ("/etc/ssh", "/run/site-identity"):
+            self.assertIn(path, policy["roPaths"])
+            if Path(path).exists():
+                args.index("--ro-bind", path, path)
+
+    def test_restic_keeps_host_pid_for_lock_recovery(self):
+        self.env["RESTIC_REPOSITORY"] = "rest:http://localhost/fixture"
+        _, _, argv = self.record(config["restic"], "snapshots")
+        args = Arguments(argv[:-2])
+        self.assertEqual(Path(args.command[0]).name, "restic")
+        self.assertEqual(args.command[1:], ["snapshots"])
+        self.assertEqual(args.env["RESTIC_REPOSITORY"], self.env["RESTIC_REPOSITORY"])
+        args.index("--unshare-user")
+        args.index("--proc", "/proc")
+        for flag in ("--unshare-all", "--unshare-pid", "--unshare-net"):
+            self.assertNotIn((flag,), args.options)
+
+    def test_restic_cache(self):
+        shell_cache = Path("tmp/.cache/nixos-config-tools/shell/cache")
+        external = self.home.parent / "external checkout"
+        external.mkdir()
+        invoke(["git", "init", "--quiet", external])
+        source = external / "tmp/source"
+        source.mkdir(parents=True)
+        protected = external / "tmp/vps/cache"
+        readonly = self.home / ".cache"
+        for root in (external / shell_cache, self.repo / shell_cache, protected, readonly):
+            root.mkdir(parents=True)
+
+        for root in (None, readonly, protected, external / "missing", external / shell_cache, self.repo / shell_cache):
+            with self.subTest(root=root):
+                if root is not None:
+                    self.env["XDG_CACHE_HOME"] = str(root)
+                _, _, argv = self.record(config["restic"], "snapshots", cwd=source)
+                args = Arguments(argv[:-2])
+                self.assertNotIn("RESTIC_CACHE_DIR", args.env)
+                if root in (external / shell_cache, self.repo / shell_cache):
+                    self.assertEqual(args.env["XDG_CACHE_HOME"], str(root))
+                    args.index("--bind", root / "restic", root / "restic")
+                    self.assertTrue((root / "restic").is_dir())
+                else:
+                    self.assertEqual(args.env["XDG_CACHE_HOME"], "/tmp")
+                    args.index("--bind", "/tmp", "/tmp")
+                    if root is not None:
+                        self.assertFalse((root / "restic").exists())
+        self.env["RESTIC_CACHE_DIR"] = str(self.tmp)
+        _, _, argv = self.record(config["restic"], "restore", cwd=source)
+        self.assertEqual(Arguments(argv[:-2]).env["RESTIC_CACHE_DIR"], str(self.tmp))
+
+    def test_bash_prompt_after_subshell_and_empty_line(self):
+        directory = self.home / r"cwd$dollar\backslash\$dollar`tick`"
+        directory.mkdir()
+        starship_config = self.home / "starship.toml"
+        starship_config.write_text('add_newline = false\nformat = "$directory"\n[directory]\nformat = "$path"\n')
+        rc = self.home / "prompt.bash"
+        rc.write_text(rf'''
+PROMPT_COMMAND=('true')
+# Give the interactive clock a known start and advance it from the command line.
+unset EPOCHREALTIME
+EPOCHREALTIME=100.900000
+tailscale() {{ :; }}
+zoxide() {{ :; }}
+sudo() {{ return 1; }}
+starship() {{
+  printf '<prompt>%s unlocked=%s cwd=' "$*" "${{BW_UNLOCKED:-0}}"
+  command starship "$@"
+  printf ' \001\002\003%s</prompt>' '$(touch PWNED) $dollar `true`'
+}}
+source {shlex.quote(config["bashInit"])}
+shopt -q promptvars || exit 1
+''')
+        env = self.env | {"KITTY_INSTALLATION_DIR": config["kittyDir"], "TERM": "xterm-kitty",
+                          "STARSHIP_SHELL": "bash", "STARSHIP_CONFIG": str(starship_config), "dollar": "EXPANDED"}
+        output = invoke(["script", "--quiet", "--return", "/dev/null", "--",
+                         "bash", "--noprofile", "--rcfile", rc, "--noediting", "-i"],
+                        input="false | true\nEPOCHREALTIME=101.025000\n\n(false)\nunset BW_SESSION\nexit 0\n",
+                        cwd=directory, env=env, stderr=subprocess.STDOUT, text=True, timeout=20)
+        self.assertNotIn("_ksi_get_current_command", output)
+        self.assertIn("\x1b]133;C;cmdline=", output)
+        self.assertFalse((directory / "PWNED").exists())
+        prompts = re.findall(r"<prompt>(.*?)</prompt>", output)
+        self.assertEqual(len(prompts), 6, output)
+        self.assertEqual(output.count("\x1b]133;A\a"), len(prompts), output)
+        initial, pipeline, timed, empty, subshell, locked = prompts
+        self.assertNotIn("--cmd-duration=", initial)
+        self.assertIn("--status=0 --pipestatus=1 0", pipeline)
+        self.assertIn("--cmd-duration=0 ", pipeline)
+        self.assertIn("--cmd-duration=125 ", timed)
+        self.assertNotIn("--cmd-duration=", empty)
+        self.assertIn("--status=1 --pipestatus=1", subshell)
+        self.assertNotIn("--cmd-duration=", subshell)
+        self.assertIn("unlocked=1", subshell)
+        self.assertIn("unlocked=0", locked)
+        for prompt in prompts:
+            self.assertIn(f"cwd=~/{directory.name} $(touch PWNED) $dollar `true`", prompt)
+            self.assertIn("--jobs=0", prompt)
+            self.assertIn("--shlvl=1", prompt)
+
     def test_static_etc_dependencies(self):
         static_etc_mounts = runpy.run_path(config["sandboxSource"])["static_etc_mounts"]
         etc = self.runtime.parent / "etc"
@@ -417,6 +678,7 @@ class Sandbox(unittest.TestCase):
                     self.assertIn(line, (output / path).read_text().splitlines())
                 self.assertNotIn(str(output), (original / path).read_text())
             self.assertFalse((output / "bin/missing").exists())
+            self.assertFalse((output / "libexec/missing").exists())
             # Capture the host launcher and provide a deterministic /etc/localtime lookup.
             driver = f'''
 function {config["realpath"]} {{

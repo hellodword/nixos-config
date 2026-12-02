@@ -98,6 +98,11 @@ rec {
       recordedPkgs = pkgs // {
         bubblewrap = recorder;
       };
+      devTools = import ./dev-tools.nix {
+        inherit inputs;
+        pkgs = recordedPkgs;
+        system = pkgs.stdenv.hostPlatform.system;
+      };
       cliPackages =
         (import ../home/cli-packages.nix {
           pkgs = recordedPkgs // {
@@ -109,6 +114,9 @@ rec {
         }).home.packages;
       cliPackage =
         name: pkgs.lib.findFirst (pkg: pkg.name == name) (throw "missing CLI package ${name}") cliPackages;
+      hostAdb = pkgs.lib.findFirst (
+        pkg: (pkg.name or "") == "adb"
+      ) (throw "missing host adb wrapper") laptop.config.environment.systemPackages;
       storeFile = pkgs.writeText "sandbox-store-input" "fixture data\n";
       modes = {
         hermetic = { };
@@ -136,7 +144,25 @@ rec {
         };
         scoped-ro-cwd = {
           mode = "scoped";
-          roBinds = [ "$PWD" ];
+          roBinds = [
+            "$PWD"
+            "$TMPDIR"
+          ];
+        };
+        scoped-rw-cwd = {
+          mode = "scoped";
+          rwBinds = [
+            "$PWD"
+            "$TMPDIR"
+          ];
+        };
+        scoped-nested-grants = {
+          mode = "scoped";
+          rwBinds = [ "$HOME" ];
+          roBinds = [
+            "$HOME/.codex/checkout"
+            "$PWD/.secrets/granted"
+          ];
         };
         host-pid = {
           mode = "hermetic";
@@ -184,7 +210,8 @@ rec {
             "optional"
             "missing"
           ];
-          libexecBinaries = [ "kdeconnectd" ];
+          libexecBinaries = pkgs.lib.optional privateEtc "kdeconnectd";
+          optionalLibexecBinaries = [ "missing" ] ++ pkgs.lib.optional (!privateEtc) "kdeconnectd";
           arguments = [ "two words" ];
         };
       contract = pkgs.writeText "sandbox-contract.json" (
@@ -193,10 +220,21 @@ rec {
           sandboxSource = ../scripts/devtools/sandbox.py;
           runtime = pkgs.hello;
           bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+          adb = "${pkgs.android-tools}/bin/adb";
+          adbWrapper = pkgs.lib.getExe' hostAdb "adb";
+          adbServerExecStart = laptop.config.systemd.user.services.adb-server.serviceConfig.ExecStart;
+          systemctl = "${pkgs.systemd}/bin/systemctl";
           realpath = "${pkgs.coreutils}/bin/realpath";
           devc = pkgs.lib.getExe' (cliPackage "devc-suite") "devc";
           qrencode = pkgs.lib.getExe (cliPackage "qrencode");
           qrencodePng = pkgs.lib.getExe (cliPackage "qrencode-png");
+          colmena = pkgs.lib.getExe devTools.colmena;
+          netcat = pkgs.lib.getExe' pkgs.netcat-openbsd "nc";
+          restic = pkgs.lib.getExe devTools.restic;
+          kittyDir = "${pkgs.kitty}/lib/kitty";
+          bashInit =
+            pkgs.writeText "sandbox-test-bashrc"
+              laptop.config.home-manager.users.${userName}.programs.bash.initExtra;
           real = wrappers pkgs;
           recorded = wrappers recordedPkgs;
           privateEtc = firejail true;
@@ -225,6 +263,7 @@ rec {
           pkgs.gitMinimal
           pkgs.util-linux
           pkgs.bash
+          pkgs.starship
         ];
       }
       ''

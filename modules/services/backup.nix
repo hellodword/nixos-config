@@ -453,7 +453,6 @@ in
       name: source: lib.nameValuePair "backup/targets/${name}.json" { inherit source; }
     ) targetPolicies;
     environment.systemPackages = [
-      pkgs.restic
       (pkgs.writeShellScriptBin "backup-status" ''
         exec ${pkgs.python3}/bin/python3 - "$@" <<'PY'
         import argparse

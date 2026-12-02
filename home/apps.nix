@@ -8,6 +8,7 @@
 }:
 let
   browser = builtins.fromJSON (builtins.readFile ../data/firefox.json);
+  bwrap = import ../nix/bwrap.nix { inherit pkgs; };
   code = builtins.fromJSON (builtins.readFile ../data/vscode.json);
   swayXwayland = import ../nix/sway-xwayland.nix { inherit pkgs; };
   prefs = {
@@ -108,7 +109,6 @@ in
       mutableExtensionsDir = true;
       profiles.default = {
         extensions = with pkgs.vscode-extensions; [
-          jnoortheen.nix-ide
           ms-vscode-remote.remote-containers
         ];
         userSettings = code.userSettings;
@@ -135,13 +135,28 @@ in
         "image/jpeg" = [ "feh.desktop" ];
       };
     };
-    home.packages = (
-      with pkgs;
-      [
-        ffmpeg-full
-        sqlite
-        kdePackages.kdeconnect-kde
-      ]
-    );
+    home.packages =
+      map
+        (
+          name:
+          bwrap {
+            package = lib.getBin pkgs.ffmpeg-full;
+            inherit name;
+            mode = "rw-work";
+            audioSocket = name == "ffplay";
+          }
+        )
+        [
+          "ffmpeg"
+          "ffprobe"
+          "ffplay"
+        ]
+      ++ [
+        (bwrap {
+          package = lib.getBin pkgs.sqlite;
+          name = "sqlite3";
+          mode = "rw-work";
+        })
+      ];
   };
 }

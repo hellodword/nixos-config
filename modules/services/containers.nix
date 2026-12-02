@@ -121,12 +121,7 @@ in
             ];
           };
         };
-        environment.systemPackages =
-          (with pkgs; [
-            docker-compose
-            dive
-          ])
-          ++ lib.optional hasUser prunePkg;
+        environment.systemPackages = [ pkgs.docker-compose ] ++ lib.optional hasUser prunePkg;
         systemd.tmpfiles.rules = lib.optionals hasUser [
           "d ${userHome}/.local 0700 ${userName} ${userGroup} -"
           "d ${userHome}/.local/state 0700 ${userName} ${userGroup} -"

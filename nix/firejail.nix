@@ -4,6 +4,7 @@
   binaries,
   optionalBinaries ? [ ],
   libexecBinaries ? [ ],
+  optionalLibexecBinaries ? [ ],
   profile,
   privateEtc ? true,
   arguments ? [ ],
@@ -13,7 +14,8 @@ let
   defaultTzDir = "${pkgs.tzdata}/share/zoneinfo";
   realpathBin = "${pkgs.coreutils}/bin/realpath";
   required = map (name: "bin/${name}") binaries ++ map (name: "libexec/${name}") libexecBinaries;
-  optional = map (name: "bin/${name}") optionalBinaries;
+  optional =
+    map (name: "bin/${name}") optionalBinaries ++ map (name: "libexec/${name}") optionalLibexecBinaries;
   wrapBinary = path: ''
     rm -- "$out"/${lib.escapeShellArg path}
     cat > "$out"/${lib.escapeShellArg path} <<'WRAPPER'

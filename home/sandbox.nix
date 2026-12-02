@@ -11,6 +11,14 @@ let
   swayXwayland = import ../nix/sway-xwayland.nix { inherit pkgs; };
   apps = nixosConfig.site.apps.enable or false;
   productivity = nixosConfig.site.productivity.enable or false;
+  kdeconnectBinaries = [
+    "kdeconnect-app"
+    "kdeconnect-cli"
+    "kdeconnect-handler"
+    "kdeconnect-indicator"
+    "kdeconnect-sms"
+    "kdeconnectd"
+  ];
   common = extra: ''
     blacklist ${nixosConfig.site.storage.persistRoot}
     whitelist /run/current-system
@@ -144,6 +152,49 @@ in
         firefox
         chrome
         (wrap {
+          package = pkgs.kdePackages.kdeconnect-kde;
+          binaries = kdeconnectBinaries;
+          # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
+          optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
+          optionalLibexecBinaries = [ "kdeconnectd" ];
+          profile = pkgs.writeText "kdeconnect.profile" (common ''
+            ${desktopBus}
+            dbus-user.own org.kde.kdeconnect*
+            dbus-user.talk org.kde.kdeconnect*
+            dbus-user.own org.kde.StatusNotifierItem-*
+            dbus-user.talk org.kde.StatusNotifierWatcher
+            dbus-system none
+            caps.drop all
+            nonewprivs
+            noroot
+            seccomp
+            private-dev
+            private-tmp
+            private-etc @tls-ca,@x11,hosts,resolv.conf,nsswitch.conf,passwd,group,machine-id,localtime
+            restrict-namespaces
+            protocol unix,inet,inet6,netlink
+            rmenv SSH_AUTH_SOCK
+            noblacklist ''${HOME}/.config/kdeconnect
+            mkdir ''${HOME}/.config/kdeconnect
+            mkdir ''${DOWNLOADS}
+            mkdir ''${HOME}/share
+            whitelist ''${HOME}/.config/kdeconnect
+            whitelist ''${DOWNLOADS}
+            whitelist ''${HOME}/share
+            include ${profiles}/whitelist-common.inc
+            include ${profiles}/whitelist-runuser-common.inc
+            include ${profiles}/whitelist-var-common.inc
+            include ${profiles}/disable-common.inc
+            include ${profiles}/disable-programs.inc
+            blacklist ''${HOME}/.ssh
+            blacklist ''${HOME}/.gnupg
+            blacklist ''${HOME}/.codex
+            blacklist ''${HOME}/dev
+            blacklist /var/run/docker.sock
+            blacklist /run/docker.sock
+          '');
+        })
+        (wrap {
           package = swayXwayland {
             package = pkgs.bitwarden-desktop;
             binary = "bitwarden";
@@ -211,6 +262,53 @@ in
         (directBrowser "google-chrome-direct" ''${chrome}/bin/google-chrome --user-data-dir="$HOME/.config/google-chrome-direct" --disk-cache-dir="$HOME/.cache/google-chrome-direct"'')
       ]
       ++ lib.optionals productivity [
+        (wrap {
+          package = pkgs.libreoffice;
+          binaries = [
+            "libreoffice"
+            "soffice"
+            "swriter"
+            "scalc"
+            "simpress"
+            "sdraw"
+            "smath"
+            "sbase"
+            "unopkg"
+          ];
+          optionalBinaries = [
+            "lowriter"
+            "localc"
+            "loimpress"
+            "lodraw"
+            "lomath"
+            "lobase"
+          ];
+          profile = profile "libreoffice" ''
+            ${desktopBus}
+            rmenv SSH_AUTH_SOCK
+            net none
+            protocol unix
+            ignore protocol
+            ignore netfilter
+            ignore noblacklist ''${HOME}/.gnupg
+            blacklist ''${HOME}/.gnupg
+            blacklist ''${HOME}/.ssh
+            blacklist ''${HOME}/.codex
+            mkdir ''${HOME}/.config/libreoffice
+            mkdir ''${HOME}/share
+            mkdir ''${HOME}/dev
+            whitelist ''${HOME}/.config/libreoffice
+            whitelist ''${DOCUMENTS}
+            whitelist ''${DOWNLOADS}
+            whitelist ''${PICTURES}
+            whitelist ''${DESKTOP}
+            whitelist ''${HOME}/share
+            whitelist ''${HOME}/dev
+            read-only ''${HOME}/dev
+            include ${profiles}/whitelist-common.inc
+            include ${profiles}/whitelist-runuser-common.inc
+          '';
+        })
         (wrap {
           package = pkgs.anytype;
           binaries = [ "anytype" ];

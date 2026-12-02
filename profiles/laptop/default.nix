@@ -20,10 +20,7 @@
     apps.enable = lib.mkDefault true;
     virtualbox.enable = lib.mkDefault config.nixpkgs.hostPlatform.isx86_64;
     connections.enable = lib.mkDefault true;
-    android = {
-      waydroid.enable = lib.mkDefault true;
-      adb.enable = lib.mkDefault true;
-    };
+    android.adb.enable = lib.mkDefault true;
     productivity.enable = lib.mkDefault true;
     notifications.enable = lib.mkDefault true;
     containers.enable = lib.mkDefault true;

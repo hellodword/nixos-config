@@ -178,7 +178,7 @@ systemctl --user status site-sway.target
 
 Safe Eyes 在图形环境和系统托盘就绪后启动。
 
-`BROWSER=firefox` 和 `TERMINAL=kitty` 为支持这些变量的 CLI 提供选择；桌面文件关联由 MIME 设置管理。Starship 保留 SSH 主机、目录、命令耗时、Nix shell、电池、Git 本地备份入口，以及 `network-exclude` 直连 shell 的 `[DIRECT]` 提示。
+`BROWSER=firefox` 和 `TERMINAL=kitty` 为支持这些变量的 CLI 提供选择；桌面文件关联由 MIME 设置管理。Bash 记录命令耗时和退出状态，将 sudo 缓存、Git 本地备份、Bitwarden 会话与直连 cgroup 的状态传给 Starship。直连 shell 显示 `[DIRECT]`。
 
 Kitty 中 Ctrl+Shift+N / Ctrl+Shift+T 从当前目录打开新窗口 / 标签。
 
@@ -188,11 +188,19 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将会话 token 留在当前 shell 的 `BW_SESSION`；`bw-lock` 清理变量并锁定 CLI。提示符显示 `BW_SESSION` 是否存在，实际请求仍以 Bitwarden 的状态和响应为准，token 不写入历史或提示内容。
 
-`,` 使用 nix-index 数据库运行缺少的命令。`devc` 以当前目录名加随机后缀启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--dry-run`，不补全镜像与位置参数）：根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`；将 `~/.codex`、`~/.gemini` 及 `opencode` 的配置/数据/状态目录映射至默认路径，对工作区已存在的 `.devcontainer` 施加只读覆盖，并要求 `~/dev/workspace/agents-misc` 下的 `AGENTS.md` 与 `.agents` 必须存在（在 `agents-misc` 自身仓库内运行时直接读写工作区规则而不挂载 `:ro` 覆盖，在其他工作区则要求对应路径为空或不存在后只读挂载，否则报错拒绝覆盖）；重复传入 `--add-dir <名称|路径>[:ro]` 可将 `~/dev/workspace/<名称>` 或指定宿主目录平铺挂载至容器 `/workspaces/<目录名>`（默认读写并对已存在的 `.devcontainer` 施加 `:ro` 保护而不重复挂载规则副本，带 `:ro` 后缀时整仓只读，补全器自动提示 `~/dev/workspace/` 下未挂载的同级仓库名与本地目录，进入容器后按需向 `agy` / `codex` 显式传 `--add-dir`）；传入 `--android` 时启用 USB 调试设备直通（`--device-cgroup-rule='c 189:* rmw'` 与 `/dev/bus/usb`）并只读挂载 `~/.android/adbkey(.pub)`（首次缺失且宿主装有 `adb` 时自动初始化密钥对）；`devc --dry-run` 输出完整 `docker run` 命令而不启动容器。
+`nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
+
+`devc` 以当前目录名加随机后缀启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--dry-run`，不补全镜像与位置参数）。`devc` 根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`。`~/.codex`、`~/.gemini` 及 `opencode` 的配置/数据/状态目录映射至默认路径。
+
+重复传入 `--add-dir <名称|路径>[:ro]` 可将 `~/dev/workspace/<名称>` 或指定宿主目录挂载至容器 `/workspaces/<目录名>`。附加目录默认可读写，带 `:ro` 后缀时整仓只读。主工作区和可写附加目录中已有的 `.devcontainer` 均以 `:ro` 挂载。补全器提示 `~/dev/workspace/` 下未挂载的同级仓库名与本地目录，进入容器后可按需向 `agy` / `codex` 显式传入 `--add-dir`。
+
+`~/dev/workspace/agents-misc` 必须包含 `AGENTS.md` 和 `.agents`。主工作区和每个 `--add-dir` 附加目录采用相同的规则检查。`agents-misc` 自身直接使用仓库内的规则，读写权限随仓库的挂载模式而定。对其他工作区，`devc` 逐项检查规则路径，只接受缺失的路径或类型匹配的空占位项（`AGENTS.md` 为空普通文件，`.agents` 为空目录），遇到冲突即报错退出。可写工作区以 `:ro` 挂载两项共享规则。只读附加目录仅在已有对应空占位项时挂载该项规则。
+
+传入 `--android` 时启用 USB 调试设备直通（`--device-cgroup-rule='c 189:* rmw'` 与 `/dev/bus/usb`）并只读挂载 `~/.android/adbkey(.pub)`（首次缺失且宿主装有 `adb` 时自动初始化密钥对）。`devc --dry-run` 输出完整 `docker run` 命令而不启动容器。
 
 `docker-port-forward` 提供前台临时端口转发（重复传入 `--forward <容器> <宿主端点> <容器端点>`，端点支持 `<端口>` 或 `<IPv4>:<端口>`，宿主缺省 `0.0.0.0:<端口>`、容器缺省 `127.0.0.1:<端口>`，提供运行中容器名补全）：目标容器含 `socat` 时直接经 `docker exec -i` 转发，无 `socat` 时按目标容器懒启动并复用单个与父进程 `stdin` 生命周期绑定的 `docker run --rm -i` `alpine/socat` 辅助容器，按 `Ctrl+C` 退出即自动回收。
 
-宿主机不直接运行不受信任的第三方命令行或图形工具：`qrencode`、`qrencode-png`、`apkid`、`emcc`、`honor-downloader`、`gopeed`、`charles` 统一封装在 Docker + `runsc`（gVisor）隔离容器中，需要宿主网络或内核隧道接口管理的 `mitm`（`--network=host`）与 `wg-serve`（`--cap-add=NET_ADMIN`）封装在常规 Docker 容器中，均仅按需挂载当前任务所需的最小输入输出路径。`httpserver [目录或文件]` 提供临时 HTTPS 分享，按 Ctrl+C 停止。长期共享与证书配置见[文件服务](files.md)。
+`qrencode` 与 `qrencode-png` 在无网络的 Bubblewrap 沙箱中通过标准输入输出转换数据。`apkid`、`honor-downloader`、`gopeed`、`charles` 在 Docker + `runsc`（gVisor）容器中运行，需要宿主网络或内核隧道接口管理的 `mitm`（`--network=host`）与 `wg-serve`（`--cap-add=NET_ADMIN`）封装在常规 Docker 容器中，均仅按需挂载当前任务所需的最小输入输出路径。`httpserver [目录或文件]` 提供临时 HTTPS 分享，按 Ctrl+C 停止。长期共享与证书配置见[文件服务](files.md)。
 
 ## 应用隔离
 
@@ -207,10 +215,12 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 | mpv | 可播放工作目录、共享目录和个人媒体目录中的文件；截图保存到图片目录 |
 | feh | 可查看工作目录、共享目录及个人图片，也可打开 `~/.codex/generated_images` 与 `~/.gemini/{antigravity-cli,antigravity}/brain` 会话目录中的图片文件 |
 | SQLite Browser | 应用配置和文档目录 |
+| KDE Connect | 自身配置、下载目录和 `~/share`，允许局域网配对与传输 |
+| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读，离线运行 |
 | Anytype | 自身配置与文档、下载目录 |
 | Remmina | 自身配置、只读 `~/.ssh` 与下载目录；SSH 公私钥用于远程连接认证 |
 
-Chrome、feh 和 mpv 都能读取 `~/dev`，在沙箱内该目录为只读；需要保存修改时，可另存到 `~/share` 或下载目录。feh 对 `~/.codex/generated_images` 及 Antigravity 会话图片文件同样只读。`~/share` 可用于临时交接其他位置的文件。命令行接受白名单内的相对路径和绝对路径，含空格的路径用引号包裹；桌面入口使用同一访问范围。
+Chrome、feh、mpv 和 LibreOffice 都能读取 `~/dev`，在沙箱内该目录为只读；需要保存修改时，可另存到 `~/share` 或下载目录。feh 对 `~/.codex/generated_images` 及 Antigravity 会话图片文件同样只读。`~/share` 可用于临时交接其他位置的文件。命令行接受白名单内的相对路径和绝对路径，含空格的路径用引号包裹；桌面入口使用同一访问范围。
 
 `/run/current-system` 保留为 NixOS 共享资源入口，供 GTK 读取输入法模块缓存、主题和其他声明式资源。持久化目录通过正常的 home 路径使用，直接访问 `persistRoot` 受到限制。图形应用按需获得输入法、通知、文件选择器及密钥环的 D-Bus 通信权限。VS Code Dev Containers 和 Kitty 使用常规启动方式，保留开发环境访问能力。
 

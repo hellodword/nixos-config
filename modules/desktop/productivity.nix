@@ -19,10 +19,6 @@ in
         "anytype"
         "anytype-heart"
       ];
-      environment.systemPackages = with pkgs; [
-        blender
-        libreoffice
-      ];
       services.safeeyes.enable = true;
     })
     (lib.mkIf config.services.safeeyes.enable {
