@@ -28,13 +28,21 @@ let
   ]
   ++ runtime;
   closure = pkgs.closureInfo {
-    rootPaths = packages ++ storePaths ++ lib.optional network pkgs.cacert;
+    rootPaths =
+      packages ++ storePaths ++ lib.optional network pkgs.cacert ++ lib.optional unsharePid pkgs.tini;
   };
+  bwrapExec = pkgs.runCommandCC "bwrap-exec" { } ''
+    "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${../scripts/devtools/bwrap-exec.c} -o "$out"
+  '';
   shell = "${pkgs.bash}/bin/bash";
   nsswitch = pkgs.writeText "bwrap-nsswitch.conf" "passwd: files\ngroup: files\nhosts: files dns\n";
   namespaces =
     if unsharePid then
-      [ "--unshare-all" ] ++ lib.optional network "--share-net"
+      [
+        "--unshare-all"
+        "--as-pid-1"
+      ]
+      ++ lib.optional network "--share-net"
     else
       [
         "--unshare-ipc"
@@ -89,8 +97,9 @@ pkgs.writeTextFile {
       xdg_runtime=$(realpath -ms -- "$XDG_RUNTIME_DIR")
     fi
     mode="${mode}"
-    args=(${lib.escapeShellArgs namespaces} --unshare-user --disable-userns --cap-drop ALL
-          --clearenv --new-session ${lib.optionalString dieWithParent "--die-with-parent"}
+    # bwrap-exec mirrors the parent-death contract from the first option.
+    args=(${lib.optionalString dieWithParent "--die-with-parent"} ${lib.escapeShellArgs namespaces}
+          --unshare-user --disable-userns --cap-drop ALL --clearenv --new-session
           --tmpfs / --proc /proc --dev /dev --perms 01777 --tmpfs /tmp --dir /nix/store)
     while IFS= read -r path; do
       args+=(--ro-bind "$path" "$path")
@@ -410,8 +419,16 @@ pkgs.writeTextFile {
       path=''${paths[i]}
       if [[ -v remount["$path"] ]]; then args+=(--remount-ro "$path"); fi
     done
-    exec ${pkgs.bubblewrap}/bin/bwrap "''${args[@]}" --remount-ro / -- ${
-      lib.escapeShellArgs ([ "${package}/bin/${executable}" ] ++ extraArgs)
+    exec ${bwrapExec} ${pkgs.bubblewrap}/bin/bwrap "''${args[@]}" --remount-ro / -- ${
+      lib.escapeShellArgs (
+        lib.optionals unsharePid [
+          "${pkgs.tini}/bin/tini"
+          "-g"
+          "--"
+        ]
+        ++ [ "${package}/bin/${executable}" ]
+        ++ extraArgs
+      )
     } "$@"
   '';
 }

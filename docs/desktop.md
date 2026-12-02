@@ -1,24 +1,20 @@
 # 桌面使用与排障
 
-SDDM 提供 Sway 和 Plasma 两个 Wayland 会话，默认 Sway。会话登录时加载用户配置并启动对应后台服务，退出时清理这些服务。
+SDDM 登录界面使用 24 像素的 Breeze 光标。输入用户密码后进入默认的 Sway Wayland 会话。会话登录时加载用户配置并启动后台服务，退出时清理这些服务。
 
-启用 Plasma 时，SDDM 使用 Breeze 登录界面，可选择用户、会话和键盘布局，也可重启或关机。睡眠和休眠是否可用由主机的电源策略决定。
+| 服务 | Sway 组件 |
+| --- | --- |
+| 状态栏 | Waybar |
+| 通知 | Mako |
+| 锁屏 | swaylock + swayidle |
+| 显示器 | wdisplays + kanshi |
+| 门户 | GTK 处理常规请求，wlr 负责截屏与屏幕共享，KWallet 提供 Secret 门户 |
+| PolicyKit | KDE PolicyKit agent |
+| 网络连接 | nm-applet |
 
-| 服务 | Sway | Plasma |
-| --- | --- | --- |
-| 状态栏 | Waybar | Plasma panel |
-| 通知 | Mako | Plasma |
-| 锁屏 | swaylock + swayidle | KScreenLocker |
-| 显示器 | wdisplays + kanshi | KScreen/KWin |
-| 门户 | gtk + wlr 截屏/共享 | kde + gtk |
-| PolicyKit | KDE agent | Plasma 自带 |
-| 网络连接 | nm-applet | Plasma 网络面板 |
-
-两个会话共用音频、输入法和桌面密码钱包。GTK/Qt 使用桌面原生外观，Plasma 布局与配色保存在本机。字体选择见[字体与缩放](#字体与缩放)，可写设置的位置见[本机配置](local-state.md)。
+Rofi 提供应用和命令入口。Firefox 默认打开 PDF。字体选择见[字体与缩放](#字体与缩放)，可写设置的位置见[本机配置](local-state.md)。
 
 下载好的共享网络规则通过桌面通知等待确认，操作与重连影响见[规则来源与更新](network.md#共享-route-子集与规则更新)。
-
-Plasma 的 Baloo 文件索引关闭；Dolphin 按目录浏览文件，KRunner 继续提供应用和命令入口。
 
 ## 注销与电源操作
 
@@ -26,23 +22,23 @@ Sway 的 Super+Shift+P 打开电源菜单，也可运行 `desktop-power`。菜�
 
 有上述工作时，关闭提示框，正常退出应用或等待任务结束，再次打开菜单。菜单不会结束这些进程，也不提供强制继续。检查通过后显示确认，默认选择 Cancel；确认执行前再次检查。进程检查用于提醒仍在运行的工作，不能判断文档是否已保存。重启与关机也遵守 logind 的 inhibitor。
 
-Log out 通过当前桌面的原生接口退出：Sway 使用 `swaymsg exit`，Plasma 使用自身的 Shutdown D-Bus 接口。注销完成后回到 SDDM，在会话选择器中选择 Sway 或 Plasma，再登录。Super+Shift+E 保持 Sway 原生退出确认，不经过电源菜单的进程检查。
+Log out 通过 `swaymsg exit` 注销并返回 SDDM。Super+Shift+E 打开 Sway 原生退出确认。
 
 注销会结束当前图形会话及其窗口，桌面专属服务、通知和 portal 随会话停止。系统服务和系统级备份任务不随图形注销停止。普通用户服务是否继续取决于其所属 target、其他登录会话和用户管理器生命周期；关闭桌面终端前，应将需要继续运行的任务放入适当的服务中。新桌面重新建立图形环境，应用的恢复能力由应用自身决定。
 
-Plasma 在应用确认退出后停止健康检查的定时触发、正在执行的检查与规则确认通知，再结束图形会话。健康检查和规则通知各有五秒的停止期限。Sway 的后台任务由会话退出统一收尾；壁纸下载中断后保留当前图片与下载时间，下次登录恢复调度。
+健康检查和规则通知各有五秒的停止期限。注销中断壁纸下载时，会话保留当前图片与下载时间，下次登录恢复调度。
 
 其他关机入口如何中断备份，以及遗留锁的处理，见[备份退出行为](backup.md#注销关机保护与陈旧锁恢复)。
 
 ## 锁屏与启动解锁
 
-两个会话均在空闲一分钟后锁屏，并立即要求密码。Sway 可按 Super+semicolon 手动锁屏，使用固定的深蓝紫色几何渐变背景，离线也可使用；背景按各屏幕布局裁切。Plasma 在系统设置中管理锁屏外观。
+Sway 在空闲一分钟后锁屏，也可按 Super+semicolon 手动锁屏。两种方式均立即要求密码。锁屏使用本地的深蓝紫色几何渐变背景，按各屏幕布局裁切。
 
 启动时由 Plymouth Breeze 显示 LUKS 解锁提示，主机需要在 initrd 中配置对应的显示驱动。输入磁盘密码后继续启动至 SDDM，再输入用户登录密码；磁盘解锁和桌面登录使用各自的凭据。Esc 可切换启动详情，图形提示不可用时使用文本提示排障。Plymouth 配置进入 initrd，需要安装启动代次并重启才能验收。
 
 ## 桌面密码钱包
 
-Chrome、VS Code 和 Bitwarden Desktop 通过标准 Secret Service 使用 KSecretD。KWallet Manager 可查看和管理条目。默认密码钱包为 `kdewallet`，密码与系统登录密码一致时，SDDM 密码登录通过 PAM 自动解锁；Sway 在显示环境就绪后完成相同初始化。自动登录没有登录密码可供钱包解锁，需要手动解锁。
+Chrome、VS Code 和 Bitwarden Desktop 通过标准 Secret Service 使用 KSecretD。KWallet Manager 可查看和管理条目。默认钱包为 `kdewallet`。钱包密码与系统登录密码一致时，SDDM 通过 PAM 传递解锁凭据，Sway 在显示环境就绪后完成自动解锁。自动登录时需手动解锁钱包。
 
 钱包保存在 `~/.local/share/kwalletd/`，偏好保存在可写的 `~/.config/kwalletrc`，两者持久化并纳入 Restic。恢复钱包后使用其原密码解锁；修改系统登录密码后，可在 KWallet Manager 中同步修改钱包密码。
 
@@ -58,7 +54,7 @@ busctl --user get-property org.freedesktop.secrets "$wallet_path" \
 
 ## 随机壁纸
 
-Sway 复用 `~/Pictures/wallpaper` 中的 JPEG、PNG、WebP、BMP 图片；原有非 Bing 图片同样参与随机选择。显示环境就绪后立即恢复上次壁纸，没有可用记录时从本地图库选择。会话内每 30 分钟换一张，有多张图片时避开上一张。所有显示器使用同一张图片，按 fill 裁切填满；Plasma 在系统设置中管理壁纸。
+Sway 从 `~/Pictures/wallpaper` 中的 JPEG、PNG、WebP、BMP 图片随机选择壁纸，包括用户自己的图片。显示环境就绪后立即恢复上次壁纸，没有可用记录时从本地图库选择。会话内每 30 分钟换一张，有多张图片时避开上一张。所有显示器使用同一张图片，按 fill 裁切填满。
 
 当前图片保存在 `~/.local/state/site-wallpaper/current`，最近下载尝试、成功时间和结果保存在同目录的 `fetch.json`；这些状态与图库均跨注销、重启保留。下载检查按上次尝试后一小时到期，成功、没有新图和失败都计入间隔。登录恢复剩余等待时间；已经到期或从未下载时补一次检查，登录本身不重置间隔。
 
@@ -102,7 +98,7 @@ Sway 的快捷键：
 
 `rofi -show calc` 可计算，使用 Rofi 的接受自定义操作键复制结果；`rofi -show emoji` 选择后复制。截图按 `image/png` 写入 Wayland 系统剪贴板。`desktop-shot` 也可在命令行使用。
 
-Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距为零。mpv、feh、Emulator、Waydroid 窗口默认浮动。
+Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距为零。mpv、feh 和 Emulator 窗口默认浮动。
 
 Waybar 显示当前窗口标题、CPU、内存、根 tmpfs 和持久磁盘用量、系统/用户失败单元数、网络、Tailscale、音量、电量与充电状态及多时区时间：同时显示本地时区（`clock#local`）、协调世界时（`UTC`）、美西时间（`America/Los_Angeles`、`LA`）与中国时间（`Asia/Shanghai`、`CN`）四个时钟。
 
@@ -112,7 +108,7 @@ Waybar 的有线和 Wi-Fi 分别显示，悬浮信息包含接口名、IP、网�
 
 `Failed 0/0` 表示上次采样时系统和用户均无失败单元：`desktop-health.timer` 在登录满 30 秒及每次执行结束后每隔一分钟采样并原子写入 `${XDG_RUNTIME_DIR}/desktop-health.json`，Waybar 每 10 秒读取该快照（首次采样完成前显示 `?`），悬浮可查看系统和用户的失败单元名称；出现新失败单元时按作用域发送或就地更新包含具体单元名称的紧急通知，全部恢复后自动关闭对应通知。电量降至 60% 和 50% 时分别提醒，恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
 
-显示器调整、Wi-Fi 和输入法偏好保存在[本机入口](local-state.md)。Plasma Wayland 的输入法在系统设置的“虚拟键盘”中选择；Sway 登录时自动启动 Fcitx。输入法主题可在 Fcitx 配置工具中选择。
+Sway 登录时自动启动 Fcitx5。输入法主题可在 Fcitx 配置工具中选择。显示器、Wi-Fi 和输入法偏好的保存位置见[本机配置](local-state.md)。
 
 `firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`，`firefox-origin` 读取 `origin`，受管的 `direct` 资料位于 `~/.config/mozilla/firefox/direct`（显式 `--profile` 或 `-P` 使用指定资料）：默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey；`origin` 保持空白独立配置且与默认 `firefox`、`google-chrome` 一样走系统透明分流与 DNS；启用 Lockdown 时提供的 `firefox-direct`（`-P direct`，共享基础隐私偏好）与 `google-chrome-direct`（独立 `~/.config/google-chrome-direct` 与 `~/.cache/google-chrome-direct`）则在保持各自 Firejail 沙箱的前提下经 `network-exclude` 直接走物理网络与排除环境 DNS。VS Code 既支持声明式扩展也支持界面安装，扩展数据与编辑器运行状态持久化。
 
@@ -122,11 +118,11 @@ Sway 下的 VS Code 和 Bitwarden Desktop 通过共享包装器 [nix/sway-xwayla
 
 ## 音频与触控板
 
-PipeWire 负责播放和录音，WirePlumber 管理设备与路由，提供 PulseAudio 与 64 位 ALSA 接口。浏览器会议、媒体、桌面录屏和虚拟机音频共用这套服务。Sway 点状态栏音量打开 pavucontrol，Plasma 使用原生音量面板，可选择扬声器、耳机和麦克风。JACK 与 32 位 ALSA 按当前应用需求关闭。
+PipeWire 负责播放和录音，WirePlumber 管理设备与路由，提供 PulseAudio 与 64 位 ALSA 接口。浏览器会议、媒体、桌面录屏和虚拟机音频共用这套服务。点击 Waybar 音量图标打开 pavucontrol，可选择扬声器、耳机和麦克风。JACK 与 32 位 ALSA 按当前应用需求关闭。
 
 PipeWire 的 X11 bell 模块关闭，音频服务不连接 Xwayland 的响铃通道。普通播放、录音和桌面通知音继续使用 PipeWire。检查会话切换期间的崩溃时，查看整个 boot 的 journal；重新登录后用户管理器可能重建，当前服务的 `NRestarts=0` 不能代表前一会话没有重启。
 
-Sway 的触控板支持轻触点击、双指滚动，打字时暂时抑制触控板；滚动方向使用常规方向。按下触控板的机械点击仍可使用。Plasma 在系统设置中调整并保存个人偏好。
+Sway 的触控板支持轻触点击、机械点击和常规方向的双指滚动。打字时暂时抑制触控板。
 
 ## 字体与缩放
 
@@ -143,7 +139,7 @@ Sway 的触控板支持轻触点击、双指滚动，打字时暂时抑制触控
 | Nerd 图标 | Symbols Nerd Font；等宽场景使用 Mono 版本 |
 | 生僻字 | Jigmo / Jigmo2 / Jigmo3 → Unifont |
 
-简体中文字形在英文界面下同样优先。正文优先使用文字字体，emoji、图标和生僻字按覆盖范围回退。GTK、Plasma 和通知读取系统字体默认值；窗口标题与状态栏使用上表的尺寸。Kitty 使用 JetBrains Mono 的等宽字形和编程连字，连字保持终端字符网格。浏览器通过 Fontconfig 使用通用字体。已有个人设置继续优先。
+简体中文字形在英文界面下同样优先。正文优先使用文字字体，emoji、图标和生僻字按覆盖范围回退。GTK、KDE 应用和通知使用系统字体默认值。KDE 应用从可写的 `~/.config/kdeglobals` 读取个人覆盖。窗口标题与状态栏使用上表的尺寸。Kitty 使用 JetBrains Mono 的等宽字形和编程连字，连字保持终端字符网格。浏览器通过 Fontconfig 使用通用字体。已有个人设置继续优先。
 
 VS Code 编辑器和集成终端共用用户级字体设置，中文回退到 Sarasa Term SC。临时比较字体或字号时，在命令面板打开 `Preferences: Open Workspace Settings (JSON)`；确认后修改 [用户设置](../data/vscode.json)，并移除临时的工作区覆盖，让其他项目也使用这一偏好。项目自身的工作区设置优先于用户设置。
 
@@ -158,7 +154,7 @@ kitty -o font_size=14
 rofi -show drun -font 'Noto Sans 18'
 ```
 
-Kitty 中 Ctrl+Shift+加号 / 减号可放大 / 缩小，Ctrl+Shift+Backspace 恢复配置字号。确定偏好后修改 [桌面配置](../home/desktop.nix)。显示缩放由各会话的显示器管理器调整，实际大小与清晰度需在所用屏幕上确认。字体自动检查的范围见[验证指南](validation.md)。
+Kitty 中 Ctrl+Shift+加号 / 减号可放大 / 缩小，Ctrl+Shift+Backspace 恢复配置字号。确定偏好后修改 [桌面配置](../home/desktop.nix)。使用 wdisplays 调整显示缩放，在所用屏幕上确认实际大小与清晰度。字体自动检查的范围见[验证指南](validation.md)。
 
 ## 会话排障
 
@@ -170,9 +166,9 @@ journalctl -b -u "home-manager-${login_user}.service"
 systemctl --user status site-sway.target
 ```
 
-激活报告用户文件冲突时，按[主机维护](maintenance.md#回退与激活故障处理)中的步骤保留和合并原文件。输入法、portal 和音频问题在对应会话 journal 中定位。Sway 通过专属 target 管理生命周期，Plasma 使用自身服务；显示管理器退出触发统一清理。同一 UID 共用 systemd/D-Bus 环境，从 SDDM 选择一个图形会话使用。
+激活报告用户文件冲突时，按[主机维护](maintenance.md#回退与激活故障处理)中的步骤保留和合并原文件。输入法、portal 和音频问题可查看用户 journal。`site-sway.target` 管理 Sway 专属服务，注销时随图形会话停止。
 
-桌面检查与双会话 VM 的范围见[验证指南](validation.md)。首次设备验收包括正常注销、屏幕锁、portal 共享和外接显示器。
+首次设备验收包括正常注销、屏幕锁、portal 共享和外接显示器。桌面检查与应用 VM 的范围见[验证指南](validation.md)。
 
 ## Shell 与日常工具
 
@@ -216,7 +212,7 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 | feh | 可查看工作目录、共享目录及个人图片，也可打开 `~/.codex/generated_images` 与 `~/.gemini/{antigravity-cli,antigravity}/brain` 会话目录中的图片文件 |
 | SQLite Browser | 应用配置和文档目录 |
 | KDE Connect | 自身配置、下载目录和 `~/share`，允许局域网配对与传输 |
-| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读，离线运行 |
+| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读。`~/dev/workspace/` 下各仓库根目录的 `.secrets/` 和 `keys.txt` 禁止读取。应用离线运行 |
 | Anytype | 自身配置与文档、下载目录 |
 | Remmina | 自身配置、只读 `~/.ssh` 与下载目录；SSH 公私钥用于远程连接认证 |
 

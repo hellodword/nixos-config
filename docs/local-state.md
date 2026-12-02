@@ -9,12 +9,11 @@
 | SSH 主机 | `~/.ssh/hosts.d/*.conf` | 下次连接；本机项先于加密基线，遵循 OpenSSH 首值优先规则 |
 | Git 身份 | `~/.config/git/local.inc` | 下次命令；本机 include 后于加密基线 |
 | GPG 本机身份 | `~/.gnupg/`、GPG agent | 声明的认证子密钥自动启用给 SSH；密钥、智能卡引用与 ownertrust 持久保存，旧身份由本人确认后停用 |
-| Wi-Fi / 有线连接 | Plasma 网络面板、WM 托盘、`nmcli` / `nmtui` | 即时连接，自动保存后重启保留 |
+| Wi-Fi / 有线连接 | Sway 托盘（`nm-applet`）、`nmcli` / `nmtui` | 即时连接，自动保存后重启保留 |
 | Sway 显示器 | wdisplays、`~/.config/kanshi/config` | Apply 保存当前组合；kanshi 在连接变化及登录时恢复 |
-| Plasma 显示器 | 系统设置 → 显示配置 | 原生保存到 KWin/KScreen 状态 |
 | 桌面钱包 | KWallet Manager、`~/.config/kwalletrc` | 钱包与偏好持久化，密码登录时自动解锁 |
 | 输入法 | Fcitx 配置工具 | 配置、词库和学习记录持久保存 |
-| GTK 外观 | Plasma 外观设置、`~/.config/gtk-{2,3,4}.0/` | 用户设置持久保存，优先于系统默认值 |
+| GTK 外观 | `~/.config/gtk-{2,3,4}.0/` | 用户设置持久保存，优先于系统默认值 |
 | VS Code 扩展 | 扩展界面 | 即时安装；用户扩展目录与编辑器运行状态持久化 |
 | 代理节点与独立 endpoint | `/usr/local/etc/sing-box/outbounds.json` | 校验后运行 `sudo network-policy apply`，见[网络指南](network.md) |
 | 共享域名 route 片段 | `/usr/local/etc/network-policy/route.d/*.{json,jsonc}` | `sudo network-policy check` 后 `apply`，见[网络指南](network.md) |
@@ -35,7 +34,7 @@ git config --file ~/.config/git/local.inc user.email you@example.net
 
 ## Wi-Fi
 
-NetworkManager 管理物理网卡。Plasma 使用原生网络面板；Sway 使用 nm-applet，也可以运行 `nmtui` 或 `nmcli --ask device wifi connect 'SSID'`。动态连接保存在 `/etc/NetworkManager/system-connections/`，文件为 root 所有、0600；目录持久化并纳入加密 Restic 备份。
+NetworkManager 管理物理网卡。在 Sway 托盘中通过 `nm-applet` 连接网络，也可以运行 `nmtui` 或 `nmcli --ask device wifi connect 'SSID'`。动态连接保存在 `/etc/NetworkManager/system-connections/`，文件属主为 root，权限为 0600。该目录持久化并纳入加密 Restic 备份。
 
 常用连接的声明、凭据和 UUID 由[主机凭据](secrets.md#声明式-wi-fi)管理。要把某个声明式连接完全交给本机维护，可用 `nmcli connection clone home home-local` 创建独立 UUID，再从声明中移除原连接。
 
@@ -49,15 +48,13 @@ Sway 使用 wdisplays 调整，kanshi 恢复已保存的屏幕组合。按 Super
 
 恢复按当前连接的屏幕组合匹配，不恢复应用或窗口。按 Super+Ctrl+左/右将整个工作区移到相邻屏幕，再加 Shift 只移动当前窗口，适合外屏展示而内屏继续工作。wdisplays 的 Apply 立即生效，没有定时自动回退；调整时保留一块可操作的屏幕。
 
-Plasma 使用原生显示设置，`~/.config/kwinoutputconfig.json` 等文件通过持久化链接支持原子保存。两种桌面各自管理显示状态。Plasma 的触控板偏好保存到 `~/.config/kcminputrc`，通过持久化链接支持原子保存并纳入备份。
-
 Fcitx 用户配置位于 `~/.config/fcitx5/`，学习数据位于 `~/.local/share/fcitx5/`，包括 `pinyin/user.dict` 和 `pinyin/user.history`。`/etc/xdg/fcitx5/` 提供初始默认值；已有偏好继续生效。旧学习记录可从备份恢复。
 
 ## GTK 外观
 
-GTK 3/4 的系统默认值位于 `/etc/xdg/gtk-{3,4}.0/settings.ini`，用户修改写入 `~/.config/gtk-{3,4}.0/`。GTK 2 使用 `~/.config/gtk-2.0/gtkrc`，仅首次初始化时写入默认值。Plasma 外观设置可以更新这些文件：整个 `~/.config/gtk-{3,4}.0/` 目录及 `~/.config/gtk-2.0/gtkrc` 均持久化保存，其中 `gtk-2.0/gtkrc` 与 `gtk-{3,4}.0/settings.ini` 纳入 Restic 备份。
+GTK 3/4 的系统默认值位于 `/etc/xdg/gtk-{3,4}.0/settings.ini`，用户偏好保存在 `~/.config/gtk-{3,4}.0/settings.ini`。配置读取顺序见 [GTK 3 设置](https://docs.gtk.org/gtk3/class.Settings.html) 和 [GTK 4 设置](https://docs.gtk.org/gtk4/class.Settings.html)。
 
-[GTK 3](https://docs.gtk.org/gtk3/class.Settings.html) 和 [GTK 4](https://docs.gtk.org/gtk4/class.Settings.html) 按配置层次读取设置；[KDE 的 GTK 2 配置器](https://invent.kde.org/plasma/kde-gtk-config/-/blob/master/kded/config_editor/gtk2.cpp) 会重建目标文件，因此 GTK 2 使用持久化目录中的普通文件。
+GTK 2 使用 `~/.config/gtk-2.0/gtkrc`，仅在文件缺失时写入默认值。`~/.config/gtk-{2,3,4}.0/` 三个目录均持久化，`gtkrc` 是目录中的普通文件，配置工具和编辑器可以通过原子重命名替换它。Restic 备份 GTK 2 的 `gtkrc` 和 GTK 3/4 的 `settings.ini`。
 
 ## 修改加密基线
 
@@ -74,7 +71,7 @@ sops "hosts/$host/secrets/identity.sops.yaml"
 
 使用 tmpfs 根目录的主机需要分别观察 `/`、`/tmp`、`/run` 和 `/dev/shm`。它们有各自的挂载与容量上限，按实际写入消耗内存；可换出的页面还可能使用 swap。具体大小由主机的磁盘与启动配置决定，例如 [laptop2](../hosts/laptop2/README.md)。下文以持久根 `/persist` 为例，其他位置需相应替换。
 
-Firefox 配置及磁盘缓存、Chrome、Code、Docker、虚拟机、开发目录和个人文件继续写入持久盘；Fcitx 配置与词库也位于持久盘。Plasma 文件索引关闭。其他应用缓存仍可能写入根 tmpfs，需要按实际占用判断。
+Firefox 配置及磁盘缓存、Chrome、Code、Docker、虚拟机、开发目录和个人文件都写入持久盘。Fcitx 配置与词库也位于持久盘。其他应用缓存仍可能写入根 tmpfs，需要按实际占用判断。
 
 ### 找到文件与写入者
 

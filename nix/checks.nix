@@ -85,7 +85,7 @@ rec {
         EOF
       '';
       recorder = pkgs.writeShellScriptBin "bwrap" ''
-        printf '%s\0' "$$" "$@"
+        printf '%s\0' "$PPID" "$@"
         while (( $# )); do
           if [[ $1 == -- ]]; then break; fi
           if [[ $1 == --ro-bind-data ]]; then
@@ -169,11 +169,11 @@ rec {
           name = "pid-probe";
           executable = "sandbox-probe";
           unsharePid = false;
-          dieWithParent = false;
         };
         host-pid-network = {
           mode = "hermetic";
           unsharePid = false;
+          dieWithParent = false;
           network = true;
           passEnvironment = [ "BW_SESSION" ];
         };
@@ -220,6 +220,7 @@ rec {
           sandboxSource = ../scripts/devtools/sandbox.py;
           runtime = pkgs.hello;
           bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+          tini = "${pkgs.tini}/bin/tini";
           adb = "${pkgs.android-tools}/bin/adb";
           adbWrapper = pkgs.lib.getExe' hostAdb "adb";
           adbServerExecStart = laptop.config.systemd.user.services.adb-server.serviceConfig.ExecStart;
@@ -235,7 +236,14 @@ rec {
           bashInit =
             pkgs.writeText "sandbox-test-bashrc"
               laptop.config.home-manager.users.${userName}.programs.bash.initExtra;
-          real = wrappers pkgs;
+          real = wrappers pkgs // {
+            tool = pkgs.lib.getExe (
+              import ./tool-sandbox.nix { inherit pkgs; } {
+                package = fixture;
+                project = false;
+              }
+            );
+          };
           recorded = wrappers recordedPkgs;
           privateEtc = firejail true;
           hostEtc = firejail false;
@@ -258,6 +266,7 @@ rec {
     in
     pkgs.runCommand "sandbox-contracts"
       {
+        inherit contract;
         nativeBuildInputs = [
           pkgs.python3
           pkgs.gitMinimal
@@ -267,7 +276,7 @@ rec {
         ];
       }
       ''
-        python3 ${../tests/integration/bwrap_sandbox.py} ${contract}
+        python3 ${../tests/integration/bwrap_sandbox.py} "$contract"
         touch "$out"
       '';
   inherit (import ./vps-checks.nix { inherit inputs; }) vps vm-vps;
@@ -343,29 +352,11 @@ rec {
       mode = "lockdown";
     }
   );
-  vm-desktop-sway = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/desktop.nix {
-      inherit inputs;
-      session = "sway";
-    }
+  vm-desktop = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/desktop.nix { inherit inputs; }
   );
-  vm-desktop-plasma = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/desktop.nix {
-      inherit inputs;
-      session = "plasma";
-    }
-  );
-  vm-applications-sway = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/applications.nix {
-      inherit inputs;
-      session = "sway";
-    }
-  );
-  vm-applications-plasma = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/applications.nix {
-      inherit inputs;
-      session = "plasma";
-    }
+  vm-applications = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/applications.nix { inherit inputs; }
   );
   vm-backup = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/backup.nix { inherit inputs; }
@@ -379,10 +370,8 @@ rec {
           inherit
             vm-network-dns
             vm-network
-            vm-desktop-sway
-            vm-desktop-plasma
-            vm-applications-sway
-            vm-applications-plasma
+            vm-desktop
+            vm-applications
             vm-backup
             vm-files
             vm-vps
@@ -392,10 +381,8 @@ rec {
       [
         "vm-network-dns"
         "vm-network"
-        "vm-desktop-sway"
-        "vm-desktop-plasma"
-        "vm-applications-sway"
-        "vm-applications-plasma"
+        "vm-desktop"
+        "vm-applications"
         "vm-backup"
         "vm-files"
         "vm-vps"

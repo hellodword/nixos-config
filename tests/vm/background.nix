@@ -2,7 +2,6 @@
 {
   config,
   lib,
-  pkgs,
   ...
 }:
 let
@@ -23,16 +22,6 @@ in
   };
   services.displayManager.sddm.settings.General.GreeterEnvironment =
     lib.mkIf desktop "QT_LOGGING_RULES=qt.quick.focus=true";
-  environment.systemPackages = lib.optionals desktop [
-    (pkgs.writeShellScriptBin "vm-idle-inhibit" ''
-      exec ${
-        pkgs.python3.withPackages (p: [
-          p.dbus-python
-          p.pygobject3
-        ])
-      }/bin/python3 ${../fixtures/idle_inhibit.py}
-    '')
-  ];
   # The VPS scenario supplies the authenticated time source.
   systemd.services = deferred (
     lib.optional (scenario != "vps" && config.services.chrony.enable) "chronyd"

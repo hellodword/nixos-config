@@ -24,10 +24,7 @@ let
       ageKey = "/fixture-state/var/lib/sops-nix/keys.txt";
       device = "/dev/disk/by-label/fixture-state";
     };
-    sessions = [
-      "plasma"
-      "sway"
-    ];
+    sessions = [ "sway" ];
   };
   minimalHeadless = inputs.nixpkgs.lib.nixosSystem {
     system = "x86_64-linux";
@@ -83,13 +80,6 @@ let
       module.site.network.lockdown.enable = lib.mkForce false;
       expected.mullvad = false;
     };
-    sway = {
-      module.site.desktop = {
-        plasma.enable = lib.mkForce false;
-        sway.enable = lib.mkForce true;
-      };
-      expected.sessions = [ "sway" ];
-    };
   };
   evaluate =
     name: spec:
@@ -115,20 +105,7 @@ let
         cli =
           config.programs.gnupg.agent.enable
           && builtins.any (p: (p.pname or p.name or "") == "nix-locate") config.environment.systemPackages;
-        sessions =
-          lib.filter
-            (
-              session:
-              {
-                plasma = config.services.desktopManager.plasma6.enable;
-                sway = config.programs.sway.enable;
-              }
-              .${session}
-            )
-            [
-              "plasma"
-              "sway"
-            ];
+        sessions = lib.optional config.programs.sway.enable "sway";
       };
       expected = defaults // (spec.expected or { });
       ownershipValid = lib.all (
@@ -143,6 +120,9 @@ let
       actual == expected
     ) "${name}: expected ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
     assert lib.assertMsg ownershipValid "${name}: persistence refers to an unknown user or group";
+    assert lib.assertMsg (
+      config.site.desktop.enable -> builtins.elem pkgs.kdePackages.kwallet-pam config.systemd.packages
+    ) "${name}: the desktop session requires plasma-kwallet-pam.service";
     assert lib.assertMsg (
       name != "headless" || !minimalHeadless.config.site.home.enable
     ) "minimal headless system should leave site.home.enable disabled";
@@ -160,9 +140,11 @@ let
               scenario = pkgs.writeText "scenario.json" (builtins.toJSON { inherit name actual; });
               credentials = config.system.build.sops-nix-manifest;
               loginCredentials = config.system.build.sops-nix-users-manifest;
+              userUnits = config.environment.etc."systemd/user".source;
             }
             ''
               cp "$scenario" "$out"
+              test -f "$userUnits/plasma-kwallet-pam.service"
               ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$credentials"
               ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$loginCredentials"
             ''

@@ -1,17 +1,65 @@
-{ inputs, session }:
-assert session == "sway" || session == "plasma";
-{ hostPkgs, lib, ... }:
+{ inputs }:
+{ hostPkgs, ... }:
 let
-  isSway = session == "sway";
+  cliProbe = hostPkgs.writeText "check-cli-namespace.py" ''
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    tool, command, public, *private = sys.argv[1:]
+
+    def find_tool(child):
+        deadline = time.monotonic() + 30
+        while child.poll() is None and time.monotonic() < deadline:
+            descendants = [str(child.pid)]
+            while descendants:
+                pid = descendants.pop()
+                proc = Path("/proc") / pid
+                try:
+                    if (proc / "exe").readlink().name == tool:
+                        return proc
+                    descendants.extend((proc / "task" / pid / "children").read_text().split())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            time.sleep(0.05)
+        raise AssertionError(f"{tool} did not start (exit status {child.poll()})")
+
+    # A full stdout pipe holds even a short-lived CLI at its first write. Inspect
+    # the real executable's namespace and mounts, then let the command finish.
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+        writer.write(b" " * capacity)
+        with subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL, stdout=writer) as child:
+            writer.close()
+            try:
+                proc = find_tool(child)
+                assert not (proc / "ns/user").samefile("/proc/self/ns/user"), tool
+                root = proc / "root"
+                for path in private:
+                    masked = root / path.lstrip("/")
+                    assert not masked.exists() or masked.samefile("/dev/null"), (tool, path)
+                visible = root / public.lstrip("/")
+                if tool in ("qrencode", "nix-locate"):
+                    assert not visible.exists(), (tool, public)
+                else:
+                    assert visible.read_text() == "workspace-canary", (tool, public)
+            finally:
+                output = reader.read()
+            assert child.wait() == 0 and len(output) > capacity, tool
+  '';
 in
 {
-  name = "desktop-applications-${session}";
+  name = "desktop-applications";
   enableOCR = true;
   globalTimeout = 1800;
   qemu.forceAccel = true;
   node.pkgsReadOnly = false;
   node.specialArgs = { inherit inputs; };
-  defaults =
+  nodes.sway =
     { pkgs, ... }:
     let
       python = pkgs.python3.withPackages (p: [
@@ -30,19 +78,21 @@ in
         ../../modules/desktop/workstation.nix
         ../../modules/desktop/apps.nix
         ../../modules/desktop/fonts.nix
+        ../../modules/desktop/productivity.nix
+        ../../modules/services/containers.nix
       ];
       _module.args.userName = "desktop";
       time.timeZone = "America/New_York";
       boot.kernelPackages = pkgs.linuxPackages_6_18;
       virtualisation = {
-        memorySize = 3072;
+        memorySize = 6144;
         cores = 2;
         diskSize = 4096;
         qemu.options = [
           "-cpu host"
           "-vga none -device virtio-gpu-pci,xres=1920,yres=1080"
         ];
-        emptyDiskImages = [ 2048 ];
+        emptyDiskImages = [ 8192 ];
         fileSystems."/persist" = {
           device = "/dev/vdb";
           fsType = "ext4";
@@ -59,6 +109,9 @@ in
       site = {
         desktop.enable = true;
         apps.enable = true;
+        productivity.enable = true;
+        cli.enable = true;
+        containers.enable = true;
       };
       services.displayManager.sddm.settings.Users.MaximumUid = 1000;
       hardware.graphics.enable = true;
@@ -69,13 +122,15 @@ in
       environment.systemPackages = [
         pkgs.jq
         pkgs.curl
-        pkgs.kdotool
         pkgs.geckodriver
         (pkgs.writeShellScriptBin "application-e2e" ''
           export PYTHONPATH="${inputs.infra.lib.testing.testingDir}''${PYTHONPATH:+:$PYTHONPATH}"
           exec ${python}/bin/python3 ${./applications.py} "$@"
         '')
       ];
+      environment.etc."application-fixtures/container.tar.gz".source =
+        import ../fixtures/applications/container.nix
+          { inherit pkgs; };
       systemd.services.application-website = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
@@ -84,31 +139,6 @@ in
         };
       };
     };
-  nodes =
-    if isSway then
-      {
-        sway =
-          { pkgs, ... }:
-          let
-            image = import ../fixtures/applications/container.nix { inherit pkgs; };
-          in
-          {
-            imports = [ ../../modules/services/containers.nix ];
-            services.displayManager.defaultSession = lib.mkForce "sway";
-            virtualisation = {
-              memorySize = lib.mkForce 6144;
-              emptyDiskImages = lib.mkForce [ 8192 ];
-            };
-            site.containers.enable = true;
-            environment.etc."application-fixtures/container.tar.gz".source = image;
-          };
-      }
-    else
-      {
-        plasma = {
-          services.displayManager.defaultSession = lib.mkForce "plasma";
-        };
-      };
   testScript = ''
     import json
     import re
@@ -360,27 +390,21 @@ in
                 else:
                     raise
 
-    def exercise_launchers(machine, session):
-        if session != "KDE":
-            with machine.input_lock:
-                for query in ("incognito", "private"):
-                    machine.send_key("meta_l-d", delay=key_delay)
-                    power_menu["ready"](machine, visible, "drun")
-                    machine.send_chars(query, delay=key_delay)
-                    power_menu["ready"](machine, visible, "drun", typed=query, unique=True)
-                    machine.send_key("esc", delay=key_delay)
-                    machine.wait_until_fails(r"pgrep -u 1000 -f '^([^ ]*/)?\.?rofi(-wrapped)?( |$)'", timeout=15)
+    def exercise_launchers(machine):
+        with machine.input_lock:
+            for query in ("incognito", "private"):
                 machine.send_key("meta_l-d", delay=key_delay)
                 power_menu["ready"](machine, visible, "drun")
-                machine.send_chars("kitty", delay=key_delay)
-                power_menu["ready"](machine, visible, "drun", typed="kitty", unique=True)
-                machine.send_key("ret", delay=key_delay)
-        else:
-            user(machine, "systemd-run --user --collect --unit=kitty-e2e kitty")
-        if session == "KDE":
-            focused = 'kdotool getwindowclassname "$(kdotool getactivewindow)" | grep -iw kitty'
-        else:
-            focused = "swaymsg -t get_tree | jq -e " + shlex.quote('first(.. | objects | select(.focused? == true) | (.app_id // .window_properties.class // "") | ascii_downcase | select(. == "kitty"))')
+                machine.send_chars(query, delay=key_delay)
+                power_menu["ready"](machine, visible, "drun", typed=query, unique=True)
+                machine.send_key("esc", delay=key_delay)
+                machine.wait_until_fails(r"pgrep -u 1000 -f '^([^ ]*/)?\.?rofi(-wrapped)?( |$)'", timeout=15)
+            machine.send_key("meta_l-d", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun")
+            machine.send_chars("kitty", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun", typed="kitty", unique=True)
+            machine.send_key("ret", delay=key_delay)
+        focused = "swaymsg -t get_tree | jq -e " + shlex.quote('first(.. | objects | select(.focused? == true) | (.app_id // .window_properties.class // "") | ascii_downcase | select(. == "kitty"))')
         machine.wait_until_succeeds(machine.session_query(focused), timeout=60)
         machine.screenshot(machine.name + "-kitty-prompt")
         input_actions(machine, [{"text": "printf ready > ~/application-workspace/terminal-ready; IFS= read -r -n 2 value; printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt\n"}], "kitty")
@@ -392,31 +416,87 @@ in
         machine.wait_until_succeeds("grep -Fx '你好' /home/desktop/application-workspace/terminal.txt", timeout=30)
         with machine.input_lock:
             machine.send_chars("exit\n", delay=key_delay)
-        if session != "KDE":
-            with machine.input_lock:
-                machine.send_key("meta_l-shift-d", delay=key_delay)
-                power_menu["ready"](machine, visible, "run")
-                user(machine, "printf '%s\\n' 'printf launched > ~/application-workspace/rofi-command.txt; sleep 2' > /tmp/rofi-launch")
-                # Keep the whole command visible in Rofi's input row.
-                command = "kitty --title Rofi-command sh /tmp/rofi-launch"
-                # Keep the clipboard owner alive until Rofi consumes the command.
-                try:
-                    user(machine, "systemd-run --user --collect --unit=rofi-command-clipboard --property=Type=forking desktop-copy " + shlex.quote(command))
-                    machine.wait_until_succeeds(
-                        machine.session_query('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)), timeout=10)
-                    machine.send_key("ctrl-v", delay=key_delay)
-                    visible(machine, r"run:?\s+" + re.escape(command), region=power_menu["REGION"])
-                    machine.send_key("ctrl-ret", delay=key_delay)
-                    machine.wait_until_succeeds("grep -Fx launched /home/desktop/application-workspace/rofi-command.txt", timeout=30)
-                finally:
-                    user(machine, "systemctl --user stop rofi-command-clipboard.service")
+            machine.send_key("meta_l-shift-d", delay=key_delay)
+            power_menu["ready"](machine, visible, "run")
+            user(machine, "printf '%s\\n' 'printf launched > ~/application-workspace/rofi-command.txt; sleep 2' > /tmp/rofi-launch")
+            # Keep the whole command visible in Rofi's input row.
+            command = "kitty --title Rofi-command sh /tmp/rofi-launch"
+            # Keep the clipboard owner alive until Rofi consumes the command.
+            try:
+                user(machine, "systemd-run --user --collect --unit=rofi-command-clipboard --property=Type=forking desktop-copy " + shlex.quote(command))
+                machine.wait_until_succeeds(
+                    machine.session_query('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)), timeout=10)
+                machine.send_key("ctrl-v", delay=key_delay)
+                visible(machine, r"run:?\s+" + re.escape(command), region=power_menu["REGION"])
+                machine.send_key("ctrl-ret", delay=key_delay)
+                machine.wait_until_succeeds("grep -Fx launched /home/desktop/application-workspace/rofi-command.txt", timeout=30)
+            finally:
+                user(machine, "systemctl --user stop rofi-command-clipboard.service")
 
     def exercise_firejail(machine):
-        machine.succeed("printf firejail-persist-canary > /persist/firejail-canary.txt && chmod 0644 /persist/firejail-canary.txt")
-        user(machine, "test -r /persist/firejail-canary.txt")
-        for wrapped in ("firefox", "feh"):
-            user(machine, f"grep -F '/run/wrappers/bin/firejail' \"$(command -v {wrapped})\"")
+        home = "/home/desktop"
+        repo = home + "/dev/workspace/sandbox-fixture"
+        public = repo + "/ordinary.txt"
+        persist = "/persist/firejail-canary.txt"
+        ssh = home + "/.ssh/sandbox-canary"
+        backup = home + "/backups/sandbox-canary"
+        gnupg = "/run/user/1000/gnupg/sandbox-canary"
+        private = [persist, ssh, backup, repo + "/.secrets/canary", repo + "/keys.txt"]
+        machine.succeed(f"printf firejail-persist-canary > {persist} && chmod 0644 {persist}")
+        user(machine, f"git init -q {repo} && mkdir -p ~/.ssh ~/backups ~/Documents ~/Downloads ~/share "
+             f"/run/user/1000/gnupg {repo}/.secrets && "
+             f"printf workspace-canary > {public}")
+        for path in [*private[1:], gnupg]:
+            user(machine, f"printf private-canary > {path}")
+        for path in [*private, gnupg, public]:
+            user(machine, f"test -s {path} && test -r {path}")
+
+        profiles = {}
+        kdeconnect = ("kdeconnectd", "kdeconnect-app", "kdeconnect-cli", "kdeconnect-indicator")
+        for wrapped in ("firefox", "feh", "libreoffice", "soffice", *kdeconnect):
+            launch = user(machine, f"sed -n '/^exec /p' \"$(command -v {wrapped})\"")
+            argv = shlex.split(launch)
+            assert argv[:2] == ["exec", "/run/wrappers/bin/firejail"], (wrapped, launch)
+            profiles[wrapped], = [arg for arg in argv if arg.startswith("--profile=")]
+        assert profiles["soffice"] == profiles["libreoffice"]
+        assert all(profiles[name] == profiles["kdeconnectd"] for name in kdeconnect), profiles
+        for entry, wrapped in (
+            ("etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop", "kdeconnectd"),
+            ("share/dbus-1/services/org.kde.kdeconnect.service", "kdeconnectd"),
+            ("share/applications/org.kde.kdeconnect.app.desktop", "kdeconnect-app"),
+            ("share/applications/org.kde.kdeconnect.nonplasma.desktop", "kdeconnect-indicator"),
+            ("share/applications/startcenter.desktop", "libreoffice"),
+            ("share/applications/writer.desktop", "libreoffice"),
+        ):
+            lines = user(machine, f"sed -n 's/^Exec=//p' /etc/profiles/per-user/desktop/{entry}").splitlines()
+            assert lines, f"Missing Exec= in {entry}"
+            for line in lines:
+                argv = shlex.split(line)
+                assert argv, f"Empty Exec= in {entry}"
+                user(machine, f'test "$(command -v {wrapped})" -ef {shlex.quote(argv[0])}')
+
+        common = f"test ! -e {persist} && test ! -e {ssh} && test ! -e {backup} && test ! -e {gnupg}"
+        host_net = user(machine, "readlink /proc/self/ns/net").strip()
+        # Read this process's interfaces and routes directly. LibreOffice's
+        # socket policy can deny the netlink calls made by ip route.
+        offline = (f"test \"$(readlink /proc/self/ns/net)\" != {shlex.quote(host_net)} && "
+                   "awk 'END { exit !(NR == 3 && $1 == \"lo:\") }' /proc/net/dev && "
+                   "awk 'END { exit (NR != 1) }' /proc/net/route")
+        for wrapped, check in (
+            ("firefox", f"test ! -e {persist}"),
+            # Firejail masks a blacklisted regular file with an unreadable file.
+            ("libreoffice", f"{common} && test -r {public} && test ! -e {repo}/.secrets/canary && "
+             f"test ! -r {repo}/keys.txt && ! touch {repo}/ro-canary 2>/dev/null && "
+             "touch ~/Documents/lo-rw-canary ~/share/lo-rw-canary && "
+             f"rm -f ~/Documents/lo-rw-canary ~/share/lo-rw-canary && {offline}"),
+            ("kdeconnectd", f"{common} && test ! -e {public} && "
+             "touch ~/Downloads/kde-rw-canary ~/share/kde-rw-canary && "
+             "rm -f ~/Downloads/kde-rw-canary ~/share/kde-rw-canary"),
+        ):
+            user(machine, shlex.join(["/run/wrappers/bin/firejail", "--quiet", profiles[wrapped], "--", "sh", "-ec", check]))
         user(machine, "feh --version >/dev/null")
+        user(machine, "libreoffice --version >/dev/null")
+        user(machine, "kdeconnect-cli --version >/dev/null")
         user(
             machine,
             "mkdir -p ~/.gemini/antigravity-cli/brain/session && "
@@ -424,11 +504,6 @@ in
             "base64 -d | tee ~/.gemini/antigravity-cli/brain/session/sample.png > ~/.gemini/antigravity-cli/outside.png && "
             "feh --list ~/.gemini/antigravity-cli/brain/session/sample.png >/dev/null && "
             "! feh --list ~/.gemini/antigravity-cli/outside.png >/dev/null 2>&1",
-        )
-        user(
-            machine,
-            "profile=$(sed -n 's/.*\\(--profile=[^ ]*\\).*/\\1/p' \"$(command -v firefox)\") && "
-            "test -n \"$profile\" && /run/wrappers/bin/firejail --quiet \"$profile\" -- test ! -e /persist/firejail-canary.txt",
         )
         original_localtime = machine.succeed("readlink /etc/localtime").strip()
         try:
@@ -445,10 +520,17 @@ in
         finally:
             machine.succeed(f"ln -sfn {shlex.quote(original_localtime)} /etc/localtime")
 
+        for tool, args in (
+            ("rg", ["workspace-canary", "ordinary.txt"]), ("fd", ["ordinary.txt"]),
+            ("7z", ["i"]), ("sqlite3", [":memory:", "select 1"]),
+            ("qrencode", ["sandbox-fixture"]), ("nix-locate", ["--version"]),
+        ):
+            command = machine.session_query(f"cd {repo} && exec " + shlex.join([tool, *args]))
+            machine.succeed(shlex.join(["${hostPkgs.python3}/bin/python3", "${cliProbe}", tool, command, public, *private]), timeout=60)
+
     failures = []
     outcomes = []
-    raw_machine, session = (${session}, ${builtins.toJSON (if isSway then "sway" else "KDE")})
-    machine = gui["Desktop"](raw_machine)
+    machine = gui["Desktop"](sway)
     try:
         machine.start()
         login(machine)
@@ -458,19 +540,14 @@ in
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
         )
-        if session == "sway":
-            machine.wait_for_unit("docker.service")
-            machine.succeed(
-                "systemd-run --no-block --unit=preload-devcontainer-fixture "
-                "--property=Type=oneshot --property=RemainAfterExit=yes "
-                "--property=Nice=19 --property=IOSchedulingClass=idle "
-                "docker load -i /etc/application-fixtures/container.tar.gz"
-            )
-        else:
-            machine.fail("systemctl is-enabled docker.service")
-        gui["wait_for_session"](machine, session, machine.session_command)
-        if session == "KDE":
-            machine.wait_until_fails("pgrep -u 1000 -f '^([^ ]*/)?ksplashqml( |$)'", timeout=90)
+        machine.wait_for_unit("docker.service")
+        machine.succeed(
+            "systemd-run --no-block --unit=preload-devcontainer-fixture "
+            "--property=Type=oneshot --property=RemainAfterExit=yes "
+            "--property=Nice=19 --property=IOSchedulingClass=idle "
+            "docker load -i /etc/application-fixtures/container.tar.gz"
+        )
+        gui["wait_for_session"](machine, "sway", machine.session_command)
         user(machine, "fcitx5-remote -c; mkdir -p ~/application-workspace/artifacts")
         user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 SetConfig sv fcitx://config/addon/classicui 'a{sv}' 2 Theme s catppuccin-mocha-pink DarkTheme s catppuccin-mocha-pink")
         user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Save")
@@ -481,36 +558,38 @@ in
             assert gui["ppm_dimensions"](raw) == (1920, 1080), "Application tests require a 1920x1080 desktop"
         # Hold native idle inhibition while keyboard workflows are active.
         machine.inhibit_idle()
+        # A scheduled break takes keyboard focus from the application under test.
+        machine.wait_until_succeeds(machine.session_query("busctl --user status io.github.slgobinath.SafeEyes"), timeout=60)
+        user(machine, "safeeyes --disable")
 
         def run_vscode():
-            if session == "sway":
-                machine.wait_until_succeeds(
-                    'state=$(systemctl show preload-devcontainer-fixture.service -p ActiveState -p SubState -p ExecMainStatus) && '
-                    'printf "%s\\n" "$state" | grep -Fx "ActiveState=active" && '
-                    'printf "%s\\n" "$state" | grep -Fx "SubState=exited" && '
-                    'printf "%s\\n" "$state" | grep -Fx "ExecMainStatus=0"',
-                    timeout=300,
-                )
-            exercise_application(machine, "vscode", full=session == "sway")
+            machine.wait_until_succeeds(
+                'state=$(systemctl show preload-devcontainer-fixture.service -p ActiveState -p SubState -p ExecMainStatus) && '
+                'printf "%s\\n" "$state" | grep -Fx "ActiveState=active" && '
+                'printf "%s\\n" "$state" | grep -Fx "SubState=exited" && '
+                'printf "%s\\n" "$state" | grep -Fx "ExecMainStatus=0"',
+                timeout=300,
+            )
+            exercise_application(machine, "vscode", full=True)
 
         blocked = None
         for name, action in (
             ("firejail", lambda: exercise_firejail(machine)),
-            ("rofi-kitty", lambda: exercise_launchers(machine, session)),
+            ("rofi-kitty", lambda: exercise_launchers(machine)),
             ("firefox", lambda: exercise_application(machine, "firefox")),
             ("vscode", run_vscode),
         ):
             if blocked:
-                outcomes.append({"session": session, "application": name, "result": "not-run", "reason": blocked})
+                outcomes.append({"session": machine.name, "application": name, "result": "not-run", "reason": blocked})
                 continue
             try:
-                with subtest(session + ": " + name):
+                with subtest(machine.name + ": " + name):
                     action()
                     machine.screenshot(machine.name + "-" + name)
-                outcomes.append({"session": session, "application": name, "result": "passed"})
+                outcomes.append({"session": machine.name, "application": name, "result": "passed"})
             except Exception as error:
-                failures.append((session, name, str(error)))
-                outcomes.append({"session": session, "application": name, "result": "failed", "error": str(error), "notes": getattr(error, "__notes__", [])})
+                failures.append((machine.name, name, str(error)))
+                outcomes.append({"session": machine.name, "application": name, "result": "failed", "error": str(error), "notes": getattr(error, "__notes__", [])})
                 traceback.print_exc()
                 if name == "rofi-kitty":
                     runtime["collect_failure"](error, [
@@ -522,8 +601,8 @@ in
             finally:
                 machine.execute("pkill -u 1000 -x rofi", timeout=10)
     except Exception as error:
-        failures.append((session, "session", str(error)))
-        outcomes.append({"session": session, "result": "failed", "error": str(error), "remainingApplications": "not-run"})
+        failures.append((machine.name, "session", str(error)))
+        outcomes.append({"session": machine.name, "result": "failed", "error": str(error), "remainingApplications": "not-run"})
         traceback.print_exc()
         runtime["collect_failure"](error, [
             (machine, "login", "journalctl -b -u display-manager -n 60 --no-pager"),
@@ -532,16 +611,16 @@ in
         try:
             machine.resume_idle()
         except Exception as error:
-            failures.append((session, "idle control", str(error)))
+            failures.append((machine.name, "idle control", str(error)))
         try:
             machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "applications-" + machine.name)
         except Exception as error:
-            failures.append((session, "evidence", str(error)))
+            failures.append((machine.name, "evidence", str(error)))
         finally:
             try:
                 machine.shutdown()
             except Exception as error:
-                failures.append((session, "shutdown", str(error)))
+                failures.append((machine.name, "shutdown", str(error)))
     (Path(machine.out_dir) / "application-results.json").write_text(json.dumps(outcomes, ensure_ascii=False, indent=2))
     print(json.dumps(outcomes, ensure_ascii=False), flush=True)
     assert not failures, failures

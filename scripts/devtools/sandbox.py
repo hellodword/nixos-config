@@ -17,6 +17,30 @@ import time
 MASKED_PROJECT_DIRS = ("tmp", ".wrangler", ".config", ".secrets", ".codex")
 
 
+def pid1_ready(child_pid, sig):
+    child = Path(f"/proc/{child_pid}")
+    try:
+        status = (child / "status").read_bytes().splitlines()
+        blocked = next((int(line.split()[1], 16) for line in status if line.startswith(b"SigBlk:")), 0)
+        # During sigtimedwait Linux temporarily clears SigBlk. tini forks its
+        # child after installing the mask, so a ready group proves both steps.
+        if not blocked & (1 << (sig - 1)) and b"Name:\ttini" not in status:
+            return False
+        children = (child / "task" / str(child_pid) / "children").read_text().split()
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    for gc in children:
+        try:
+            stat = Path(f"/proc/{gc}/stat").read_bytes()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        # comm may itself contain whitespace or ')'. pgrp follows state and ppid.
+        fields = stat.rpartition(b")")[2].split()
+        if len(fields) >= 3 and fields[2] == gc.encode():
+            return True
+    return False
+
+
 def static_etc_mounts(directory, static, store):
     # Keep intermediate store entries that a final realpath would skip. Bubblewrap
     # binds /etc/static at its own name, so its backing directory is already visible.
@@ -245,38 +269,49 @@ def main():
         info_read, info_write = os.pipe()
         args += ["--chdir", str(cwd), "--remount-ro", "/", "--as-pid-1", "--info-fd", str(info_write),
                  "--", policy["init"], "-g", "--", policy["command"], *arguments]
-        process = subprocess.Popen(args, pass_fds=(info_write,))
-        os.close(info_write)
-        child_fd, deadline = None, None
+        child_fd, deadline, pending = None, None, None
 
-        # Signal the namespace init: it forwards to the tool's process group.
-        # Waiting inside a signal handler would re-enter Popen's waitpid lock.
         def stop(signum, _frame):
-            nonlocal deadline
-            deadline = time.monotonic() + 30
-            if child_fd is not None:
+            nonlocal deadline, pending
+            if deadline is None:
+                deadline = time.monotonic() + 30
+            pending = signum
+
+        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+            signal.signal(signum, stop)
+        process = subprocess.Popen(args, pass_fds=(info_write,), process_group=0)
+        os.close(info_write)
+        with os.fdopen(info_read) as information:
+            data = information.read()
+        if data:
+            child_pid = json.loads(data)["child-pid"]
+            try:
+                fd = os.pidfd_open(child_pid)
+                stack.callback(os.close, fd)
+                # Keep bwrap unreaped until this check. It forks no other child
+                # after writing --info-fd, even if this PID has been recycled.
+                if f"PPid:\t{process.pid}".encode() in Path(f"/proc/{child_pid}/status").read_bytes().splitlines():
+                    child_fd = fd
+            except (FileNotFoundError, ProcessLookupError):
+                pass
+        while True:
+            result = process.poll()
+            if result is not None:
+                break
+            signum = pending
+            if signum is not None and child_fd is not None and pid1_ready(child_pid, signum):
                 try:
                     signal.pidfd_send_signal(child_fd, signum)
                 except ProcessLookupError:
                     pass
-
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
-            signal.signal(signum, stop)
-        with os.fdopen(info_read) as information:
-            data = information.read()
-        if data:
+                if pending == signum:
+                    pending = None
+            if deadline is not None and time.monotonic() >= deadline:
+                process.kill()
             try:
-                child_fd = os.pidfd_open(json.loads(data)["child-pid"])
-                stack.callback(os.close, child_fd)
-            except ProcessLookupError:
-                pass
-        while True:
-            try:
-                result = process.wait(timeout=1)
-                break
+                process.wait(timeout=0.005 if pending is not None else 0.05)
             except subprocess.TimeoutExpired:
-                if deadline is not None and time.monotonic() >= deadline:
-                    process.kill()
+                pass
         return result if result >= 0 else 128 - result
 
 

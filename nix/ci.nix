@@ -26,17 +26,11 @@ let
     }
     {
       name = "vm-desktop";
-      names = [
-        "vm-desktop-sway"
-        "vm-desktop-plasma"
-      ];
+      names = [ "vm-desktop" ];
     }
     {
       name = "vm-applications";
-      names = [
-        "vm-applications-sway"
-        "vm-applications-plasma"
-      ];
+      names = [ "vm-applications" ];
     }
   ];
   allVMs = (lib.concatMap (group: group.names) laptopVMGroups) ++ [ "vm-vps" ];
@@ -134,7 +128,6 @@ mkManifest {
               "infra"
               "catppuccin-fcitx5"
               "nixos-hardware"
-              "plasma-manager"
               "sing-box-geosite"
               "reproducible-violentmonkey"
               "arkenfox-userjs"

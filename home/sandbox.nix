@@ -159,9 +159,8 @@ in
           optionalLibexecBinaries = [ "kdeconnectd" ];
           profile = pkgs.writeText "kdeconnect.profile" (common ''
             ${desktopBus}
-            dbus-user.own org.kde.kdeconnect*
-            dbus-user.talk org.kde.kdeconnect*
-            dbus-user.own org.kde.StatusNotifierItem-*
+            dbus-user.own org.kde.kdeconnect.*
+            dbus-user.own org.kde.kdeconnect-indicator
             dbus-user.talk org.kde.StatusNotifierWatcher
             dbus-system none
             caps.drop all
@@ -305,6 +304,8 @@ in
             whitelist ''${HOME}/share
             whitelist ''${HOME}/dev
             read-only ''${HOME}/dev
+            blacklist ''${HOME}/dev/workspace/*/.secrets
+            blacklist ''${HOME}/dev/workspace/*/keys.txt
             include ${profiles}/whitelist-common.inc
             include ${profiles}/whitelist-runuser-common.inc
           '';

@@ -11,7 +11,6 @@ let
     nixosConfig.site.desktop or {
       enable = false;
       sway.enable = false;
-      plasma.enable = false;
     };
   c = import ../lib/palette.nix;
   sans = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.sansSerif;
@@ -28,11 +27,9 @@ let
     # Late notifications during logout must not resurrect graphical services.
     ${pkgs.systemd}/bin/systemctl --user is-active --quiet graphical-session.target
     case ":''${XDG_CURRENT_DESKTOP:-}:" in
-      *:sway:*) unit=mako.service ;;
-      *:KDE:*) unit=plasma-plasmashell.service ;;
+      *:sway:*) ${pkgs.systemd}/bin/systemctl --user start --no-block mako.service ;;
       *) exit 1 ;;
     esac
-    ${pkgs.systemd}/bin/systemctl --user start --no-block "$unit"
     exec ${pkgs.glib}/bin/gdbus wait --session --timeout 30 org.freedesktop.Notifications
   '';
   startSway = pkgs.writeShellScript "start-sway-session" ''
@@ -67,8 +64,8 @@ let
       workspace_layout tabbed
       default_orientation vertical
       title_align center
-      for_window [class="(?i)^(mpv|feh|Emulator|Waydroid)$"] floating enable
-      for_window [app_id="(?i)^(mpv|feh|Emulator|Waydroid)$"] floating enable
+      for_window [class="(?i)^(mpv|feh|Emulator)$"] floating enable
+      for_window [app_id="(?i)^(mpv|feh|Emulator)$"] floating enable
       gaps inner 0
       gaps outer 0
       client.focused ${c.accent} ${c.surface} ${c.text} ${c.accent} ${c.accent}
@@ -216,18 +213,6 @@ in
       cursor-theme = config.home.pointerCursor.name;
       cursor-size = config.home.pointerCursor.size;
     };
-    programs.plasma = lib.mkIf cfg.plasma.enable {
-      enable = true;
-      overrideConfig = false;
-      configFile."baloofilerc"."Basic Settings"."Indexing-Enabled" = false;
-      kscreenlocker = {
-        autoLock = true;
-        timeout = 1;
-        lockOnResume = true;
-        passwordRequired = true;
-        passwordRequiredDelay = 0;
-      };
-    };
     programs.kitty = {
       enable = true;
       keybindings = {
@@ -309,8 +294,7 @@ in
     xdg.mimeApps = {
       enable = true;
       defaultApplications = {
-        "application/pdf" = [ "org.kde.okular.desktop" ];
-        "inode/directory" = [ "org.kde.dolphin.desktop" ];
+        "application/pdf" = [ "firefox.desktop" ];
       };
     };
     home.packages = builtins.attrValues tools;

@@ -1,8 +1,6 @@
-{ inputs, session }:
-assert session == "sway" || session == "plasma";
+{ inputs }:
 { pkgs, lib, ... }:
 let
-  isSway = session == "sway";
   locker = import ../../nix/desktop-lock.nix { inherit pkgs; };
   qtInput =
     pkgs.runCommandCC "qt-input-fixture"
@@ -23,11 +21,9 @@ let
       '';
   identityDirectory = "/home/desktop/.local/state/identity-fixture";
   identitySource = "/persist/home/desktop/.local/state/identity-fixture/identity.yaml";
-  identityFixture =
-    if isSway then
-      "false"
-    else
-      "${pkgs.python3.withPackages (ps: [ ps.pyyaml ])}/bin/python3 ${../fixtures/gpg_identity.py}";
+  identityFixture = "${
+    pkgs.python3.withPackages (ps: [ ps.pyyaml ])
+  }/bin/python3 ${../fixtures/gpg_identity.py}";
   swayKernelPackages = pkgs.linuxPackages_6_18;
   swayKernelPrefix = lib.escapeRegex (lib.versions.majorMinor swayKernelPackages.kernel.version);
   bingCert = pkgs.runCommand "bing-wallpaper-cert" { nativeBuildInputs = [ pkgs.openssl ]; } ''
@@ -66,19 +62,19 @@ let
         (root / "feed.json").write_text(json.dumps({"images": images}))
         PY
       '';
-  wallpaperImagesPath = if isSway then "${wallpaperImages}" else "";
 in
 {
-  name = "native-desktop-${session}";
+  name = "native-desktop";
   enableOCR = true;
   globalTimeout = 1800;
   qemu.forceAccel = true;
   node.pkgsReadOnly = false;
   node.specialArgs = { inherit inputs; };
-  defaults = {
+  nodes.sway = {
     imports = [
       (import ./background.nix { scenario = "desktop"; })
       ../fixtures/vm-sops.nix
+      ../../profiles/laptop/boot.nix
       ../../profiles/laptop/persistence.nix
       ../../modules/core/home.nix
       ../../modules/core/cli.nix
@@ -87,6 +83,7 @@ in
       ../../modules/desktop/apps.nix
       ../../modules/desktop/fonts.nix
       ../../modules/services/android.nix
+      ../../modules/services/virtualbox.nix
       ../../modules/desktop/productivity.nix
     ];
     _module.args = {
@@ -96,10 +93,16 @@ in
     virtualisation = {
       memorySize = 2048;
       cores = 2;
+      diskSize = 2048;
       qemu.options = [ "-vga none -device virtio-gpu-pci" ];
-      # A real mount lets the status bar report persistence usage and gives the
-      # persistence checks a separate disk that survives guest reboots.
-      emptyDiskImages = [ 512 ];
+      # /dev/vdb backs /persist across reboots. /dev/vdc holds the LUKS root.
+      emptyDiskImages = [
+        512
+        1024
+      ];
+      useBootLoader = true;
+      mountHostNixStore = true;
+      useEFIBoot = true;
       fileSystems."/persist" = {
         device = "/dev/vdb";
         fsType = "ext4";
@@ -107,6 +110,22 @@ in
         neededForBoot = true;
       };
     };
+    boot.kernelPackages = swayKernelPackages;
+    boot.loader.systemd-boot.enable = true;
+    # Keep the test driver's serial logs while displaying the graphical
+    # passphrase prompt on the VM's framebuffer.
+    boot.kernelParams = [ "plymouth.ignore-serial-consoles" ];
+    boot.initrd.kernelModules = [ "virtio_gpu" ];
+    specialisation.boot-luks.configuration = {
+      imports = [ ../../hosts/laptop2/secureboot.nix ];
+      boot.initrd.luks.devices = lib.mkVMOverride {
+        cryptroot.device = "/dev/vdc";
+      };
+      virtualisation.rootDevice = "/dev/mapper/cryptroot";
+    };
+    site.virtualbox.enable = true;
+    systemd.user.services.swayidle.serviceConfig.ExecStart =
+      lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
     home-manager.users.desktop.home.stateVersion = "22.11";
     users.users.desktop = {
       isNormalUser = true;
@@ -115,9 +134,46 @@ in
     };
     site.desktop.enable = true;
     site.connections.enable = true;
-    networking.extraHosts = lib.mkIf isSway "127.0.0.1 www.bing.com";
-    security.pki.certificateFiles = lib.optionals isSway [ "${bingCert}/ca.pem" ];
-    services.nginx = lib.mkIf isSway {
+    boot.kernelModules = [ "mac80211_hwsim" ];
+    # qemu-vm disables wireless with mkVMOverride. NetworkManager uses the
+    # real supplicant D-Bus backend against the simulated radio driver.
+    networking.wireless.enable = lib.mkOverride 0 true;
+    site.cli = {
+      enable = true;
+      identityFile = identitySource;
+    };
+    systemd.services.site-identity.unitConfig.ConditionPathExists = identitySource;
+    environment.persistence."/persist".users.desktop.directories = [
+      ".local/state/identity-fixture"
+    ];
+    services.openssh = {
+      enable = true;
+      settings.PasswordAuthentication = false;
+    };
+    networking.networkmanager.ensureProfiles = {
+      environmentFiles = [ "/etc/fixture-wifi-env" ];
+      profiles.baseline = {
+        connection = {
+          id = "synthetic-baseline";
+          uuid = "cb4a1532-b748-46ad-8844-26c2fac8cb08";
+          type = "wifi";
+        };
+        wifi.ssid = "$WIFI_SSID";
+        wifi-security = {
+          key-mgmt = "wpa-psk";
+          psk = "$WIFI_PASSWORD";
+        };
+        ipv4.method = "auto";
+        ipv6.method = "auto";
+      };
+    };
+    environment.etc.fixture-wifi-env.text = ''
+      WIFI_SSID=synthetic-baseline
+      WIFI_PASSWORD=synthetic-passphrase
+    '';
+    networking.extraHosts = "127.0.0.1 www.bing.com";
+    security.pki.certificateFiles = [ "${bingCert}/ca.pem" ];
+    services.nginx = {
       enable = true;
       virtualHosts."www.bing.com" = {
         onlySSL = true;
@@ -134,7 +190,7 @@ in
         locations."= /HPImageArchive.aspx".proxyPass = "http://127.0.0.1:8450";
       };
     };
-    systemd.services.wallpaper-feed = lib.mkIf isSway {
+    systemd.services.wallpaper-feed = {
       wantedBy = [ "multi-user.target" ];
       serviceConfig.ExecStart = "${pkgs.python3}/bin/python3 ${pkgs.writeText "wallpaper-feed.py" ''
         import time
@@ -166,7 +222,7 @@ in
                     if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
                         return
                     time.sleep(0.05)
-                body = Path('${wallpaperImagesPath}/feed.json').read_bytes()
+                body = Path('${wallpaperImages}/feed.json').read_bytes()
                 self.send_response(200)
                 self.send_header('Content-Type', 'application/json')
                 self.send_header('Content-Length', str(len(body)))
@@ -187,6 +243,8 @@ in
     hardware.graphics.enable = true;
     services.displayManager.sddm.settings.Users.MaximumUid = 1000;
     environment.variables = {
+      WLR_BACKENDS = "drm,libinput,headless";
+      WLR_HEADLESS_OUTPUTS = "0";
       WLR_RENDERER = "pixman";
       LIBGL_ALWAYS_SOFTWARE = "1";
     };
@@ -194,108 +252,17 @@ in
       pkgs.jq
       pkgs.libsecret
       pkgs.glib
+      # xdg-mime resolves the registered PDF viewer against installed applications.
+      pkgs.firefox
       pkgs.xdg-utils
       pkgs.procps
       pkgs.pipewire
       pkgs.kdePackages.kconfig
-      pkgs.kdePackages.kdialog
-    ]
-    ++ lib.optional (!isSway) qtInput;
+      pkgs.cryptsetup
+      pkgs.sbctl
+      qtInput
+    ];
   };
-  nodes =
-    if isSway then
-      {
-        sway = {
-          imports = [
-            ../../profiles/laptop/boot.nix
-            ../../modules/services/virtualbox.nix
-          ];
-          boot.kernelPackages = swayKernelPackages;
-          site.virtualbox.enable = true;
-          virtualisation = {
-            diskSize = 2048;
-            emptyDiskImages = lib.mkForce [
-              512
-              1024
-            ];
-            useBootLoader = true;
-            mountHostNixStore = true;
-            useEFIBoot = true;
-          };
-          boot.loader.systemd-boot.enable = true;
-          # Keep the test driver's serial logs while displaying the graphical
-          # passphrase prompt on the VM's framebuffer.
-          boot.kernelParams = [ "plymouth.ignore-serial-consoles" ];
-          boot.initrd.kernelModules = [ "virtio_gpu" ];
-          environment.systemPackages = [
-            pkgs.cryptsetup
-            pkgs.sbctl
-          ];
-          specialisation.boot-luks.configuration = {
-            imports = [ ../../hosts/laptop2/secureboot.nix ];
-            boot.initrd.luks.devices = lib.mkVMOverride {
-              cryptroot.device = "/dev/vdc";
-            };
-            virtualisation.rootDevice = "/dev/mapper/cryptroot";
-          };
-          systemd.user.services.swayidle.serviceConfig.ExecStart =
-            lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
-          services.displayManager.defaultSession = lib.mkForce "sway";
-          environment.variables = {
-            WLR_BACKENDS = "drm,libinput,headless";
-            WLR_HEADLESS_OUTPUTS = "0";
-          };
-        };
-      }
-    else
-      {
-        plasma = {
-          services.displayManager.defaultSession = lib.mkForce "plasma";
-          boot.kernelModules = [ "mac80211_hwsim" ];
-          # qemu-vm disables wireless with mkVMOverride. NetworkManager uses the
-          # real supplicant D-Bus backend against the simulated radio driver.
-          networking.wireless.enable = lib.mkOverride 0 true;
-          site.cli = {
-            enable = true;
-            identityFile = identitySource;
-          };
-          systemd.services.site-identity.unitConfig.ConditionPathExists = identitySource;
-          environment.persistence."/persist".users.desktop.directories = [
-            ".local/state/identity-fixture"
-          ];
-          services.openssh = {
-            enable = true;
-            settings.PasswordAuthentication = false;
-          };
-          site.connections.enable = true;
-          networking.networkmanager = {
-            unmanaged = [ "interface-name:eth*" ];
-            ensureProfiles = {
-              environmentFiles = [ "/etc/fixture-wifi-env" ];
-              profiles.baseline = {
-                connection = {
-                  id = "synthetic-baseline";
-                  uuid = "cb4a1532-b748-46ad-8844-26c2fac8cb08";
-                  type = "wifi";
-                };
-                wifi.ssid = "$WIFI_SSID";
-                wifi-security = {
-                  key-mgmt = "wpa-psk";
-                  psk = "$WIFI_PASSWORD";
-                };
-                ipv4.method = "auto";
-                ipv6.method = "auto";
-              };
-            };
-          };
-          environment.etc = {
-            fixture-wifi-env.text = ''
-              WIFI_SSID=synthetic-baseline
-              WIFI_PASSWORD=synthetic-passphrase
-            '';
-          };
-        };
-      };
   testScript = ''
     import re
     import json
@@ -331,26 +298,15 @@ in
     visible, login = gui["visible"], gui["login"]
     power_menu = runpy.run_path("${./power_menu.py}")
 
-    def unlock(machine, session, screenshot=None):
+    def unlock(machine, screenshot=None):
         with machine.input_lock:
-            locker = {"sway": "swaylock", "KDE": "kscreenlocker_greet"}[session]
-            if machine.execute(process(locker))[0] == 0:
-                if session == "KDE":
-                    # The locker process starts before its surface can receive
-                    # input. Wait for the clock, then reveal the password form.
-                    visible(machine, r"\d{1,2}:\d{2}", timeout=30, region=(0.2, 0.02, 0.6, 0.36))
-                    machine.send_key("ctrl")
-                    visible(machine, "Switch User", timeout=30, region=(0.2, 0.25, 0.6, 0.7), consecutive=2)
-                    machine.send_key("ctrl", delay=timedelta(milliseconds=150))
-                    pid = machine.succeed(process(locker)).strip().splitlines()[-1]
-                    gui["qt_password_focus"](machine, pid, time.monotonic() + 30)
-                else:
-                    machine.wait_until_succeeds(
-                        "pid=$(" + process(locker) + " | tail -n 1) && test -n \"$pid\" && grep -qE '/dev/shm/|memfd:' \"/proc/$pid/maps\" && "
-                        + machine.session_query("swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .type? != \"workspace\")] | length == 0'"),
-                        timeout=30,
-                    )
-                    time.sleep(0.25)
+            if machine.execute(process("swaylock"))[0] == 0:
+                machine.wait_until_succeeds(
+                    "pid=$(" + process("swaylock") + " | tail -n 1) && test -n \"$pid\" && grep -qE '/dev/shm/|memfd:' \"/proc/$pid/maps\" && "
+                    + machine.session_query("swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .type? != \"workspace\")] | length == 0'"),
+                    timeout=30,
+                )
+                time.sleep(0.25)
                 # Capture after the native lock surface has had time to paint,
                 # immediately before entering the password, not on process spawn.
                 if screenshot:
@@ -360,18 +316,12 @@ in
                 machine.send_key("ctrl-u", delay=timedelta(milliseconds=150))
                 machine.send_chars("synthetic-fixture-only", delay=timedelta(milliseconds=150))
                 machine.send_key("ret")
-                machine.wait_until_fails(process(locker), timeout=30)
+                machine.wait_until_fails(process("swaylock"), timeout=30)
 
-    def stop_session(machine, compositor, menu=False, health_busy=False):
+    def stop_session(machine, *, menu=False, health_busy=False):
         # Finish the synthetic terminal workload before asking the desktop to
         # log out, so Kitty's running-command confirmation needs no response.
         machine.execute(machine.session_query("systemctl --user stop desktop-fixture.service"), timeout=30)
-        if compositor == "plasmashell":
-            # The session activates Akonadi after the workspace target. Wait
-            # for that startup before testing logout from a settled session.
-            machine.wait_until_succeeds(machine.session_query(
-                "systemctl --user is-active akonadi_control.service"
-            ), timeout=90)
         if health_busy:
             user(machine, "mkfifo /run/user/1000/vm-health-gate; "
                  "systemctl --user --no-block restart desktop-health.service")
@@ -379,15 +329,13 @@ in
                 "test -f /run/user/1000/vm-health-started && "
                 "test \"$(systemctl --user show desktop-health.service -p SubState --value)\" = start-pre"
             ), timeout=30)
-        command = {"sway": "swaymsg exit",
-                   "plasmashell": "busctl --user call org.kde.Shutdown /Shutdown org.kde.Shutdown logout"}[compositor]
         # Return to the greeter through the session's own logout entrypoint.
         # Its transient command can be terminated with the graphical session.
         if menu:
-            power_menu["confirm"](machine, user, visible, "Log out", shortcut=compositor != "plasmashell")
+            power_menu["confirm"](machine, user, visible, "Log out", shortcut=True)
         else:
             machine.resume_idle()
-            status, output = machine.execute(machine.session_query(command), timeout=30)
+            status, output = machine.execute(machine.session_query("swaymsg exit"), timeout=30)
             machine.invalidate_session_env()
             if status:
                 print("Session logout command:", status, output)
@@ -397,7 +345,7 @@ in
                 machine.wait_until_fails(machine.session_query("systemctl --user is-active " + shlex.quote(unit)), timeout=60)
             # A late notification must not restart a notifier after logout.
             user(machine, "notify-send 'Session has ended'", True)
-            for name in (compositor, "waybar", "mako", "fcitx5"):
+            for name in ("sway", "waybar", "mako", "fcitx5"):
                 machine.wait_until_fails(process(name), timeout=60)
             machine.wait_for_unit("display-manager.service")
             visible(machine, r"(?i)\bdesktop\b", timeout=60)
@@ -471,20 +419,18 @@ in
         machine.wait_for_unit("display-manager.service", timeout=180)
         machine.succeed("findmnt -n -o SOURCE / | grep -Fx /dev/mapper/cryptroot")
         machine.succeed("sbctl verify | grep -F '✓'")
-        login_session(machine, "sway", "sway")
+        login_session(machine)
         machine.screenshot("boot-unlocked-sway")
         power_menu["confirm"](machine, user, visible, "Power off", shortcut=True)
         machine.wait_for_shutdown(timeout=timedelta(seconds=120))
 
-    def login_session(machine, session, compositor, *, screenshot=None):
+    def login_session(machine, *, screenshot=None):
         login(machine, screenshot=screenshot)
-        machine.wait_until_succeeds(process(compositor), timeout=180)
-        gui["wait_for_session"](machine, session, machine.session_command)
+        machine.wait_until_succeeds(process("sway"), timeout=180)
+        gui["wait_for_session"](machine, "sway", machine.session_command)
         machine.wait_until_succeeds(machine.session_query("systemctl --user is-active graphical-session.target desktop-health.timer"), timeout=60)
-        if session == "KDE":
-            machine.wait_until_succeeds(machine.session_query("systemctl --user is-active plasma-plasmashell.service"), timeout=60)
-            machine.wait_until_fails(process("ksplashqml"), timeout=90)
         machine.inhibit_idle()
+
     layout_query = '[.[] | select(.active) | {key: .name, value: {active, scale, rect, current_mode, transform}}] | from_entries'
 
     def display_layout(machine):
@@ -562,6 +508,7 @@ in
             raise AssertionError("Idle inhibitor button did not change state")
 
     def hover_status(machine):
+        machine.wait_until_succeeds("ip -4 -o address show dev eth0 scope global | grep -q ' inet '", timeout=60)
         output = json.loads(user(machine, "swaymsg -t get_outputs"))[0]
         original = output["current_mode"]
         user(machine, "swaymsg output " + output["name"] + " mode 1920x1080")
@@ -582,61 +529,116 @@ in
             machine.move_pointer(width // 2, height // 2, width, height)
         user(machine, "swaymsg output " + output["name"] + " mode " + str(original["width"]) + "x" + str(original["height"]))
 
-    def exercise_session(machine, session, compositor):
+    controller = "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 "
+    learned_files = "sha256sum /persist/home/desktop/.local/share/fcitx5/pinyin/{user.dict,user.history}"
+
+    def exercise_qt_input(machine):
+        user(machine, "rm -f /run/user/1000/ime-state.json /run/user/1000/ime-result; systemd-run --user --collect --unit=ime-fixture sh -c 'QT_QPA_PLATFORM=wayland qt-input-fixture > /run/user/1000/ime-result'")
+        deadline = time.monotonic() + 90
+        with machine.input_lock, machine.action(deadline):
+            machine.wait_until_succeeds(machine.session_query("swaymsg '[title=\"^Native-input-check$\"] focus'"), timeout=gui["remaining"](deadline))
+            machine.wait_until_succeeds("jq -e .focused /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
+            machine.screenshot(machine.name + "-input-ready")
+            gui["input_method"](machine, machine.session_query, True, deadline)
+            machine.send_chars("nihao")
+            machine.wait_until_succeeds("jq -e '.preedit | test(\"^ni.?hao$|^你好$\")' /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
+            machine.send_chars(" ")
+            machine.wait_until_succeeds("jq -e '.text == \"你好\" and .preedit == \"\"' /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
+            machine.send_key("ret")
+            machine.wait_until_succeeds(machine.session_query("test -s /run/user/1000/ime-result"), timeout=30)
+            entered = user(machine, "cat /run/user/1000/ime-result").strip()
+        assert entered == "你好", entered
+        user(machine, controller + "SetConfig sv fcitx://config/addon/pinyin 'a{sv}' 1 PageSize s 9")
+        user(machine, controller + "Save")
+        machine.wait_until_succeeds(machine.session_query(
+            "test ! -L ~/.config/fcitx5/profile && grep -Fx PageSize=9 ~/.config/fcitx5/conf/pinyin.conf && "
+            "test -s ~/.local/share/fcitx5/pinyin/user.dict && test -s ~/.local/share/fcitx5/pinyin/user.history"
+        ), timeout=30)
+
+    def exercise_identity(machine):
+        user(machine, "mkdir -p ~/.ssh/hosts.d; printf 'Host fixture\\n  HostName override.example\\n' > ~/.ssh/hosts.d/local.conf")
+        assert "hostname override.example" in user(machine, "ssh -G fixture")
+        identity_fixture(machine, "create")
+        keys = json.loads(user(machine, "cat ${identityDirectory}/metadata.json"))
+        missing_key = "/home/desktop/.gnupg/private-keys-v1.d/" + keys["ios"]["keygrip"] + ".key"
+        user(machine, "mv " + missing_key + " ${identityDirectory}/ios.key")
+        machine.succeed("systemctl restart site-identity.service")
+        user(machine, "gpg --batch --import /run/site-identity/desktop/current/public.asc")
+        machine.wait_until_succeeds(machine.session_query("systemctl --user is-failed site-gpg-ssh-identities.service"), timeout=30)
+        user(machine, "${identityFixture} verify --directory ${identityDirectory} --missing ios")
+        assert user(machine, "ssh -n fixture-github whoami").strip() == "desktop"
+        user(machine, "mv ${identityDirectory}/ios.key " + missing_key)
+        identity_ready(machine)
+        assert user(machine, "ssh -n fixture-gitlab whoami").strip() == "desktop"
+        user(machine, "git init ${identityDirectory}/repo && cd ${identityDirectory}/repo && git signing && git commit --allow-empty -m 'Declared GPG identity' && git verify-commit HEAD")
+        user(machine, "cp /etc/ssh/gpg.github." + keys["github"]["keyid"] + ".pub ${identityDirectory}/previous.pub")
+        identity_fixture(machine, "rotate")
+        machine.succeed("systemctl restart site-identity.service")
+        identity_ready(machine, retained=("github", "gitlab"))
+        assert user(machine, "ssh -n -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ${identityDirectory}/previous.pub desktop@localhost whoami").strip() == "desktop"
+        for purpose in ("github", "gitlab"):
+            user(machine, "gpg-connect-agent " + shlex.quote("KEYATTR " + keys[purpose]["keygrip"] + " Use-for-ssh: false") + " /bye")
+        identity_ready(machine)
+        user(machine, "cd ${identityDirectory}/repo && git commit --allow-empty -m 'Updated SSH identity' && git verify-commit HEAD")
+
+    def assert_kconfig_links(machine):
+        for name in ("kdeglobals", "kwalletrc"):
+            link = f"/home/desktop/.config/{name}"
+            backing = "/persist" + link
+            user(machine, f"test -L {link} && test -f {backing} && test -w {backing} && test {link} -ef {backing}")
+
+    def exercise_session(machine):
         machine.wait_for_unit("persist.mount")
         machine.wait_for_unit("home-manager-desktop.service")
         machine.succeed(
+            "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors && "
             "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
         )
-        if session == "sway":
-            machine.succeed(r"uname -r | grep -E '^${swayKernelPrefix}\.' && modprobe vboxdrv && test -c /dev/vboxdrv")
-            now = int(machine.succeed("date +%s"))
-            saved_fetch = {"lastAttempt": datetime.fromtimestamp(now, timezone.utc).isoformat(), "result": "unchanged"}
-            machine.succeed("install -d -o desktop -g users /home/desktop/Pictures/wallpaper /home/desktop/.local/state/site-wallpaper")
-            machine.succeed("install -o desktop -g users ${wallpaperImagesPath}/personal.png /home/desktop/Pictures/wallpaper/personal.png")
-            machine.succeed("runuser -u desktop -- sh -c " + shlex.quote(
-                "printf '%s' /home/desktop/Pictures/wallpaper/personal.png > ~/.local/state/site-wallpaper/current; "
-                "printf '%s' " + shlex.quote(json.dumps(saved_fetch)) + " > ~/.local/state/site-wallpaper/fetch.json"
-            ))
-        login_session(machine, session, compositor, screenshot="sddm-" + machine.name)
-        unlock(machine, session)
-        if session == "sway":
-            machine.wait_for_unit("nginx.service")
-            assert wallpaper_visible(machine) == "personal.png"
-            assert wallpaper_fetch_state(machine) == saved_fetch
-            machine.succeed("test ! -e /run/wallpaper-requests")
-            # Hold the HTTPS response while observing the restored local background.
-            machine.succeed("printf restore-background > /run/wallpaper-hold")
-            previous_attempt = wallpaper_due(machine)
-            machine.wait_until_succeeds("grep -Fx restore-background /run/wallpaper-held", timeout=60)
-            assert wallpaper_visible(machine) == "personal.png"
-            machine.succeed("rm /run/wallpaper-hold")
-            wallpaper_attempt_finished(machine, previous_attempt, "new")
-            machine.wait_until_succeeds(machine.session_query("grep -F 202601020000.jpg ~/.local/state/site-wallpaper/current"), timeout=30)
-            assert wallpaper_visible(machine) == "202601020000.jpg"
-            initial_files = user(machine, "stat -c '%n %i %Y' ~/Pictures/wallpaper/*")
-            assert len(initial_files.splitlines()) == 3, initial_files
-            previous_attempt = wallpaper_due(machine)
-            wallpaper_attempt_finished(machine, previous_attempt, "unchanged")
-            assert user(machine, "stat -c '%n %i %Y' ~/Pictures/wallpaper/*") == initial_files
-            previous = wallpaper_visible(machine)
-            machine.succeed("systemctl stop nginx")
-            previous_attempt = wallpaper_due(machine)
-            wallpaper_attempt_finished(machine, previous_attempt, "failed")
-            assert wallpaper_visible(machine) == previous
-            user(machine, "systemctl --user start site-wallpaper.service")
-            assert wallpaper_visible(machine) != previous
-            user(machine, "swaymsg reload")
-            wallpaper_visible(machine)
-            machine.succeed("systemctl start nginx")
-        else:
-            user(machine, "systemctl --user is-active site-wallpaper.timer", True)
+        machine.succeed(r"uname -r | grep -E '^${swayKernelPrefix}\.' && modprobe vboxdrv && test -c /dev/vboxdrv")
+        now = int(machine.succeed("date +%s"))
+        saved_fetch = {"lastAttempt": datetime.fromtimestamp(now, timezone.utc).isoformat(), "result": "unchanged"}
+        machine.succeed("install -d -o desktop -g users /home/desktop/Pictures/wallpaper /home/desktop/.local/state/site-wallpaper")
+        machine.succeed("install -o desktop -g users ${wallpaperImages}/personal.png /home/desktop/Pictures/wallpaper/personal.png")
+        machine.succeed("runuser -u desktop -- sh -c " + shlex.quote(
+            "printf '%s' /home/desktop/Pictures/wallpaper/personal.png > ~/.local/state/site-wallpaper/current; "
+            "printf '%s' " + shlex.quote(json.dumps(saved_fetch)) + " > ~/.local/state/site-wallpaper/fetch.json"
+        ))
+        login_session(machine, screenshot="sddm-" + machine.name)
+        unlock(machine)
+        machine.wait_for_unit("nginx.service")
+        assert wallpaper_visible(machine) == "personal.png"
+        assert wallpaper_fetch_state(machine) == saved_fetch
+        machine.succeed("test ! -e /run/wallpaper-requests")
+        # Hold the HTTPS response while observing the restored local background.
+        machine.succeed("printf restore-background > /run/wallpaper-hold")
+        previous_attempt = wallpaper_due(machine)
+        machine.wait_until_succeeds("grep -Fx restore-background /run/wallpaper-held", timeout=60)
+        assert wallpaper_visible(machine) == "personal.png"
+        machine.succeed("rm /run/wallpaper-hold")
+        wallpaper_attempt_finished(machine, previous_attempt, "new")
+        machine.wait_until_succeeds(machine.session_query("grep -F 202601020000.jpg ~/.local/state/site-wallpaper/current"), timeout=30)
+        assert wallpaper_visible(machine) == "202601020000.jpg"
+        initial_files = user(machine, "stat -c '%n %i %Y' ~/Pictures/wallpaper/*")
+        assert len(initial_files.splitlines()) == 3, initial_files
+        previous_attempt = wallpaper_due(machine)
+        wallpaper_attempt_finished(machine, previous_attempt, "unchanged")
+        assert user(machine, "stat -c '%n %i %Y' ~/Pictures/wallpaper/*") == initial_files
+        previous = wallpaper_visible(machine)
+        machine.succeed("systemctl stop nginx")
+        previous_attempt = wallpaper_due(machine)
+        wallpaper_attempt_finished(machine, previous_attempt, "failed")
+        assert wallpaper_visible(machine) == previous
+        user(machine, "systemctl --user start site-wallpaper.service")
+        assert wallpaper_visible(machine) != previous
+        user(machine, "swaymsg reload")
+        wallpaper_visible(machine)
+        machine.succeed("systemctl start nginx")
         machine.wait_until_succeeds(machine.session_query("printf 'wallet-fixture' | timeout 20 secret-tool store --label=Desktop-test purpose desktop-test"), timeout=60)
         assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
         user(machine, "gdbus call --session --dest org.freedesktop.portal.Desktop --object-path /org/freedesktop/portal/desktop --method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.Settings version")
-        assert user(machine, "xdg-mime query default inode/directory").strip() == "org.kde.dolphin.desktop"
+        assert user(machine, "xdg-mime query default application/pdf").strip() == "firefox.desktop"
         # PipeWire may be socket activated on a VM with no sound hardware.
         user(machine, "timeout 20 pw-cli info 0")
         machine.wait_until_succeeds(machine.session_query("systemctl --user is-active pipewire.service wireplumber.service"), timeout=60)
@@ -646,82 +648,29 @@ in
         user(machine, "systemd-run --user --collect --unit=desktop-fixture kitty --debug-font-fallback --title Desktop-fixture sh -c " + shlex.quote(terminal))
         machine.wait_until_succeeds(machine.session_query("systemctl --user is-active desktop-fixture.service"))
         machine.wait_until_succeeds(process("kitty"))
-        # Wait for the actual window, including Plasma's software-rendered splash.
         visible(machine, "Native desktop", timeout=180)
         machine.screenshot("kitty-fonts-" + machine.name)
-        if session == "sway":
-            user(machine, "systemctl --user is-active site-sway.target waybar.service mako.service nm-applet.service")
-            machine.wait_until_succeeds(machine.session_query("swaymsg -t get_tree | grep Desktop-fixture"))
-        else:
-            user(machine, "systemctl --user is-active site-sway.target", True)
-            im_pid = user(machine, "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.fcitx.Fcitx5").strip().split()[1]
-            im_parent = machine.succeed("ps -o ppid= -p " + im_pid).strip()
-            assert im_parent in machine.succeed(process("kwin_wayland")).splitlines(), im_parent
-            machine.succeed("tr '\\0' '\\n' < /proc/" + im_pid + "/environ | grep '^WAYLAND_SOCKET='")
-            # Exercise the real Qt Wayland text-input path through KWin/Fcitx,
-            # not a pre-rendered CJK string or a D-Bus name alone.
-            user(machine, "rm -f /run/user/1000/ime-state.json /run/user/1000/ime-result; systemd-run --user --collect --unit=ime-fixture sh -c 'QT_QPA_PLATFORM=wayland qt-input-fixture > /run/user/1000/ime-result'")
-            deadline = time.monotonic() + 90
-            with machine.input_lock, machine.action(deadline):
-                machine.wait_until_succeeds("jq -e .focused /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
-                machine.screenshot(machine.name + "-input-ready")
-                gui["input_method"](machine, machine.session_query, True, deadline)
-                machine.send_chars("nihao")
-                machine.wait_until_succeeds("jq -e '.preedit | test(\"^ni.?hao$|^你好$\")' /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
-                machine.send_chars(" ")
-                machine.wait_until_succeeds("jq -e '.text == \"你好\" and .preedit == \"\"' /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
-                machine.send_key("ret")
-                machine.wait_until_succeeds(machine.session_query("test -s /run/user/1000/ime-result"), timeout=30)
-                entered = user(machine, "cat /run/user/1000/ime-result").strip()
-            assert entered == "你好", entered
-            controller = "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 "
-            user(machine, controller + "SetConfig sv fcitx://config/addon/pinyin 'a{sv}' 1 PageSize s 9")
-            user(machine, controller + "Save")
-            user(machine, "test ! -L ~/.config/fcitx5/profile; grep -Fx PageSize=9 ~/.config/fcitx5/conf/pinyin.conf; test -s ~/.local/share/fcitx5/pinyin/user.history")
-            user(machine, "mkdir -p ~/.ssh/hosts.d; printf 'Host fixture\\n  HostName override.example\\n' > ~/.ssh/hosts.d/local.conf")
-            assert "hostname override.example" in user(machine, "ssh -G fixture")
-            identity_fixture(machine, "create")
-            keys = json.loads(user(machine, "cat ${identityDirectory}/metadata.json"))
-            missing_key = "/home/desktop/.gnupg/private-keys-v1.d/" + keys["ios"]["keygrip"] + ".key"
-            user(machine, "mv " + missing_key + " ${identityDirectory}/ios.key")
-            machine.succeed("systemctl restart site-identity.service")
-            user(machine, "gpg --batch --import /run/site-identity/desktop/current/public.asc")
-            machine.wait_until_succeeds(machine.session_query("systemctl --user is-failed site-gpg-ssh-identities.service"), timeout=30)
-            user(machine, "${identityFixture} verify --directory ${identityDirectory} --missing ios")
-            assert user(machine, "ssh -n fixture-github whoami").strip() == "desktop"
-            user(machine, "mv ${identityDirectory}/ios.key " + missing_key)
-            identity_ready(machine)
-            assert user(machine, "ssh -n fixture-gitlab whoami").strip() == "desktop"
-            user(machine, "git init ${identityDirectory}/repo && cd ${identityDirectory}/repo && git signing && git commit --allow-empty -m 'Declared GPG identity' && git verify-commit HEAD")
-            user(machine, "cp /etc/ssh/gpg.github." + keys["github"]["keyid"] + ".pub ${identityDirectory}/previous.pub")
-            identity_fixture(machine, "rotate")
-            machine.succeed("systemctl restart site-identity.service")
-            identity_ready(machine, retained=("github", "gitlab"))
-            assert user(machine, "ssh -n -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -i ${identityDirectory}/previous.pub desktop@localhost whoami").strip() == "desktop"
-            for purpose in ("github", "gitlab"):
-                user(machine, "gpg-connect-agent " + shlex.quote("KEYATTR " + keys[purpose]["keygrip"] + " Use-for-ssh: false") + " /bye")
-            identity_ready(machine)
-            user(machine, "cd ${identityDirectory}/repo && git commit --allow-empty -m 'Updated SSH identity' && git verify-commit HEAD")
-            machine.wait_until_succeeds(machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"), timeout=60)
-            machine.wait_until_succeeds("nmcli -t -f DEVICE,TYPE device | grep '^wlan0:wifi$'", timeout=60)
-            user(machine, "nmcli connection add type wifi con-name synthetic-saved ifname wlan0 ssid synthetic-saved wifi-sec.key-mgmt wpa-psk wifi-sec.psk synthetic-passphrase-2")
-            machine.succeed("test $(stat -c %a /persist/etc/NetworkManager/system-connections/synthetic-saved.nmconnection) = 600")
-            assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,10,")
-            assert user(machine, "kreadconfig6 --file kdeglobals --group General --key fixed").startswith("Sarasa Term SC,11,")
-            user(machine, "kwriteconfig6 --file ~/.config/kdeglobals --group General --key font 'Noto Sans,12,-1,5,50,0,0,0,0,0'")
-            for name in ("kdeglobals", "kwinrc", "plasmashellrc", "plasma-org.kde.plasma.desktop-appletsrc"):
-                user(machine, f"test -w /persist/home/desktop/.config/{name} && test -L /home/desktop/.config/{name}")
-            user(machine, "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State first-login; grep -Fx State=first-login /persist/home/desktop/.config/kdeglobals")
-        # A process/window can exist before its first frame, and Plasma's
-        # splash can still cover it. Capture the usable desktop, not startup.
-        unlock(machine, session)
+        user(machine, "systemctl --user is-active site-sway.target waybar.service mako.service nm-applet.service")
+        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_tree | grep Desktop-fixture"))
+
+        exercise_qt_input(machine)
+        exercise_identity(machine)
+        machine.wait_until_succeeds(machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"), timeout=60)
+        machine.wait_until_succeeds("nmcli -t -f DEVICE,TYPE device | grep '^wlan0:wifi$'", timeout=60)
+        user(machine, "nmcli connection add type wifi con-name synthetic-saved ifname wlan0 ssid synthetic-saved wifi-sec.key-mgmt wpa-psk wifi-sec.psk synthetic-passphrase-2")
+        machine.succeed("test $(stat -c %a /persist/etc/NetworkManager/system-connections/synthetic-saved.nmconnection) = 600")
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,10,")
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key fixed").startswith("Sarasa Term SC,11,")
+        user(machine, "kwriteconfig6 --file ~/.config/kdeglobals --group General --key font 'Noto Sans,12,-1,5,50,0,0,0,0,0'")
+        assert_kconfig_links(machine)
+        user(machine, "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State first-login && grep -Fx State=first-login /persist/home/desktop/.config/kdeglobals")
+        unlock(machine)
         visible(machine, "Native desktop", timeout=90)
-        if session == "sway":
-            user(machine, "systemd-run --user --collect --unit=tabbed-fixture kitty --title Tabbed-fixture sleep 120")
-            query = '[.. | objects | select(.layout? == "tabbed") | [.. | objects | select(.name? == "Desktop-fixture" or .name? == "Tabbed-fixture")] | length] | any(. >= 2)'
-            machine.wait_until_succeeds(machine.session_query("swaymsg -t get_tree | jq -e " + shlex.quote(query)), timeout=30)
-            user(machine, "systemctl --user stop tabbed-fixture.service")
-            visible(machine, "Native desktop", timeout=30)
+        user(machine, "systemd-run --user --collect --unit=tabbed-fixture kitty --title Tabbed-fixture sleep 120")
+        query = '[.. | objects | select(.layout? == "tabbed") | [.. | objects | select(.name? == "Desktop-fixture" or .name? == "Tabbed-fixture")] | length] | any(. >= 2)'
+        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_tree | jq -e " + shlex.quote(query)), timeout=30)
+        user(machine, "systemctl --user stop tabbed-fixture.service")
+        visible(machine, "Native desktop", timeout=30)
         # Exercise the reminder's real GTK window and command interface in
         # the production service sandbox, then return to the active desktop.
         machine.wait_until_succeeds(machine.session_query("systemctl --user is-active safeeyes.service"), timeout=60)
@@ -733,178 +682,162 @@ in
         visible(machine, "Skip", timeout=30)
         user(machine, "safeeyes --disable")
         visible(machine, "Native desktop", timeout=30)
-        if session == "sway":
-            # The compositor owns clipboard helpers for the session. A short
-            # transient service would terminate them when its main process exits.
-            user(machine, "swaymsg exec 'desktop-shot screen copy'")
-            machine.wait_until_succeeds(machine.session_query("wl-paste --type image/png > /run/user/1000/screenshot.png"), timeout=30)
-            machine.succeed("test $(od -An -tx1 -N8 /run/user/1000/screenshot.png | tr -d ' \\n') = 89504e470d0a1a0a")
-            user(machine, "desktop-shot screen save; test -s ~/Pictures/$(ls -t ~/Pictures | head -n1)")
-            hover_status(machine)
+        # The compositor owns clipboard helpers for the session. A short
+        # transient service would terminate them when its main process exits.
+        user(machine, "swaymsg exec 'desktop-shot screen copy'")
+        machine.wait_until_succeeds(machine.session_query("wl-paste --type image/png > /run/user/1000/screenshot.png"), timeout=30)
+        machine.succeed("test $(od -An -tx1 -N8 /run/user/1000/screenshot.png | tr -d ' \\n') = 89504e470d0a1a0a")
+        user(machine, "desktop-shot screen save; test -s ~/Pictures/$(ls -t ~/Pictures | head -n1)")
+        hover_status(machine)
         machine.resume_idle()
-        if session == "sway":
-            click_eye(machine, "2d3436", "ecf0f1")
-            machine.sleep(14)
-            machine.fail(process("swaylock"))
-            machine.screenshot("desktop-sway-keep-active")
-            machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
-            machine.wait_until_succeeds(process("swaylock"), timeout=30)
-            unlock(machine, session)
-            click_eye(machine, "ecf0f1", "2d3436")
+        click_eye(machine, "2d3436", "ecf0f1")
+        machine.sleep(14)
+        machine.fail(process("swaylock"))
+        machine.screenshot("desktop-sway-keep-active")
+        machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
+        machine.wait_until_succeeds(process("swaylock"), timeout=30)
+        unlock(machine)
+        click_eye(machine, "ecf0f1", "2d3436")
         machine.send_key("ctrl")
-        locker = {"sway": "swaylock", "KDE": "kscreenlocker_greet"}[session]
-        machine.wait_until_succeeds(process(locker), timeout=25 if session == "sway" else 85)
-        unlock(machine, session, screenshot="desktop-" + session.lower() + "-idle-lock")
+        machine.wait_until_succeeds(process("swaylock"), timeout=25)
+        unlock(machine, screenshot="desktop-sway-idle-lock")
         visible(machine, "Native desktop", timeout=30)
-        if session == "sway":
-            machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
-            machine.wait_until_succeeds(process(locker), timeout=30)
-            unlock(machine, session, screenshot="desktop-" + session + "-manual-lock")
+        machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
+        machine.wait_until_succeeds(process("swaylock"), timeout=30)
+        unlock(machine, screenshot="desktop-sway-manual-lock")
         machine.inhibit_idle()
-        # Exercise D-Bus activation after the WM's notifier has stopped, not
-        # merely the explicit startup path. Plasma must own its native name.
-        notifier = {"sway": "mako", "KDE": "plasmashell"}[session]
-        if session != "KDE":
-            user(machine, "systemctl --user stop " + notifier + ".service")
-            machine.wait_until_fails(process(notifier), timeout=30)
+        # Exercise D-Bus activation after the session's notifier has stopped.
+        user(machine, "systemctl --user stop mako.service")
+        machine.wait_until_fails(process("mako"), timeout=30)
         # Software rendering and OCR can take longer than the normal 8-second
         # notification timeout. Keep this synthetic notification until teardown.
         user(machine, "notify-send --expire-time=0 --app-name=Desktop-check 'Desktop ready' '中文通知 · Session services ready'")
         owner = user(machine, "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.freedesktop.Notifications").strip().split()[1]
-        assert owner in machine.succeed(process(notifier)).splitlines(), (session, owner)
-        if session == "KDE":
-            machine.fail(process("mako"))
+        assert owner in machine.succeed(process("mako")).splitlines(), owner
         visible(machine, "Desktop ready", timeout=30)
-        machine.screenshot("desktop-" + session.lower())
-        if session == "sway":
-            user(machine, "systemctl --user is-active kanshi.service")
-            primary = json.loads(user(machine, "swaymsg -t get_outputs"))[0]["name"]
-            def save_display_combination(expected):
-                user(machine, "systemctl --user start wdisplays.service")
-                visible(machine, r"(?i)Resolution|Scale", timeout=30)
-                display_pid = user(machine, "systemctl --user show wdisplays.service --property=MainPID --value").strip()
-                user(machine, "swaymsg '[pid=" + display_pid + "] focus'")
-                with machine.input_lock:
-                    # Alt+P focuses Position; Page Up moves it ten pixels right.
-                    # Ctrl+Enter activates the window's Apply button.
-                    for key in ("alt-p", "pgup", "tab"):
-                        machine.send_key(key, delay=timedelta(milliseconds=150))
-                    visible(machine, r"Apply Changes", timeout=30)
-                    machine.send_key("ctrl-ret", delay=timedelta(milliseconds=150))
-                machine.wait_until_succeeds(machine.session_query("grep -F -- " + shlex.quote(expected) + " ~/.config/kanshi/config"), timeout=30)
-                user(machine, "systemctl --user stop wdisplays.service")
-                return display_layout(machine)
-            user(machine, "swaymsg output " + primary + " scale 1.25")
-            saved_single = save_display_combination("scale 1.25")
-            user(machine, "swaymsg create_output")
-            machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .active)'"))
-            user(machine, "swaymsg output " + primary + " scale 1")
-            width = next(o["rect"]["width"] for o in json.loads(user(machine, "swaymsg -t get_outputs")) if o["name"] == primary)
-            # The gap accommodates the position edit in either display's tab.
-            user(machine, "swaymsg output HEADLESS-1 scale 1.5 pos " + str(width + 32) + " 0")
-            saved_dual = save_display_combination("scale 1.5")
-            machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .scale == 1.5)'"))
-            outputs = json.loads(user(machine, "swaymsg -t get_outputs"))
-            active = sorted((o for o in outputs if o["active"]), key=lambda o: o["rect"]["x"])
-            assert len(active) == 2 and active[1]["rect"]["x"] >= active[0]["rect"]["x"] + active[0]["rect"]["width"]
-            user(machine, "swaymsg output HEADLESS-1 unplug")
-            assert_display_layout(machine, saved_single)
-            wallpaper_visible(machine)
-            power_workloads(machine)
-            saved_wallpaper = wallpaper_visible(machine)
-            saved_fetch = wallpaper_fetch_state(machine)
-            requests = machine.succeed("cat /run/wallpaper-requests")
-        stop_session(machine, compositor, menu=True, health_busy=True)
-        login_session(machine, session, compositor)
+        machine.screenshot("desktop-sway")
+        user(machine, "systemctl --user is-active kanshi.service")
+        primary = json.loads(user(machine, "swaymsg -t get_outputs"))[0]["name"]
+        def save_display_combination(expected):
+            user(machine, "systemctl --user start wdisplays.service")
+            visible(machine, r"(?i)Resolution|Scale", timeout=30)
+            display_pid = user(machine, "systemctl --user show wdisplays.service --property=MainPID --value").strip()
+            user(machine, "swaymsg '[pid=" + display_pid + "] focus'")
+            with machine.input_lock:
+                # Alt+P focuses Position; Page Up moves it ten pixels right.
+                # Ctrl+Enter activates the window's Apply button.
+                for key in ("alt-p", "pgup", "tab"):
+                    machine.send_key(key, delay=timedelta(milliseconds=150))
+                visible(machine, r"Apply Changes", timeout=30)
+                machine.send_key("ctrl-ret", delay=timedelta(milliseconds=150))
+            machine.wait_until_succeeds(machine.session_query("grep -F -- " + shlex.quote(expected) + " ~/.config/kanshi/config"), timeout=30)
+            user(machine, "systemctl --user stop wdisplays.service")
+            return display_layout(machine)
+        user(machine, "swaymsg output " + primary + " scale 1.25")
+        saved_single = save_display_combination("scale 1.25")
+        user(machine, "swaymsg create_output")
+        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .active)'"))
+        user(machine, "swaymsg output " + primary + " scale 1")
+        width = next(o["rect"]["width"] for o in json.loads(user(machine, "swaymsg -t get_outputs")) if o["name"] == primary)
+        # The gap accommodates the position edit in either display's tab.
+        user(machine, "swaymsg output HEADLESS-1 scale 1.5 pos " + str(width + 32) + " 0")
+        saved_dual = save_display_combination("scale 1.5")
+        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .scale == 1.5)'"))
+        outputs = json.loads(user(machine, "swaymsg -t get_outputs"))
+        active = sorted((o for o in outputs if o["active"]), key=lambda o: o["rect"]["x"])
+        assert len(active) == 2 and active[1]["rect"]["x"] >= active[0]["rect"]["x"] + active[0]["rect"]["width"]
+        user(machine, "swaymsg output HEADLESS-1 unplug")
+        assert_display_layout(machine, saved_single)
+        wallpaper_visible(machine)
+        power_workloads(machine)
+        saved_wallpaper = wallpaper_visible(machine)
+        saved_fetch = wallpaper_fetch_state(machine)
+        requests = machine.succeed("cat /run/wallpaper-requests")
+        stop_session(machine, menu=True, health_busy=True)
+        login_session(machine)
+        assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
         user(machine, "systemctl --user start desktop-health.service")
-        if session == "sway":
-            assert_display_layout(machine, saved_single)
-            assert wallpaper_visible(machine) == saved_wallpaper
-            assert wallpaper_fetch_state(machine) == saved_fetch
-            assert machine.succeed("cat /run/wallpaper-requests") == requests
-            # The server acknowledges the request while the real downloader
-            # waits for its response. Log out through Sway during that transfer.
-            machine.succeed("printf logout-download > /run/wallpaper-hold")
-            try:
-                wallpaper_due(machine)
-                machine.wait_until_succeeds("grep -Fx logout-download /run/wallpaper-held", timeout=60)
-                downloading = wallpaper_fetch_state(machine)
-                assert downloading["result"] == "running", downloading
-                stop_session(machine, compositor)
-                saved_fetch = json.loads(machine.succeed("cat /home/desktop/.local/state/site-wallpaper/fetch.json"))
-                assert saved_fetch["result"] == "interrupted", saved_fetch
-                assert saved_fetch["lastAttempt"] == downloading["lastAttempt"], saved_fetch
-                requests = machine.succeed("cat /run/wallpaper-requests")
-            finally:
-                machine.execute("rm -f /run/wallpaper-hold")
-            login_session(machine, session, compositor)
-            assert wallpaper_visible(machine) == saved_wallpaper
-            assert wallpaper_fetch_state(machine) == saved_fetch
-            assert machine.succeed("cat /run/wallpaper-requests") == requests
-            boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
-            power_menu["confirm"](machine, user, visible, "Reboot", shortcut=True)
-            machine.machine.connected = False
-            machine.wait_for_unit("display-manager.service", timeout=180)
-            assert machine.succeed("cat /proc/sys/kernel/random/boot_id").strip() != boot_id
-            login_session(machine, session, compositor)
-            assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
-            assert wallpaper_visible(machine) == saved_wallpaper
-            assert wallpaper_fetch_state(machine) == saved_fetch
-            machine.succeed("test ! -e /run/wallpaper-requests")
-            machine.wait_until_succeeds(machine.session_query("systemctl --user is-active kanshi.service"))
-            assert_display_layout(machine, saved_single)
-            user(machine, "swaymsg create_output")
-            assert_display_layout(machine, saved_dual)
-            with machine.allow_idle():
-                machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
-                machine.wait_until_succeeds(process(locker), timeout=30)
-                unlock(machine, session, screenshot="desktop-" + session + "-layout-lock")
-            stop_session(machine, compositor)
-        if session == "KDE":
-            identity_ready(machine)
-            stop_session(machine, compositor)
-            learned = machine.succeed("sha256sum /persist/home/desktop/.local/share/fcitx5/pinyin/user.dict /persist/home/desktop/.local/share/fcitx5/pinyin/user.history")
-            # Recreate the home link as an ephemeral root would, while keeping
-            # its existing persistent data. Atomic writes must survive reboot.
-            machine.succeed("test -L /home/desktop/.config/kdeglobals && rm /home/desktop/.config/kdeglobals")
-            machine.reboot()
-            login_session(machine, session, compositor)
-            assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
-            user(machine, "test -L /home/desktop/.config/kdeglobals && grep -Fx State=first-login /persist/home/desktop/.config/kdeglobals")
-            assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,12,")
-            machine.wait_until_succeeds(machine.session_query("kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name | grep -E '^Noto Sans,? +12$'"), timeout=30)
-            user(machine, "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State after-reboot; grep -Fx State=after-reboot /persist/home/desktop/.config/kdeglobals")
-            machine.wait_until_succeeds(machine.session_query("busctl --user status org.fcitx.Fcitx5"))
-            assert '"PageSize" s "9"' in user(machine, controller + "GetConfig s fcitx://config/addon/pinyin")
-            assert learned == machine.succeed("sha256sum /persist/home/desktop/.local/share/fcitx5/pinyin/user.dict /persist/home/desktop/.local/share/fcitx5/pinyin/user.history")
-            assert "hostname override.example" in user(machine, "ssh -G fixture")
-            identity_ready(machine)
-            user(machine, "cd ${identityDirectory}/repo && git verify-commit HEAD && git commit --allow-empty -m 'Identity after reboot' && git verify-commit HEAD")
-            machine.wait_until_succeeds(machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"), timeout=60)
-            assert user(machine, "nmcli -g 802-11-wireless.ssid connection show synthetic-saved").strip() == "synthetic-saved"
-            machine.wait_until_succeeds("test \"$(nmcli -s -g 802-11-wireless-security.psk connection show synthetic-saved)\" = synthetic-passphrase-2", timeout=30)
-            user(machine, "test -s /persist/home/desktop/.config/kwinoutputconfig.json")
-            stop_session(machine, compositor)
+        assert_display_layout(machine, saved_single)
+        assert wallpaper_visible(machine) == saved_wallpaper
+        assert wallpaper_fetch_state(machine) == saved_fetch
+        assert machine.succeed("cat /run/wallpaper-requests") == requests
+        # The server acknowledges the request while the real downloader
+        # waits for its response. Log out through Sway during that transfer.
+        machine.succeed("printf logout-download > /run/wallpaper-hold")
+        try:
+            wallpaper_due(machine)
+            machine.wait_until_succeeds("grep -Fx logout-download /run/wallpaper-held", timeout=60)
+            downloading = wallpaper_fetch_state(machine)
+            assert downloading["result"] == "running", downloading
+            stop_session(machine)
+            saved_fetch = json.loads(machine.succeed("cat /home/desktop/.local/state/site-wallpaper/fetch.json"))
+            assert saved_fetch["result"] == "interrupted", saved_fetch
+            assert saved_fetch["lastAttempt"] == downloading["lastAttempt"], saved_fetch
+            requests = machine.succeed("cat /run/wallpaper-requests")
+        finally:
+            machine.execute("rm -f /run/wallpaper-hold")
+
+        learned = machine.succeed(learned_files)
+        login_session(machine)
+        assert wallpaper_visible(machine) == saved_wallpaper
+        assert wallpaper_fetch_state(machine) == saved_fetch
+        assert machine.succeed("cat /run/wallpaper-requests") == requests
+        identity_ready(machine)
+        # Recreate the home link as an ephemeral root would, while keeping
+        # its existing persistent data. Atomic writes must survive reboot.
+        machine.succeed("test -L /home/desktop/.config/kdeglobals && rm /home/desktop/.config/kdeglobals")
+        boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        power_menu["confirm"](machine, user, visible, "Reboot", shortcut=True)
+        machine.machine.connected = False
+        machine.wait_for_unit("display-manager.service", timeout=180)
+        assert machine.succeed("cat /proc/sys/kernel/random/boot_id").strip() != boot_id
+        login_session(machine)
+        assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
+        assert wallpaper_visible(machine) == saved_wallpaper
+        assert wallpaper_fetch_state(machine) == saved_fetch
+        machine.succeed("test ! -e /run/wallpaper-requests")
+        machine.wait_until_succeeds(machine.session_query("systemctl --user is-active kanshi.service"))
+        assert_display_layout(machine, saved_single)
+        user(machine, "swaymsg create_output")
+        assert_display_layout(machine, saved_dual)
+
+        assert_kconfig_links(machine)
+        assert user(machine, "kreadconfig6 --file kdeglobals --group VMTest --key State").strip() == "first-login"
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,12,")
+        assert user(machine, "kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name").strip() == "Noto Sans 10"
+        user(machine, "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State after-reboot && grep -Fx State=after-reboot /persist/home/desktop/.config/kdeglobals")
+        machine.wait_until_succeeds(machine.session_query("busctl --user status org.fcitx.Fcitx5"))
+        assert '"PageSize" s "9"' in user(machine, controller + "GetConfig s fcitx://config/addon/pinyin")
+        user(machine, "grep -Fx PageSize=9 ~/.config/fcitx5/conf/pinyin.conf")
+        assert learned == machine.succeed(learned_files)
+        assert "hostname override.example" in user(machine, "ssh -G fixture")
+        identity_ready(machine)
+        user(machine, "cd ${identityDirectory}/repo && git verify-commit HEAD && git commit --allow-empty -m 'Identity after reboot' && git verify-commit HEAD")
+        machine.wait_until_succeeds(machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"), timeout=60)
+        assert user(machine, "nmcli -g 802-11-wireless.ssid connection show synthetic-saved").strip() == "synthetic-saved"
+        machine.wait_until_succeeds("test \"$(nmcli -s -g 802-11-wireless-security.psk connection show synthetic-saved)\" = synthetic-passphrase-2", timeout=30)
+
+        with machine.allow_idle():
+            machine.send_key("meta_l-semicolon", delay=timedelta(milliseconds=150))
+            machine.wait_until_succeeds(process("swaylock"), timeout=30)
+            unlock(machine, screenshot="desktop-sway-layout-lock")
+        stop_session(machine)
 
     failures = []
-    raw_machine, session, compositor = (${session}, ${
-      builtins.toJSON (if isSway then "sway" else "KDE")
-    }, ${builtins.toJSON (if isSway then "sway" else "plasmashell")})
-    machine = gui["Desktop"](raw_machine)
+    machine = gui["Desktop"](sway)
     try:
-        with subtest(session):
+        with subtest("Sway"):
             machine.start(allow_reboot=True)
-            exercise_session(machine, session, compositor)
-            if session == "sway":
-                encrypted_boot(machine)
+            exercise_session(machine)
+            encrypted_boot(machine)
     except Exception as error:
         traceback.print_exc()
-        failures.append((session, str(error)))
+        failures.append((machine.name, str(error)))
         captures = [
             (machine, "home", "journalctl -b -u home-manager-desktop.service -n 80 --no-pager"),
             (machine, "session", "journalctl _UID=1000 -n 100 --no-pager"),
             (machine, "identity", "journalctl -b -u site-identity -u sshd -n 80 --no-pager; " + machine.session_query("systemctl --user status site-gpg-ssh-identities.service site-gpg-ssh-identities.path; journalctl --user -u site-gpg-ssh-identities.service -n 80 --no-pager")),
-            (machine, "idle", machine.session_query("systemctl --user status swayidle vm-idle-inhibit")),
+            (machine, "idle", machine.session_query("systemctl --user status swayidle")),
             (machine, "environment", machine.session_query("systemctl --user show-environment") + "; cat /run/user/1000/safeeyes-status; journalctl _SYSTEMD_USER_UNIT=safeeyes.service -b -n 80 --no-pager"),
             (machine, "wallpaper", "cat /run/wallpaper-requests /run/wallpaper-held; cat /home/desktop/.local/state/site-wallpaper/fetch.json; journalctl -u wallpaper-feed -n 50 --no-pager"),
         ]
@@ -913,11 +846,11 @@ in
         try:
             machine.resume_idle()
         except Exception as error:
-            failures.append((session, "idle control: " + str(error)))
+            failures.append((machine.name, "idle control: " + str(error)))
         try:
             machine.shutdown()
         except Exception as error:
-            failures.append((session, "shutdown: " + str(error)))
+            failures.append((machine.name, "shutdown: " + str(error)))
     assert not failures, failures
   '';
 }

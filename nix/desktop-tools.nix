@@ -33,8 +33,7 @@
     text = ''
       exec python3 ${../scripts/desktop/power.py} \
         --rofi ${rofi}/bin/rofi --systemctl ${pkgs.systemd}/bin/systemctl \
-        --swaymsg ${sway}/bin/swaymsg \
-        --busctl ${pkgs.systemd}/bin/busctl "$@"
+        --swaymsg ${sway}/bin/swaymsg "$@"
     '';
   };
   lock = import ./desktop-lock.nix { inherit pkgs; };

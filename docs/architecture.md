@@ -24,7 +24,7 @@
 
 Home Manager 使用系统的 `pkgs`，通过 NixOS 模块构建和激活用户配置。系统闭包已经包含用户激活产物，维护入口统一见[主机维护](maintenance.md)。
 
-能力通过 `site.*.enable` 和原生 NixOS 选项选择。DNS、sing-box 和 Lockdown 可分别组合；Tailscale 使用原生模块；Sway、Plasma 可分别选择。非自由软件的许可声明与选择它的模块放在一起，Home Manager 与系统共用这项策略。
+能力通过 `site.*.enable` 和原生 NixOS 选项选择。DNS 与 sing-box 可分别启用，Lockdown 需要同时启用两者。Tailscale 使用原生模块。桌面会话采用 Sway。非自由软件的许可声明与选择它的模块放在一起，Home Manager 与系统共用这项策略。
 
 ## 从服务找到脚本
 
@@ -48,7 +48,7 @@ Home Manager 使用系统的 `pkgs`，通过 NixOS 模块构建和激活用户�
 
 `site.storage.persistRoot` 指定 Nix store 外的持久挂载位置，默认 `/persist`。模块据此派生 SOPS key、Restic 源和本机策略路径。改变位置需要同时处理磁盘挂载与已有数据，不能只改一个选项后切换。
 
-laptop profile 的持久清单独立于功能开关。禁用应用后数据仍可通过原路径访问，必要的状态所有者也继续存在。impermanence 使用 bind mount 保存应用可写目录；需要原子替换的 Plasma 单文件通过持久链接管理。已有目录权限和原生服务的 `StateDirectory` 设置都参与实际权限结果。
+laptop profile 的持久清单独立于功能开关。禁用应用后数据仍可通过原路径访问，必要的状态所有者也继续存在。impermanence 使用 bind mount 保存应用可写目录。需要原子替换的单文件配置（如 KWallet 与 KDE 外观配置）通过持久链接管理。已有目录权限和原生服务的 `StateDirectory` 设置都参与实际权限结果。
 
 系统声明、应用可写偏好和恢复资料各有入口，详见[本机配置](local-state.md)。持久化清单覆盖正常使用所需的状态和缓存；备份只选择[备份范围](backup.md)中的资料。现有仓库状态、调度记录和通知队列随持久根保留。
 
@@ -62,7 +62,7 @@ laptop profile 的持久清单独立于功能开关。禁用应用后数据仍�
 
 后台桌面服务以 systemd 隔离各自的 home 状态和运行目录。dnsdist、dnsproxy、DNS Collector、oranc、harmonia 处理网络输入，使用独立身份、只读系统及设备/能力限制；harmonia 进一步通过套接字激活运行在独立私有网络命名空间，并由容器缓存回收服务在 `--network none` 的临时容器内清理容器可写缓存树。LuaJIT 所需的内存执行能力仅对 dnsdist 保留。整机接管由 Mullvad 完成，sing-box 通过用户态 WireGuard endpoint 接收流量，并用 FakeIP 恢复域名。引擎以专用用户运行，保留物理出口绑定及可选原生 endpoint 所需的网络能力；配置生成先在无网络、只读输入的独立沙箱完成，发布进程仅控制声明的服务。
 
-Restic 按仓库分离可写状态与 cache，源目录只读。开发 shell 中的 Restic 保留宿主 PID，备份服务据此核对仓库锁的所有者。Apprise/Bark 使用各自的 gVisor 容器和运行时凭据。用户服务 `adb-server` 按需启动，只监听 `127.0.0.1:5037`，可访问 USB 和 `~/.android`。宿主 `adb` 客户端与 `fastboot` 使用各自的 Bubblewrap 配置。
+Restic 按仓库分离可写状态与 cache，源目录只读。开发 shell 中的 Restic 保留宿主 PID，备份服务据此核对仓库锁的所有者。Bubblewrap 包装器将终止信号转发给沙箱进程组，使 Restic 能在取消时释放仓库锁。使用独立 PID namespace 的命令由 Tini 担任 PID 1，负责转发信号和回收子进程。Apprise/Bark 使用各自的 gVisor 容器和运行时凭据。用户服务 `adb-server` 按需启动，只监听 `127.0.0.1:5037`，可访问 USB 和 `~/.android`。宿主 `adb` 客户端与 `fastboot` 使用各自的 Bubblewrap 配置。
 
 开发 shell 按工具声明网络、工作目录与凭据的访问范围。Colmena 只读挂载 SSH 配置、运行时身份与 `tmp/vps`，转发 SSH agent，并遮蔽 `tmp/vps/secrets` 与 `tmp/vps/subscriptions`。各工具的规则见 [dev-tools.nix](../nix/dev-tools.nix)。
 

@@ -1,5 +1,6 @@
 """Exercise the generated sandbox entry points with an isolated home and checkout."""
 
+from itertools import product
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,7 @@ import runpy
 import select
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -77,20 +79,28 @@ class Sandbox(unittest.TestCase):
         with subprocess.Popen([command, *args], cwd=cwd or self.repo, env=self.env, stdout=subprocess.PIPE) as proc:
             data, _ = proc.communicate(timeout=20)
         self.assertEqual(proc.returncode, 0)
-        pid, *argv = data.decode().removesuffix("\0").split("\0")
-        return proc.pid, int(pid), argv
+        parent, *argv = data.decode().removesuffix("\0").split("\0")
+        return proc.pid, int(parent), argv
 
     def wrapper(self, mode, cwd=None):
         production = Path(config["real"][mode]).read_text()
-        self.assertIn(f'exec {config["bwrap"]} "', production)
-        pid, recorded_pid, argv = self.record(config["recorded"][mode], "-c", "echo two words", "", cwd=cwd)
-        self.assertEqual(pid, recorded_pid)
+        self.assertRegex(production, rf'exec /nix/store/\S+-bwrap-exec {re.escape(config["bwrap"])} "')
+        pid, parent, argv = self.record(config["recorded"][mode], "-c", "echo two words", "", cwd=cwd)
+        self.assertEqual(pid, parent)
         passwd, group = argv[-2:]
         self.assertEqual(passwd.split(":")[2:], [str(os.getuid()), str(os.getgid()), "", str(self.home), "/bin/sh"])
         self.assertEqual(group.split(":")[2:], [str(os.getgid()), ""])
         args = Arguments(argv[:-2])
-        self.assertEqual(args.command, [f'{config["fixture"]}/bin/sandbox-probe',
+        private_pid = not mode.startswith("host-pid")
+        init = [config["tini"], "-g", "--"] if private_pid else []
+        self.assertEqual(args.command, [*init, f'{config["fixture"]}/bin/sandbox-probe',
                                         "--noprofile", "--norc", "-c", "echo two words", ""])
+        self.assertEqual(("--as-pid-1",) in args.options, private_pid)
+        tini_package = str(Path(config["tini"]).parents[1])
+        self.assertEqual(("--ro-bind", tini_package, tini_package) in args.options, private_pid)
+        self.assertNotIn(str(Path(config["tini"]).parent), args.env["PATH"].split(":"))
+        info_fd, = [op[1] for op in args.options if op[0] == "--info-fd"]
+        self.assertGreater(int(info_fd), 4)
         self.assertEqual(args.options[-1], ("--remount-ro", "/"))
         for option in (("--unshare-user",), ("--disable-userns",), ("--cap-drop", "ALL"),
                        ("--new-session",), ("--clearenv",), ("--tmpfs", "/"),
@@ -112,7 +122,7 @@ class Sandbox(unittest.TestCase):
         for mode in ("hermetic", "host-pid", "host-pid-network"):
             with self.subTest(mode=mode):
                 args = self.wrapper(mode)
-                self.assertEqual(("--die-with-parent",) in args.options, mode != "host-pid")
+                self.assertEqual(("--die-with-parent",) in args.options, mode != "host-pid-network")
                 self.assertEqual(("--unshare-all",) in args.options, mode == "hermetic")
                 if mode.startswith("host-pid"):
                     for flag in ("--unshare-ipc", "--unshare-uts", "--unshare-cgroup"):
@@ -137,8 +147,10 @@ class Sandbox(unittest.TestCase):
                 for flag, *values in args.options:
                     if flag in ("--bind", "--ro-bind", "--dev-bind"):
                         self.assertTrue(Path(values[0]).is_relative_to("/nix/store"), values[0])
-                self.assertEqual(args.command[1:], [*flags, "-m", "1"])
-                output = invoke(args.command, input=b"fixture\n")
+                self.assertEqual(args.command[:3], [config["tini"], "-g", "--"])
+                payload = args.command[3:]
+                self.assertEqual(payload[1:], [*flags, "-m", "1"])
+                output = invoke(payload, input=b"fixture\n")
                 if key == "qrencode":
                     self.assertRegex(output.decode(), "[▀▄█]")
                 else:
@@ -200,8 +212,8 @@ class Sandbox(unittest.TestCase):
 function {config["systemctl"]} {{ printf '%s\0' "$@"; }}
 function exec {{
   (( $# )) || return 0
-  if [[ $1 == {config["bwrap"]} ]]; then
-    printf '%s\0' "$@"
+  if [[ ${{2:-}} == {config["bwrap"]} ]]; then
+    printf '%s\0' "${{@:2}}"
   else
     source "$@"
   fi
@@ -218,7 +230,7 @@ source "$@"
                 boundary = calls.index(config["bwrap"])
                 self.assertEqual(calls[:boundary], service_args)
                 args = Arguments(calls[boundary + 1:])
-                self.assertEqual(args.command, [config["adb"], "-L", socket_spec, *command])
+                self.assertEqual(args.command, [config["tini"], "-g", "--", config["adb"], "-L", socket_spec, *command])
                 self.assertEqual(args.env["ADB_SERVER_SOCKET"], socket_spec)
 
     def assert_directory_mask(self, args, path, parent):
@@ -758,12 +770,110 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
         self.assertNotEqual(mounted.returncode, 0)
         self.assertIn(str(key), mounted.stderr)
         self.assertFalse((self.repo / "executed").exists())
-        for mode in ("host-pid", "host-pid-network"):
-            with subprocess.Popen([config["real"][mode], "-c", 'echo "$PPID"; readlink /proc/self/ns/pid'],
-                                  env=self.env, cwd=self.repo, stdout=subprocess.PIPE, text=True) as proc:
-                output, _ = proc.communicate(timeout=20)
-            self.assertEqual(proc.returncode, 0)
-            self.assertEqual(output.splitlines(), [str(proc.pid), os.readlink("/proc/self/ns/pid")])
+        # Keep stdin open until we see EOF on stdout. A surviving sandbox would
+        # still be blocked in the shell's read builtin after the supervisor died.
+        script = '''
+trap 'echo caught-TERM; exit 0' TERM
+echo "$$ $PPID $(readlink /proc/self/ns/pid)"
+read -r hold
+exit 99
+'''
+        # Deliver TERM immediately after the real bwrap Popen, then hold its
+        # return until the payload's trap is ready to observe the replay.
+        release_read, release_write = os.pipe()
+        self.addCleanup(os.close, release_read)
+        self.addCleanup(os.close, release_write)
+        (self.home / "sitecustomize.py").write_text(f'''
+import os
+import signal
+import subprocess
+
+spawn = subprocess.Popen
+def signal_after_spawn(*args, **kwargs):
+    process = spawn(*args, **kwargs)
+    if process.args[0] == {config["bwrap"]!r}:
+        signal.raise_signal(signal.SIGTERM)
+        os.read({release_read}, 1)
+    return process
+
+subprocess.Popen = signal_after_spawn
+''')
+        for mode, actions in (
+            ("hermetic", ("terminate", "killpg", "kill")),
+            ("host-pid", ("terminate", "killpg", "kill")),
+            ("host-pid-network", ("terminate",)),
+            ("tool", ("terminate", "killpg", "early", "kill")),
+        ):
+            for action in actions:
+                early = action == "early"
+                with self.subTest(mode=mode, action=action), subprocess.Popen(
+                    [config["real"][mode], "-c", script], cwd=self.repo, start_new_session=True,
+                    env=self.env | {"PYTHONPATH": str(self.home)} if early else self.env,
+                    pass_fds=(release_read,) if early else (),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                ) as proc:
+                    try:
+                        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "trap was not ready")
+                        pid, parent, namespace = proc.stdout.readline().split()
+                        if mode in ("hermetic", "tool"):
+                            self.assertEqual(parent, "1")
+                            self.assertNotEqual(namespace, os.readlink("/proc/self/ns/pid"))
+                        else:
+                            self.assertEqual(namespace, os.readlink("/proc/self/ns/pid"))
+                            self.assertEqual(Path(f"/proc/{pid}/comm").read_text().strip(), "sandbox-probe")
+                            self.assertIn(f"PPid:\t{parent}", Path(f"/proc/{pid}/status").read_text().splitlines())
+                            self.assertIn(f"PPid:\t{proc.pid}", Path(f"/proc/{parent}/status").read_text().splitlines())
+                        if early:
+                            os.write(release_write, b"1")
+                        elif action == "killpg":
+                            os.killpg(proc.pid, signal.SIGTERM)
+                        elif action == "terminate":
+                            proc.terminate()
+                        else:
+                            proc.kill()
+                        self.assertEqual(proc.wait(timeout=5), -signal.SIGKILL if action == "kill" else 0)
+                        self.assertTrue(select.select([proc.stdout], [], [], 5)[0], "sandbox still holds stdout")
+                        self.assertEqual(proc.stdout.readline(), "" if action == "kill" else "caught-TERM\n")
+                    finally:
+                        proc.kill()
+                        proc.stdin.close()
+
+        # At the outer exec, Bash/Python still have the default SIGTERM action.
+        # Start the clock as soon as the supervisor can receive TERM. bwrap and
+        # the payload run freely throughout, including during the readiness probe.
+        # A forwarded environment value can also spell a bwrap option.
+        env = self.env | {"TERM": "--as-pid-1"}
+        for mode, action, delay, iteration in product(
+            ("hermetic", "host-pid", "tool"), ("terminate", "killpg"), (0, 0.001, 0.005), range(3),
+        ):
+            with self.subTest(mode=mode, action=action, delay=delay, iteration=iteration), subprocess.Popen(
+                [config["real"][mode], "-c", "sleep 60"], cwd=self.repo, env=env, start_new_session=True,
+            ) as proc:
+                try:
+                    task = Path(f"/proc/{proc.pid}")
+                    deadline = time.monotonic() + 5
+                    while time.monotonic() < deadline and proc.poll() is None:
+                        exe = (task / "exe").readlink().name
+                        supervisor = exe.startswith("python") if mode == "tool" else exe.endswith("-bwrap-exec")
+                        if supervisor:
+                            field = b"SigCgt:" if mode == "tool" else b"SigBlk:"
+                            mask = next(line.split()[1] for line in (task / "status").read_bytes().splitlines()
+                                        if line.startswith(field))
+                            if int(mask, 16) & (1 << (signal.SIGTERM - 1)):
+                                break
+                        time.sleep(0.0005)
+                    else:
+                        self.fail(f"supervisor did not arm SIGTERM (exit {proc.poll()})")
+                    if delay:
+                        time.sleep(delay)
+                    if action == "terminate":
+                        proc.terminate()
+                    else:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    self.assertEqual(proc.wait(timeout=5), 128 + signal.SIGTERM)
+                finally:
+                    proc.kill()
+
         with subprocess.Popen([config["real"]["hermetic"], "-c", "cat"], cwd=self.repo, env=self.env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:

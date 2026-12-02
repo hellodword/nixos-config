@@ -8,11 +8,6 @@ let
   kdeFiles = [
     ".config/kwalletrc"
     ".config/kdeglobals"
-    ".config/kwinrc"
-    ".config/kcminputrc"
-    ".config/kwinoutputconfig.json"
-    ".config/plasmashellrc"
-    ".config/plasma-org.kde.plasma.desktop-appletsrc"
   ];
 in
 {
@@ -186,8 +181,6 @@ in
         ".config/fcitx5"
         ".local/share/fcitx5"
         ".local/share/kwalletd"
-        ".config/plasma-workspace"
-        ".local/share/kscreen"
         ".config/kanshi"
         ".config/VirtualBox"
         "VirtualBox VMs"

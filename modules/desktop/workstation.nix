@@ -58,21 +58,10 @@ let
     # that lifetime even when SDDM terminates it before the desktop can log out.
     ${pkgs.systemd}/bin/systemctl --user start "site-session-watch@$$.service" || exit 1
 
-    case "''${XDG_CURRENT_DESKTOP:-}" in
-      sway)
-        unset GTK_IM_MODULE
-        export XDG_CURRENT_DESKTOP=sway:X-Sway QT_IM_MODULE=fcitx
-        ;;
-      KDE)
-        # KWin supplies the native input-method socket. Clear any module
-        # overrides left in the shared user bus by a previous Sway session.
-        unset GTK_IM_MODULE QT_IM_MODULE SDL_IM_MODULE
-        ${pkgs.systemd}/bin/systemctl --user unset-environment GTK_IM_MODULE QT_IM_MODULE SDL_IM_MODULE
-        ${lib.optionalString (config.services.dbus.implementation == "dbus") ''
-          ${pkgs.dbus}/bin/dbus-update-activation-environment GTK_IM_MODULE= QT_IM_MODULE= SDL_IM_MODULE=
-        ''}
-        ;;
-    esac
+    if [ "''${XDG_CURRENT_DESKTOP:-}" = sway ]; then
+      unset GTK_IM_MODULE
+      export XDG_CURRENT_DESKTOP=sway:X-Sway QT_IM_MODULE=fcitx
+    fi
 
     if [ -n "''${1:-}" ]; then
       eval exec "$@"
@@ -89,12 +78,8 @@ in
     ./wallpaper.nix
   ];
   options.site.desktop = {
-    enable = lib.mkEnableOption "Sway and Plasma Wayland workstation";
+    enable = lib.mkEnableOption "Sway Wayland workstation";
     sway.enable = lib.mkOption {
-      type = lib.types.bool;
-      default = true;
-    };
-    plasma.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
     };
@@ -106,20 +91,20 @@ in
         message = "Enabling site.desktop requires site.home.enable.";
       }
       {
-        assertion = cfg.sway.enable || cfg.plasma.enable;
-        message = "Enable at least one desktop session, or disable site.desktop entirely.";
+        assertion = cfg.sway.enable;
+        message = "Enabling site.desktop requires site.desktop.sway.enable.";
       }
     ];
     services.displayManager.sddm = {
       enable = true;
       wayland.enable = true;
-      settings.Theme = lib.mkIf cfg.plasma.enable {
+      settings.Theme = {
         CursorTheme = "breeze_cursors";
         CursorSize = 24;
       };
       settings.Wayland.SessionCommand = toString waylandSessionWrapper;
     };
-    services.displayManager.defaultSession = if cfg.sway.enable then "sway" else "plasma";
+    services.displayManager.defaultSession = "sway";
     programs.sway = {
       enable = cfg.sway.enable;
       package = swayPackage;
@@ -138,7 +123,6 @@ in
       wantedBy = lib.mkForce [ "site-sway.target" ];
       partOf = [ "site-sway.target" ];
     };
-    services.desktopManager.plasma6.enable = cfg.plasma.enable;
     services.dbus.enable = true;
     services.libinput.enable = true;
     services.libinput.touchpad = {
@@ -166,6 +150,10 @@ in
     systemd.packages = [
       pkgs.kdePackages.kwallet
       pkgs.kdePackages.kwallet-pam
+      # KDE installs its user unit under share. NixOS imports units from lib.
+      (pkgs.linkFarm "kwallet-pam-user-units" {
+        "lib/systemd/user" = "${pkgs.kdePackages.kwallet-pam}/share/systemd/user";
+      })
     ];
     environment.etc."xdg/kwalletrc".text = ''
       [Wallet]
@@ -191,20 +179,11 @@ in
         pkgs.xdg-desktop-portal-gtk
         pkgs.kdePackages.kwallet
       ];
-      config = {
-        sway = {
-          default = [ "gtk" ];
-          "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
-          "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
-          "org.freedesktop.impl.portal.Secret" = [ "kwallet" ];
-        };
-        KDE = {
-          default = [
-            "kde"
-            "gtk"
-          ];
-          "org.freedesktop.impl.portal.Secret" = [ "kwallet" ];
-        };
+      config.sway = {
+        default = [ "gtk" ];
+        "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
+        "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
+        "org.freedesktop.impl.portal.Secret" = [ "kwallet" ];
       };
     };
     environment.etc = {
@@ -222,24 +201,6 @@ in
         Theme=catppuccin-mocha-mauve
         DarkTheme=catppuccin-mocha-mauve
       '';
-      "xdg/kwinrc".text = ''
-        [Wayland]
-        InputMethod=${config.i18n.inputMethod.package}/share/applications/org.fcitx.Fcitx5.desktop
-      '';
-      "xdg/plasma-workspace/shutdown/site-background.sh" = lib.mkIf cfg.plasma.enable {
-        mode = "0755";
-        source = pkgs.writeShellScript "site-background-shutdown" ''
-          set -eu
-          # Plasma runs this after applications accept logout, before stopping
-          # graphical-session.target with job mode "fail". Quiesce the trigger
-          # before cancelling its outstanding oneshot start job.
-          ${pkgs.systemd}/bin/systemctl --user stop desktop-health.timer
-          ${pkgs.systemd}/bin/systemctl --user stop desktop-health.service
-          ${lib.optionalString networkRulesEnabled ''
-            ${pkgs.systemd}/bin/systemctl --user stop site-network-rules-notify.service
-          ''}
-        '';
-      };
     };
     systemd.user.tmpfiles.rules = [
       "C %h/.config/gtk-2.0/gtkrc 0600 - - - ${config.environment.etc."gtk-2.0/gtkrc".source}"
@@ -348,9 +309,9 @@ in
         wl-clipboard
         brightnessctl
         kdePackages.kwallet
+        kdePackages.kwallet-pam
         kdePackages.kwalletmanager
-        kdePackages.dolphin
-        kdePackages.okular
+        kdePackages.breeze
         kdePackages.breeze-icons
         adwaita-icon-theme
       ]
