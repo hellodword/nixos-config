@@ -1,0 +1,376 @@
+{ pkgs }:
+{
+  package,
+  name ? pkgs.lib.getName package,
+  executable ? name,
+  extraArgs ? [ ],
+  runtime ? [ ],
+  storePaths ? [ ],
+  mode ? "hermetic",
+  network ? false,
+  unsharePid ? true,
+  dieWithParent ? true,
+  audioSocket ? false,
+  usbDevices ? false,
+  roBinds ? [ ],
+  rwBinds ? [ ],
+  passEnvironment ? [ ],
+  extraEnvironment ? { },
+}:
+let
+  inherit (pkgs) lib;
+  packages = [
+    package
+    pkgs.bash
+    pkgs.coreutils
+  ]
+  ++ runtime;
+  closure = pkgs.closureInfo {
+    rootPaths = packages ++ storePaths ++ lib.optional network pkgs.cacert;
+  };
+  shell = "${pkgs.bash}/bin/bash";
+  nsswitch = pkgs.writeText "bwrap-nsswitch.conf" "passwd: files\ngroup: files\nhosts: files dns\n";
+  namespaces =
+    if unsharePid then
+      [ "--unshare-all" ] ++ lib.optional network "--share-net"
+    else
+      [
+        "--unshare-ipc"
+        "--unshare-uts"
+        "--unshare-cgroup"
+      ]
+      ++ lib.optional (!network) "--unshare-net";
+  variables = [
+    "TERM"
+    "COLORTERM"
+    "NO_COLOR"
+  ]
+  ++ passEnvironment;
+  environmentArgs = lib.concatLists (
+    lib.mapAttrsToList (key: value: [
+      "--setenv"
+      key
+      value
+    ]) extraEnvironment
+  );
+in
+assert lib.elem mode [
+  "hermetic"
+  "ro-host"
+  "rw-work"
+  "scoped"
+];
+assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
+  variables ++ builtins.attrNames extraEnvironment
+);
+pkgs.writeTextFile {
+  inherit name;
+  destination = "/bin/${name}";
+  meta.mainProgram = name;
+  executable = true;
+  text = ''
+    #!${pkgs.runtimeShell} -p
+    set -euo pipefail
+    forwarded=()
+    for key in ${lib.escapeShellArgs variables}; do
+      if [[ -v $key ]]; then forwarded+=(--setenv "$key" "''${!key}"); fi
+    done
+    export PATH=${pkgs.coreutils}/bin
+    shopt -s nullglob dotglob
+    cwd=$(pwd -P)
+    home=$(realpath -m -- "''${HOME:?}")
+    tmpdir=$(realpath -m -- "''${TMPDIR:-/tmp}")
+    xdg_runtime=""
+    if [[ ''${XDG_RUNTIME_DIR:-} == /* && /''${XDG_RUNTIME_DIR#/}/ != */../* ]]; then
+      xdg_runtime=$(realpath -ms -- "$XDG_RUNTIME_DIR")
+    fi
+    mode="${mode}"
+    args=(${lib.escapeShellArgs namespaces} --unshare-user --disable-userns --cap-drop ALL
+          --clearenv --new-session ${lib.optionalString dieWithParent "--die-with-parent"}
+          --tmpfs / --proc /proc --dev /dev --perms 01777 --tmpfs /tmp --dir /nix/store)
+    while IFS= read -r path; do
+      args+=(--ro-bind "$path" "$path")
+    done < ${closure}/store-paths
+    args+=(--symlink ${shell} /bin/sh --symlink ${shell} /bin/bash)
+
+    declare -A ro=() rw=() granted=() views=() slots=() raw_masks=() masks=() remount=()
+    protected=()
+    within() { [[ $1 == "$2" || $1 == "''${2%/}/"* ]]; }
+    working_root() {
+      case $1 in
+        /|/nix|/nix/*|/proc|/proc/*|/dev|/dev/*|/sys|/sys/*|/etc|/etc/*|/run|/run/*|\
+        /boot|/boot/*|/root|/root/*|/persist|/persist/*|/usr|/usr/*|/bin|/bin/*|\
+        /sbin|/sbin/*|/lib|/lib/*|/lib64|/lib64/*|/var|/var/lib|/var/lib/*|\
+        /var/log|/var/log/*|/var/run|/var/run/*) return 1 ;;
+      esac
+      if [[ -n $xdg_runtime ]] && within "$1" "$xdg_runtime"; then return 1; fi
+    }
+    mounted() {
+      local path=$1
+      while [[ -n $path ]]; do
+        if [[ -v rw["$path"] ]]; then [[ ''${2:-} != ro ]]; return; fi
+        if [[ -v ro["$path"] ]]; then [[ ''${2:-} != rw ]]; return; fi
+        if [[ -v masks["$path"] && -d $path && ! -L $path ]]; then return 1; fi
+        path=''${path%/*}
+      done
+      return 1
+    }
+    sensitive() {
+      local path
+      for path in "''${protected[@]}"; do
+        if within "$1" "$path"; then return 0; fi
+      done
+      return 1
+    }
+
+    ${lib.optionalString (mode != "hermetic") ''
+      protected=("$home"/{.ssh,.gnupg,.pki,.codex,.gemini,.docker,.secrets,.git-credentials,backups}
+                 "$home/.config"/{sops,Bitwarden,"Bitwarden CLI",site-files}
+                 "$home/.local/share/kwalletd" /etc/ssh /etc/shadow /etc/gshadow
+                 /etc/NetworkManager/system-connections /run/site-identity /run/secrets /persist /tmp/ssh-*)
+      if [[ -n $xdg_runtime ]]; then protected+=("$xdg_runtime"); fi
+      ${lib.optionalString (!(lib.elem "SSH_AUTH_SOCK" variables)) ''
+        if [[ ''${SSH_AUTH_SOCK:-} == /* && /''${SSH_AUTH_SOCK#/}/ != */../* ]]; then
+          protected+=("$(realpath -ms -- "$SSH_AUTH_SOCK")")
+        fi
+      ''}
+      declare -A protected_repos=()
+      protect_repo() {
+        local repo=$1
+        if [[ -v protected_repos["$repo"] ]]; then return 0; fi
+        protected_repos["$repo"]=1
+        protected+=("$repo"/{.secrets,.config,.codex,.wrangler,keys.txt,tmp/vps} "$repo"/*.key)
+      }
+      scan_dev_repos() {
+        local marker
+        for marker in "$home/dev"/.git "$home/dev"/*/.git "$home/dev"/*/*/.git \
+                      "$home/dev"/*/*/*/.git "$home/dev"/*/*/*/*/.git; do
+          if [[ -d $marker || -f $marker ]]; then protect_repo "''${marker%/.git}"; fi
+        done
+      }
+      # Linked worktrees and submodules identify their root with a .git file.
+      starts=("$cwd")
+      logical_cwd=$(realpath -ms -- "$PWD")
+      if [[ $logical_cwd != "$cwd" ]]; then starts+=("$logical_cwd"); fi
+      for repo in "''${starts[@]}"; do
+        while [[ -n $repo ]]; do
+          if [[ -d "$repo/.git" || -f "$repo/.git" ]]; then protect_repo "$repo"; fi
+          repo=''${repo%/*}
+        done
+      done
+      if [[ ( $mode == ro-host || $mode == rw-work ) && -d "$home/dev" ]]; then
+        scan_dev_repos
+      fi
+    ''}
+
+    if [[ $mode == ro-host || $mode == rw-work ]]; then
+      for path in /tmp /etc /run/current-system; do
+        if [[ -d $path ]]; then ro["$path"]=1; fi
+      done
+      if [[ -d $home ]] && working_root "$home" && ! sensitive "$home"; then ro["$home"]=1; fi
+      if [[ $mode == rw-work ]]; then
+        if [[ $home != /tmp ]]; then rw[/tmp]=1; fi
+        for path in "''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev}; do
+          if [[ -d $path && ! -L $path ]] && working_root "$path" && ! sensitive "$path"; then rw["$path"]=1; fi
+        done
+      fi
+      if working_root "$cwd" && ! within "$cwd" "$home" && ! sensitive "$PWD" && ! sensitive "$cwd"; then
+        if [[ $mode == rw-work ]]; then rw["$cwd"]=1; else ro["$cwd"]=1; fi
+      fi
+      if [[ -d $tmpdir ]] && working_root "$tmpdir" && ! sensitive "$tmpdir"; then
+        if [[ $mode == rw-work && $tmpdir != "$home" ]] && mounted "$tmpdir" rw; then
+          rw["$tmpdir"]=1
+        elif ! within "$tmpdir" /tmp && ! within "$tmpdir" "$home"; then
+          ro["$tmpdir"]=1
+        fi
+      fi
+    fi
+
+    ${lib.optionalString (mode == "scoped") ''
+      scoped_bind() {
+        local kind=$1 path=$2 prefix=''${2%%/*}
+        case $prefix in
+          \$HOME) path=$home''${path#"$prefix"} ;;
+          \$PWD) path=$cwd''${path#"$prefix"} ;;
+          \$TMPDIR) path=$tmpdir''${path#"$prefix"} ;;
+          \$XDG_RUNTIME_DIR)
+            [[ -n ''${XDG_RUNTIME_DIR:-} ]] || return 0
+            path=$XDG_RUNTIME_DIR''${path#"$prefix"} ;;
+        esac
+        if [[ $path != /* || /''${path#/}/ == */../* ]]; then
+          echo "Invalid scoped bind: $path" >&2
+          exit 1
+        fi
+        path=$(realpath -ms -- "$path")
+        if [[ $2 == \$PWD || $2 == \$TMPDIR ]]; then working_root "$path" || return 0; fi
+        if [[ $path == / ]]; then echo "A scoped bind requires a path below /" >&2; exit 1; fi
+        if [[ $kind == rw && ! -e $path && ! -L $path && -O $home ]] && within "$(realpath -m -- "$path")" "$home"; then
+          (
+            umask 077
+            # The explicit mode protects the state directory on hosts with default ACLs.
+            # shellcheck disable=SC2174
+            mkdir -p -m 0700 -- "$path"
+          )
+        fi
+        if [[ -e $path ]]; then
+          granted["$path"]=1
+          if [[ $kind == rw ]]; then rw["$path"]=1; else ro["$path"]=1; fi
+        fi
+      }
+      for path in ${lib.escapeShellArgs roBinds}; do scoped_bind ro "$path"; done
+      for path in ${lib.escapeShellArgs rwBinds}; do scoped_bind rw "$path"; done
+      if [[ -d "$home/dev" ]]; then
+        for path in "''${!ro[@]}" "''${!rw[@]}"; do
+          if within "$path" "$home/dev" || within "$home/dev" "$path"; then
+            scan_dev_repos
+            break
+          fi
+        done
+      fi
+    ''}
+
+    ${lib.optionalString audioSocket ''
+      if [[ -n $xdg_runtime ]]; then
+        for path in "$xdg_runtime/pulse" "$xdg_runtime/pipewire-0"; do
+          if [[ -e $path ]]; then ro["$path"]=1; granted["$path"]=1; fi
+        done
+        args+=(--setenv XDG_RUNTIME_DIR "$xdg_runtime")
+      fi
+    ''}
+    ${lib.optionalString usbDevices ''
+      if [[ -d /dev/bus/usb ]]; then args+=(--dev-bind /dev/bus/usb /dev/bus/usb); fi
+      for path in /sys/bus/usb /sys/devices; do
+        if [[ -d $path ]]; then ro["$path"]=1; fi
+      done
+    ''}
+
+    for path in "''${protected[@]}"; do
+      if [[ ! -v granted["$path"] && ( -e $path || -L $path ) ]] && mounted "$path"; then
+        raw_masks["$path"]=1
+      fi
+    done
+    for path in "''${!raw_masks[@]}"; do
+      anc=''${path%/*}
+      while [[ -n $anc ]]; do
+        # A closer grant restores the host view inside an otherwise empty mask.
+        if [[ -v granted["$anc"] ]]; then break; fi
+        if [[ -v raw_masks["$anc"] && -d $anc && ! -L $anc ]]; then continue 2; fi
+        anc=''${anc%/*}
+      done
+      masks["$path"]=1
+    done
+
+    # A read-only host directory needs a private mountpoint for a missing entry
+    # or a symlink. Rebuild its immediate entries on tmpfs before mounting the
+    # replacement. A writable parent keeps write-through and bwrap rejects a
+    # mount on a symlink there before starting the command.
+    prepare_slot() {
+      local cur=$1 parent
+      while [[ -n ''${cur%/*} ]]; do
+        parent=''${cur%/*}
+        if [[ -L $cur || ! -e $cur ]] && mounted "$parent" ro; then
+          views["$parent"]=1
+          slots["$cur"]=1
+        fi
+        cur=$parent
+      done
+    }
+    system_files=(/etc/passwd /etc/group /etc/nsswitch.conf
+                  ${lib.optionalString network "/etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt"})
+    for path in "''${system_files[@]}" "''${!ro[@]}" "''${!rw[@]}" "''${!masks[@]}"; do
+      prepare_slot "$path"
+    done
+
+    # Parent mounts precede descendants, including a HOME located under /tmp.
+    paths=("''${!ro[@]}" "''${!rw[@]}" "''${!views[@]}" "''${!masks[@]}")
+    if (( ''${#paths[@]} )); then
+      mapfile -d "" -t paths < <(printf '%s\0' "''${paths[@]}" | LC_ALL=C sort -zu)
+      wait "$!"
+    fi
+    mount_host_path() {
+      local path=$1 entry
+      if [[ -v ro["$path"] ]]; then args+=(--ro-bind "$path" "$path"); fi
+      if [[ -v rw["$path"] ]]; then args+=(--bind "$path" "$path"); fi
+      if [[ -v views["$path"] ]]; then
+        args+=(--tmpfs "$path")
+        remount["$path"]=1
+        for entry in "$path"/*; do
+          if [[ -v slots["$entry"] ]]; then continue; fi
+          if [[ -L $entry ]]; then
+            args+=(--symlink "$(readlink -- "$entry")" "$entry")
+          else
+            args+=(--ro-bind "$entry" "$entry")
+          fi
+        done
+      fi
+    }
+
+    # A grant inside a masked directory needs a mountpoint on the new tmpfs.
+    declare -A deferred=()
+    for path in "''${paths[@]}"; do
+      parent=$path
+      explicit=
+      while [[ -n $parent ]]; do
+        if [[ -v masks["$parent"] ]]; then
+          if [[ -n $explicit ]]; then deferred["$path"]=1; fi
+          break
+        fi
+        if [[ -v granted["$parent"] ]]; then explicit=1; fi
+        parent=''${parent%/*}
+      done
+      if [[ ! -v deferred["$path"] ]]; then mount_host_path "$path"; fi
+    done
+
+    for path in "''${paths[@]}"; do
+      if [[ -v masks["$path"] ]]; then
+        if [[ -d $path && ! -L $path ]]; then
+          args+=(--tmpfs "$path")
+          remount["$path"]=1
+        else
+          args+=(--ro-bind /dev/null "$path")
+        fi
+      elif [[ -v deferred["$path"] ]]; then
+        mount_host_path "$path"
+      fi
+    done
+
+    gid=$(id -g)
+    user=$(id -un) || user=user
+    group=$(id -gn) || group=group
+    exec 3<<<"$user:x:$UID:$gid::$home:/bin/sh"
+    exec 4<<<"$group:x:$gid:"
+    args+=(--ro-bind-data 3 /etc/passwd --ro-bind-data 4 /etc/group
+           --ro-bind ${nsswitch} /etc/nsswitch.conf --dir "$home" --dir "$cwd" --chdir "$cwd"
+           --setenv HOME "$home" --setenv PWD "$cwd" --setenv LANG C.UTF-8
+           --setenv PATH ${lib.makeBinPath packages})
+    ${lib.optionalString network ''
+      for path in /etc/resolv.conf /etc/hosts; do
+        source=$path
+        if [[ ! -e $source ]]; then source=${pkgs.writeText "bwrap-empty-network-file" ""}; fi
+        args+=(--ro-bind "$source" "$path")
+      done
+      args+=(--ro-bind ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
+             --setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt)
+    ''}
+    sandbox_tmp=/tmp
+    ${lib.optionalString (mode == "scoped") ''
+      if [[ -d $tmpdir ]] && mounted "$tmpdir" rw; then
+        sandbox_tmp=$tmpdir
+        path=$tmpdir
+        while [[ -n $path && ! -v granted["$path"] ]]; do
+          if [[ -v masks["$path"] ]]; then sandbox_tmp=/tmp; break; fi
+          path=''${path%/*}
+        done
+      fi
+    ''}
+    args+=(--setenv TMPDIR "$sandbox_tmp")
+    args+=("''${forwarded[@]}" ${lib.escapeShellArgs environmentArgs})
+    for ((i=''${#paths[@]}-1; i>=0; i--)); do
+      path=''${paths[i]}
+      if [[ -v remount["$path"] ]]; then args+=(--remount-ro "$path"); fi
+    done
+    exec ${pkgs.bubblewrap}/bin/bwrap "''${args[@]}" --remount-ro / -- ${
+      lib.escapeShellArgs ([ "${package}/bin/${executable}" ] ++ extraArgs)
+    } "$@"
+  '';
+}

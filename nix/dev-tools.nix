@@ -31,7 +31,7 @@ in
     package = inputs.infra.packages.${system}.oranc;
     network = true;
     nix = true;
-    database = true;
+    extraWritablePaths = [ "/nix/var/nix/db" ];
     runtime = [ pkgs.nix ];
     writable = [ "tmp/devtools/cache" ];
     passEnvironment = [

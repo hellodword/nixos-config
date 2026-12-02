@@ -7,14 +7,52 @@ import os
 from pathlib import Path
 import pwd
 import signal
+from string import Template
 import subprocess
 import sys
 import tempfile
 import time
 
 
-WRANGLER_CONFIGS = ("wrangler.json", "wrangler.jsonc", "wrangler.toml")
 MASKED_PROJECT_DIRS = ("tmp", ".wrangler", ".config", ".secrets", ".codex")
+
+
+def static_etc_mounts(directory, static, store):
+    # Keep intermediate store entries that a final realpath would skip. Bubblewrap
+    # binds /etc/static at its own name, so its backing directory is already visible.
+    def trace(path, references):
+        current = Path(path.anchor)
+        for part in path.parts[1:]:
+            current = current.parent if part == ".." else current / part
+            if current == static:
+                references.add(static)
+            else:
+                if current.parent == store:
+                    references.add(current)
+                if current.is_symlink():
+                    current = trace(current.parent / current.readlink(), references)
+        return current
+
+    mounts = set()
+    directories = [directory]
+    visited = set()
+    while directories:
+        directory = directories.pop()
+        resolved = directory.resolve()
+        if resolved in visited:
+            continue
+        visited.add(resolved)
+        for link in directory.rglob("*"):
+            if not link.is_symlink() or not link.exists():
+                continue
+            references = set()
+            target = trace(link, references).resolve()
+            if static in references and store in target.parents:
+                mounts.update(references)
+                mounts.add(store / target.relative_to(store).parts[0])
+                if target.is_dir():
+                    directories.append(link)
+    return mounts
 
 
 def main():
@@ -66,16 +104,31 @@ def main():
         if policy["network"]:
             args += ["--share-net"]
 
+        etc_directories = set()
+        coverage = []
+        masked = []
+        mount_start = len(args)
+
         def mount(source, destination=None, writable=False):
             source = Path(source)
             if source.exists():
-                args.extend(["--bind" if writable else "--ro-bind", str(source),
-                             str(destination or source)])
+                target = Path(destination or source)
+                args.extend(["--bind" if writable else "--ro-bind", str(source), str(target)])
+                kind = "rw" if writable else "ro"
+                # A mapped parent such as the private /tmp can lack the host cwd.
+                if source != target and cwd.is_relative_to(target) and not (source / cwd.relative_to(target)).is_dir():
+                    kind = None
+                coverage.append((target, kind, len(args), len(masked)))
+                if not policy["nix"] and source.is_relative_to("/etc") and source.is_dir():
+                    etc_directories.add(source)
 
+        # HOME or the checkout can itself be below /tmp.
+        mount(work, "/tmp", writable=True)
         if policy["nix"]:
             mount("/nix/store")
             mount("/nix/var/nix/daemon-socket")
             mount("/etc/nix")
+            mount("/etc/static")
             mount(home / ".config/nix")
         else:
             args += ["--dir", "/nix/store"]
@@ -93,31 +146,27 @@ def main():
         group.write_text(f"{grp.getgrgid(os.getgid()).gr_name}:x:{os.getgid()}:\n")
         mount(passwd, "/etc/passwd")
         mount(group, "/etc/group")
-        masked = []
+
+        def mask(path):
+            if path.is_dir() and not path.is_symlink():
+                args.extend(["--tmpfs", str(path)])
+                masked.append(str(path))
+                coverage.append((path, "mask", len(args), len(masked)))
+            elif path.exists() or path.is_symlink():
+                args.extend(["--ro-bind", "/dev/null", str(path)])
+
         writable_roots = [directory(root / name).resolve() for name in policy["writable"]]
         if policy["project"] and in_repo:
             mount(root)
             # Decrypted deployment files and local credentials need explicit grants.
-            for name in MASKED_PROJECT_DIRS:
-                target = root / name
-                if target.exists() or target.is_symlink():
-                    if target.is_dir() and not target.is_symlink():
-                        args += ["--tmpfs", str(target)]
-                        masked.append(str(target))
-                    else:
-                        args += ["--ro-bind", "/dev/null", str(target)]
-            for key_file in dict.fromkeys([root / "keys.txt", *sorted(root.glob("*.key"))]):
-                if key_file.exists() or key_file.is_symlink():
-                    if key_file.is_dir() and not key_file.is_symlink():
-                        args += ["--tmpfs", str(key_file)]
-                        masked.append(str(key_file))
-                    else:
-                        args += ["--ro-bind", "/dev/null", str(key_file)]
+            for name in (*MASKED_PROJECT_DIRS, "keys.txt"):
+                mask(root / name)
+            for key_file in sorted(root.glob("*.key")):
+                mask(key_file)
         for writable_path in writable_roots:
-            args.extend(["--bind", str(writable_path), str(writable_path)])
+            mount(writable_path, writable=True)
         mount(cache, writable=True)
         mount(logs, writable=True)
-        mount(work, "/tmp", writable=True)
 
         environment = {
             "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
@@ -130,42 +179,68 @@ def main():
             nix_cache.mkdir(parents=True, exist_ok=True)
             mount(nix_cache, cache / "nix", writable=True)
             environment["NIX_REMOTE"] = "daemon"
-        if policy["database"]:
-            # oranc opens the live SQLite database and creates temporary files beside it.
-            mount("/nix/var/nix/db", writable=True)
-        if policy["worker"]:
-            mount(directory(root / ".wrangler"), home / ".config/.wrangler", writable=True)
-            environment.update(WRANGLER_SEND_METRICS="false", WRANGLER_LOG_PATH=str(logs),
-                               WRANGLER_CACHE_DIR=str(cache), MINIFLARE_CACHE_DIR=str(cache / "miniflare"))
-            if any((cwd / name).is_file() for name in WRANGLER_CONFIGS):
-                wrangler_work = work / "wrangler-cwd"
-                wrangler_work.mkdir(mode=0o700)
-                args += ["--tmpfs", str(cwd)]
-                for entry in sorted(cwd.iterdir(), key=lambda p: p.name):
-                    if entry.name == ".wrangler":
-                        continue
-                    if entry.is_symlink():
-                        args += ["--symlink", os.readlink(entry), str(cwd / entry.name)]
-                    else:
-                        args += ["--ro-bind", str(entry), str(cwd / entry.name)]
-                args += ["--dir", str(cwd / ".wrangler"), "--bind", str(wrangler_work), str(cwd / ".wrangler")]
-                masked.append(str(cwd))
-            else:
-                args += ["--dir", str(cwd)]
-        else:
-            in_writable = any(cwd.is_relative_to(w) for w in writable_roots)
-            in_masked = any(cwd.is_relative_to(Path(m)) for m in masked)
-            if not (policy["project"] and in_repo) or (in_masked and not in_writable) or not cwd.is_relative_to(root):
-                args += ["--dir", str(cwd)]
+        locations = dict(PROJECT=root, HOME=home, CWD=cwd, CACHE=cache, LOGS=logs)
 
+        def expand(value):
+            return Template(value).substitute(locations)
+
+        for paths, writable in ((policy["roPaths"], False), (policy["extraWritablePaths"] + policy["rwPaths"], True)):
+            for spec in paths:
+                if isinstance(spec, str):
+                    spec = {"source": spec}
+                source = Path(expand(spec["source"]))
+                if spec.get("create"):
+                    directory(source)
+                mount(source, expand(spec.get("target", spec["source"])), writable=writable)
+
+        for name in policy["maskedRelPaths"]:
+            mask(root / name)
+
+        cwd_state, view_at, remount_at = next(
+            ((kind, end, count) for target, kind, end, count in reversed(coverage) if cwd.is_relative_to(target)),
+            (None, mount_start, 0),
+        )
+        subdirs = policy["roCwdWritableSubdirs"]
+        markers = policy["roCwdMarkers"]
+        if cwd_state != "mask" and subdirs and (not markers or any((cwd / name).is_file() for name in markers)):
+            # Insert the cwd view above its covering mount so later child masks and binds survive.
+            args, later_mounts = args[:view_at], args[view_at:]
+            args += ["--tmpfs", str(cwd)]
+            for entry in sorted(cwd.iterdir()):
+                if entry.name in subdirs:
+                    continue
+                if entry.is_symlink():
+                    args += ["--symlink", os.readlink(entry), str(entry)]
+                else:
+                    mount(entry)
+            for name in subdirs:
+                state = directory(work / "cwd" / name)
+                mount(state, cwd / name, writable=True)
+            args.extend(later_mounts)
+            masked.insert(remount_at, str(cwd))
+        elif cwd_state in (None, "mask"):
+            args += ["--dir", str(cwd)]
+
+        agent = os.environ.get("SSH_AUTH_SOCK")
+        if policy["forwardSshAgent"] and agent and Path(agent).is_absolute() and Path(agent).is_socket():
+            mount(agent)
+            environment["SSH_AUTH_SOCK"] = agent
+        static = Path("/etc/static")
+        if etc_directories and static.is_dir():
+            dependencies = set()
+            for source in etc_directories:
+                dependencies.update(static_etc_mounts(source, static, Path("/nix/store")))
+            for path in sorted(dependencies):
+                mount(path)
         variables = ["TERM", "COLORTERM", "NO_COLOR", "CI"] + policy["passEnvironment"]
         if policy["network"]:
             variables += ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY",
                           "http_proxy", "https_proxy", "all_proxy", "no_proxy"]
         environment.update({key: os.environ[key] for key in variables if key in os.environ})
+        environment.update({key: expand(value) for key, value in policy["extraEnvironment"].items()})
         for key, value in environment.items():
             args += ["--setenv", key, value]
-        for path in masked:
+        for path in reversed(masked):
             args += ["--remount-ro", path]
         info_read, info_write = os.pipe()
         args += ["--chdir", str(cwd), "--remount-ro", "/", "--as-pid-1", "--info-fd", str(info_write),

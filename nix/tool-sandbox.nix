@@ -8,9 +8,18 @@
   project ? true,
   writable ? [ ],
   nix ? false,
-  worker ? false,
-  database ? false,
+  extraWritablePaths ? [ ],
+  # Immediate children of the read-only cwd receive per-invocation storage.
+  roCwdWritableSubdirs ? [ ],
+  roCwdMarkers ? [ ],
+  # Bind paths and environment values can use $PROJECT, $CWD, $HOME, $CACHE and $LOGS.
+  # A mapped bind has a source, target and optional project-directory creation.
+  roPaths ? [ ],
+  rwPaths ? [ ],
+  maskedRelPaths ? [ ],
+  forwardSshAgent ? false,
   passEnvironment ? [ ],
+  extraEnvironment ? { },
 }:
 let
   runtimePackages = [
@@ -30,9 +39,15 @@ let
         project
         writable
         nix
-        worker
-        database
+        extraWritablePaths
+        roCwdWritableSubdirs
+        roCwdMarkers
+        roPaths
+        rwPaths
+        maskedRelPaths
+        forwardSshAgent
         passEnvironment
+        extraEnvironment
         ;
       command = "${package}/bin/${executable}";
       path = pkgs.lib.makeBinPath runtimePackages;
@@ -47,6 +62,21 @@ let
     }
   );
 in
+assert pkgs.lib.all (
+  name:
+  !pkgs.lib.elem name [
+    ""
+    "."
+    ".."
+  ]
+  && !(pkgs.lib.hasInfix "/" name)
+) roCwdWritableSubdirs;
+assert pkgs.lib.all (
+  path:
+  path != ""
+  && !(pkgs.lib.hasPrefix "/" path)
+  && !(pkgs.lib.elem ".." (pkgs.lib.splitString "/" path))
+) maskedRelPaths;
 pkgs.writeShellScriptBin name ''
   exec ${pkgs.python3}/bin/python3 ${../scripts/devtools/sandbox.py} ${policy} "$@"
 ''

@@ -59,6 +59,164 @@ let
 in
 rec {
   lint = import ./lint.nix { inherit pkgs; };
+  sandbox =
+    let
+      fixture = pkgs.runCommand "sandbox-probe-1" { } ''
+        mkdir -p "$out"/{bin,libexec,share/applications,etc/xdg/autostart,share/dbus-1/services}
+        for path in bin/sandbox-probe bin/optional bin/wrangler libexec/kdeconnectd; do
+          ln -s ${pkgs.bash}/bin/bash "$out/$path"
+        done
+        cat > "$out/share/applications/probe.desktop" <<EOF
+        [Desktop Entry]
+        Exec="$out/bin/sandbox-probe" --open %U
+        TryExec=optional
+        [Desktop Action External]
+        Exec=/other/bin/sandbox-probe %F
+        EOF
+        cat > "$out/etc/xdg/autostart/probe.desktop" <<EOF
+        [Desktop Entry]
+        Exec=kdeconnectd --autostart
+        TryExec=$out/libexec/kdeconnectd
+        EOF
+        cat > "$out/share/dbus-1/services/probe.service" <<EOF
+        [D-BUS Service]
+        Name=org.example.Probe
+        Exec="$out/libexec/kdeconnectd" --dbus
+        EOF
+      '';
+      recorder = pkgs.writeShellScriptBin "bwrap" ''
+        printf '%s\0' "$$" "$@"
+        while (( $# )); do
+          if [[ $1 == -- ]]; then break; fi
+          if [[ $1 == --ro-bind-data ]]; then
+            IFS= read -r line <&"$2"
+            printf '%s\0' "$line"
+          fi
+          shift
+        done
+      '';
+      recordedPkgs = pkgs // {
+        bubblewrap = recorder;
+      };
+      storeFile = pkgs.writeText "sandbox-store-input" "fixture data\n";
+      modes = {
+        hermetic = { };
+        ro-host = {
+          network = true;
+        };
+        rw-work = { };
+        scoped = {
+          roBinds = [
+            "$HOME/input"
+            "$HOME/.ssh/config"
+            "$HOME/.gnupg"
+            "$HOME/absent"
+            "$PWD"
+            "$PWD/.secrets/granted"
+          ];
+          rwBinds = [
+            "$HOME/state with spaces"
+            "$TMPDIR"
+          ];
+          audioSocket = true;
+          usbDevices = true;
+          passEnvironment = [ "SSH_AUTH_SOCK" ];
+          extraEnvironment.FIXED_VALUE = "declared $value";
+        };
+        scoped-ro-cwd = {
+          mode = "scoped";
+          roBinds = [ "$PWD" ];
+        };
+        host-pid = {
+          mode = "hermetic";
+          name = "pid-probe";
+          executable = "sandbox-probe";
+          unsharePid = false;
+          dieWithParent = false;
+        };
+        host-pid-network = {
+          mode = "hermetic";
+          unsharePid = false;
+          network = true;
+          passEnvironment = [ "BW_SESSION" ];
+        };
+      };
+      wrappers =
+        packages:
+        pkgs.lib.mapAttrs (
+          key: opts:
+          let
+            wrapper = import ./bwrap.nix { pkgs = packages; } (
+              {
+                package = fixture;
+                runtime = [ pkgs.hello ];
+                storePaths = [ storeFile ];
+                extraArgs = [
+                  "--noprofile"
+                  "--norc"
+                ];
+                mode = key;
+              }
+              // opts
+            );
+          in
+          "${wrapper}/bin/${opts.name or "sandbox-probe"}"
+        ) modes;
+      profile = pkgs.writeText "sandbox-probe.profile" "quiet\n";
+      firejail =
+        privateEtc:
+        import ./firejail.nix { inherit pkgs; } {
+          package = fixture;
+          inherit profile privateEtc;
+          binaries = [ "sandbox-probe" ];
+          optionalBinaries = [
+            "optional"
+            "missing"
+          ];
+          libexecBinaries = [ "kdeconnectd" ];
+          arguments = [ "two words" ];
+        };
+      contract = pkgs.writeText "sandbox-contract.json" (
+        builtins.toJSON {
+          inherit fixture profile storeFile;
+          sandboxSource = ../scripts/devtools/sandbox.py;
+          runtime = pkgs.hello;
+          bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+          realpath = "${pkgs.coreutils}/bin/realpath";
+          real = wrappers pkgs;
+          recorded = wrappers recordedPkgs;
+          privateEtc = firejail true;
+          hostEtc = firejail false;
+          wrangler = import ./wrangler.nix {
+            pkgs = recordedPkgs // {
+              wrangler = fixture;
+            };
+          };
+          tool = import ./tool-sandbox.nix { pkgs = recordedPkgs; } {
+            package = fixture;
+            extraWritablePaths = [ "$HOME/Downloads" ];
+            roPaths = [ "$HOME/input" ];
+            maskedRelPaths = [ "private" ];
+            roCwdWritableSubdirs = [ "state" ];
+            roCwdMarkers = [ "probe.toml" ];
+            forwardSshAgent = true;
+          };
+        }
+      );
+    in
+    pkgs.runCommand "sandbox-contracts"
+      {
+        nativeBuildInputs = [
+          pkgs.python3
+          pkgs.gitMinimal
+          pkgs.util-linux
+          pkgs.bash
+        ];
+      }
+      ''
+        python3 ${../tests/integration/bwrap_sandbox.py} ${contract}
+        touch "$out"
+      '';
   inherit (import ./vps-checks.nix { inherit inputs; }) vps vm-vps;
   backup =
     pythonCheck "backup-behavior"

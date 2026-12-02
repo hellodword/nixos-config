@@ -1,0 +1,502 @@
+"""Exercise the generated sandbox entry points with an isolated home and checkout."""
+
+import json
+import os
+from pathlib import Path
+import runpy
+import select
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+def invoke(command, **kwargs):
+    return subprocess.run(command, check=True, stdout=subprocess.PIPE, **kwargs).stdout
+
+
+class Arguments:
+    """Decode the mount and environment operations before bwrap's command separator."""
+
+    def __init__(self, argv):
+        boundary = argv.index("--")
+        self.command = argv[boundary + 1:]
+        self.options = []
+        values = iter(argv[:boundary])
+        pairs = {"--bind", "--ro-bind", "--dev-bind", "--symlink", "--setenv", "--ro-bind-data"}
+        single = {"--cap-drop", "--tmpfs", "--proc", "--dev", "--dir", "--perms",
+                  "--remount-ro", "--chdir", "--info-fd"}
+        for flag in values:
+            count = 2 if flag in pairs else int(flag in single)
+            self.options.append((flag, *(next(values) for _ in range(count))))
+        self.env = dict(op[1:] for op in self.options if op[0] == "--setenv")
+
+    def index(self, *option):
+        return self.options.index(tuple(map(str, option)))
+
+
+class Sandbox(unittest.TestCase):
+    def setUp(self):
+        # Nix builders can put TMPDIR under /nix/var, a restricted working root.
+        root = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="sandbox-test-"))).resolve()
+        self.home = root / "home"
+        self.repo = self.home / "dev/project with spaces"
+        self.tmp = self.home / "Downloads/temporary"
+        self.runtime = root / "runtime"
+        for path in (self.tmp, self.repo / "nested", self.home / ".ssh", self.home / "backups",
+                     self.repo / ".secrets", self.repo / "tmp/vps", self.repo / "private", self.runtime / "pulse"):
+            path.mkdir(mode=0o700, parents=True)
+        invoke(["git", "init", "--quiet", self.repo])
+        for path in (self.home / "input", self.home / ".ssh/config", self.repo / "ordinary",
+                     self.home / "backups/data", self.repo / ".secrets/data", self.repo / ".secrets/granted",
+                     self.repo / "tmp/vps/data",
+                     self.repo / "keys.txt", self.repo / "project.key"):
+            path.write_text("fixture\n")
+        (self.home / ".git-credentials").symlink_to("input")
+        (self.home / ".pki").symlink_to("absent-target")
+        (self.home / ".gemini").symlink_to("backups")
+        self.agent = self.runtime / "agent"
+        for path in (self.agent, self.runtime / "pipewire-0"):
+            sock = self.enterContext(socket.socket(socket.AF_UNIX))
+            sock.bind(str(path))
+        self.env = {
+            "HOME": str(self.home), "TMPDIR": str(self.tmp), "XDG_RUNTIME_DIR": str(self.runtime),
+            "SSH_AUTH_SOCK": str(self.agent), "BW_SESSION": "synthetic-session",
+            "TERM": "xterm", "COLORTERM": "truecolor", "NO_COLOR": "",
+            "PATH": os.environ["PATH"],
+        }
+
+    def record(self, command, *args, cwd=None):
+        with subprocess.Popen([command, *args], cwd=cwd or self.repo, env=self.env, stdout=subprocess.PIPE) as proc:
+            data, _ = proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 0)
+        pid, *argv = data.decode().removesuffix("\0").split("\0")
+        return proc.pid, int(pid), argv
+
+    def wrapper(self, mode, cwd=None):
+        production = Path(config["real"][mode]).read_text()
+        self.assertIn(f'exec {config["bwrap"]} "', production)
+        pid, recorded_pid, argv = self.record(config["recorded"][mode], "-c", "echo two words", "", cwd=cwd)
+        self.assertEqual(pid, recorded_pid)
+        passwd, group = argv[-2:]
+        self.assertEqual(passwd.split(":")[2:], [str(os.getuid()), str(os.getgid()), "", str(self.home), "/bin/sh"])
+        self.assertEqual(group.split(":")[2:], [str(os.getgid()), ""])
+        args = Arguments(argv[:-2])
+        self.assertEqual(args.command, [f'{config["fixture"]}/bin/sandbox-probe',
+                                        "--noprofile", "--norc", "-c", "echo two words", ""])
+        self.assertEqual(args.options[-1], ("--remount-ro", "/"))
+        for option in (("--unshare-user",), ("--disable-userns",), ("--cap-drop", "ALL"),
+                       ("--new-session",), ("--clearenv",), ("--tmpfs", "/"),
+                       ("--proc", "/proc"), ("--dev", "/dev"),
+                       ("--ro-bind-data", "3", "/etc/passwd"), ("--ro-bind-data", "4", "/etc/group")):
+            self.assertIn(option, args.options)
+        for path in (config["fixture"], config["runtime"], config["storeFile"]):
+            args.index("--ro-bind", path, path)
+        self.assertNotIn(("--ro-bind", "/nix/store", "/nix/store"), args.options)
+        for key, value in dict(TERM="xterm", COLORTERM="truecolor", NO_COLOR="", LANG="C.UTF-8",
+                               HOME=str(self.home), PWD=str(cwd or self.repo)).items():
+            self.assertEqual(args.env[key], value)
+        self.assertEqual(args.env.get("BW_SESSION"), "synthetic-session" if mode == "host-pid-network" else None)
+        self.assertEqual(args.env.get("SSH_AUTH_SOCK"), str(self.agent) if mode == "scoped" else None)
+        self.assertLess(args.index("--clearenv"), min(i for i, op in enumerate(args.options) if op[0] == "--setenv"))
+        return args
+
+    def test_hermetic_and_namespaces(self):
+        for mode in ("hermetic", "host-pid", "host-pid-network"):
+            with self.subTest(mode=mode):
+                args = self.wrapper(mode)
+                self.assertEqual(("--die-with-parent",) in args.options, mode != "host-pid")
+                self.assertEqual(("--unshare-all",) in args.options, mode == "hermetic")
+                if mode.startswith("host-pid"):
+                    for flag in ("--unshare-ipc", "--unshare-uts", "--unshare-cgroup"):
+                        args.index(flag)
+                    self.assertNotIn(("--unshare-pid",), args.options)
+                self.assertEqual(("--unshare-net",) in args.options, mode == "host-pid")
+                self.assertNotIn(("--share-net",), args.options)
+                self.assertEqual(args.env["TMPDIR"], "/tmp")
+                self.assertEqual("SSL_CERT_FILE" in args.env, mode == "host-pid-network")
+                for flag, *values in args.options:
+                    if flag in ("--ro-bind", "--bind", "--dev-bind"):
+                        self.assertFalse(Path(values[0]).is_relative_to(self.home))
+                        self.assertNotIn(values[0], ("/", "/tmp", "/etc", "/run/current-system"))
+
+    def assert_directory_mask(self, args, path, parent):
+        mask = args.index("--tmpfs", path)
+        self.assertLess(parent, mask)
+        self.assertLess(mask, args.index("--remount-ro", path))
+
+    def test_host_mounts(self):
+        for mode, cwd in (("ro-host", self.home), ("rw-work", self.home / "Downloads")):
+            with self.subTest(mode=mode, cwd=cwd):
+                args = self.wrapper(mode, cwd=cwd)
+                base = args.index("--ro-bind", self.home, self.home)
+                work = base
+                self.assertNotIn(("--bind", str(self.home), str(self.home)), args.options)
+                for path in ("/etc", "/tmp"):
+                    args.index("--ro-bind", path, path)
+                if mode == "rw-work":
+                    for path in ("/tmp", self.home / "Downloads", self.tmp):
+                        args.index("--bind", path, path)
+                    work = args.index("--bind", self.home / "dev", self.home / "dev")
+                else:
+                    self.assertFalse(any(op[0] == "--bind" for op in args.options))
+                    args.index("--share-net")
+                    for path in ("/etc/hosts", "/etc/resolv.conf"):
+                        source = [op[1] for op in args.options if op[0] == "--ro-bind" and op[2] == path][-1]
+                        if Path(path).exists():
+                            self.assertEqual(source, path)
+                        else:
+                            self.assertEqual(Path(source).read_bytes(), b"")
+                    self.assertEqual(args.env["SSL_CERT_FILE"], "/etc/ssl/certs/ca-certificates.crt")
+                for path in (self.home / ".ssh", self.home / "backups"):
+                    self.assert_directory_mask(args, path, base)
+                for path in (self.repo / ".secrets", self.repo / "tmp/vps"):
+                    self.assert_directory_mask(args, path, work)
+                for path in (self.repo / "keys.txt", self.repo / "project.key", self.home / ".pki", self.home / ".gemini",
+                             self.home / ".git-credentials"):
+                    self.assertLess(work, args.index("--ro-bind", "/dev/null", path))
+                self.assertLess(args.index("--tmpfs", self.home), args.index("--ro-bind", "/dev/null", self.home / ".pki"))
+                self.assertLess(args.index("--ro-bind", "/dev/null", self.home / ".pki"), args.index("--remount-ro", self.home))
+                self.assertLess(args.index("--remount-ro", self.repo / ".secrets"), args.index("--remount-ro", self.home))
+                for path in (self.home / ".gnupg", self.home / ".codex", self.home / ".secrets"):
+                    self.assertNotIn(("--tmpfs", str(path)), args.options)
+                    self.assertNotIn(("--ro-bind", "/dev/null", str(path)), args.options)
+
+    def test_restricted_working_directories(self):
+        (self.home / ".config").mkdir()
+        (self.home / ".local").mkdir()
+        for cwd in (self.home, self.home / ".config", self.home / ".local", self.home / ".ssh",
+                    self.repo / ".secrets", self.repo / "tmp/vps"):
+            with self.subTest(cwd=cwd):
+                self.env["TMPDIR"] = str(cwd)
+                args = self.wrapper("rw-work", cwd=cwd)
+                self.assertNotIn(("--bind", str(cwd), str(cwd)), args.options)
+        cwd = self.repo / "nested"
+        args = self.wrapper("rw-work", cwd=cwd)
+        self.assertNotIn(("--bind", str(cwd), str(cwd)), args.options)
+        self.assertLess(args.index("--bind", self.home / "dev", self.home / "dev"),
+                        args.index("--tmpfs", self.repo / "tmp/vps"))
+        outside = self.home / "backups"
+        self.env["TMPDIR"] = str(outside)
+        args = self.wrapper("rw-work")
+        self.assertNotIn(("--bind", str(outside), str(outside)), args.options)
+
+    def test_external_working_directory_and_runtime_tmpdir(self):
+        external = self.runtime.parent / "external-work"
+        external.mkdir()
+        self.env["TMPDIR"] = str(self.runtime)
+        for mode, flag in (("ro-host", "--ro-bind"), ("rw-work", "--bind")):
+            with self.subTest(mode=mode):
+                args = self.wrapper(mode, cwd=external)
+                args.index(flag, external, external)
+                self.assert_directory_mask(args, self.runtime, args.index(flag, "/tmp", "/tmp"))
+                for bind in ("--ro-bind", "--bind"):
+                    self.assertNotIn((bind, str(self.runtime), str(self.runtime)), args.options)
+
+    def test_ssh_socket_masks(self):
+        ssh = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ssh-")))
+        del self.env["XDG_RUNTIME_DIR"]
+        self.env["TMPDIR"] = "/tmp"
+        for mode, flag in (("ro-host", "--ro-bind"), ("scoped", "--bind")):
+            with self.subTest(mode=mode):
+                args = self.wrapper(mode)
+                self.assert_directory_mask(args, ssh, args.index(flag, "/tmp", "/tmp"))
+                self.assertEqual(("--ro-bind", "/dev/null", str(self.agent)) in args.options, mode == "ro-host")
+
+    def test_audio_inside_masked_runtime(self):
+        self.env["TMPDIR"] = "/tmp"
+        args = self.wrapper("scoped")
+        self.assert_directory_mask(args, self.runtime, args.index("--bind", "/tmp", "/tmp"))
+        binds = [op for op in args.options if op[0] in ("--bind", "--ro-bind", "--dev-bind")
+                 and Path(op[2]).is_relative_to(self.runtime)]
+        self.assertCountEqual(binds, [("--ro-bind", str(path), str(path))
+                                      for path in (self.runtime / "pulse", self.runtime / "pipewire-0")])
+        for op in binds:
+            self.assertLess(args.index("--tmpfs", self.runtime), args.index(*op))
+            self.assertLess(args.index(*op), args.index("--remount-ro", self.runtime))
+
+    def test_nested_masks(self):
+        repo = self.home / ".codex"
+        (repo / ".secrets").mkdir(parents=True)
+        (repo / ".git").write_text(f"gitdir: {self.repo / '.git'}\n")
+        key = repo / "link.key"
+        key.symlink_to("keys.txt")
+        args = self.wrapper("ro-host", cwd=repo)
+        self.assert_directory_mask(args, repo, args.index("--ro-bind", self.home, self.home))
+        self.assertEqual(args.options.count(("--tmpfs", str(repo))), 1)
+        self.assertNotIn(("--tmpfs", str(repo / ".secrets")), args.options)
+        self.assertNotIn(("--remount-ro", str(repo / ".secrets")), args.options)
+        self.assertNotIn(("--ro-bind", "/dev/null", str(key)), args.options)
+
+    def test_repository_symlink_mountpoint(self):
+        key = self.repo / "link.key"
+        key.symlink_to("ordinary")
+        args = self.wrapper("ro-host")
+        self.assert_directory_mask(args, self.repo, args.index("--ro-bind", self.home, self.home))
+        self.assertLess(args.index("--tmpfs", self.repo), args.index("--ro-bind", "/dev/null", key))
+        args = self.wrapper("rw-work")
+        self.assertLess(args.index("--bind", self.home / "dev", self.home / "dev"),
+                        args.index("--ro-bind", "/dev/null", key))
+        self.assertNotIn(("--tmpfs", str(self.repo)), args.options)
+
+    def test_mask_inside_a_scoped_grant(self):
+        outer = self.home / ".codex"
+        checkout = outer / "checkout"
+        inner = checkout / ".secrets"
+        inner.mkdir(parents=True)
+        (checkout / ".git").mkdir()
+        granted = inner / "granted"
+        granted.symlink_to(self.home / "input")
+        self.env["TMPDIR"] = str(self.home)
+        args = self.wrapper("scoped", cwd=checkout)
+        home_bind = args.index("--bind", self.home, self.home)
+        for path in (outer, self.repo / ".secrets", self.repo / "tmp/vps"):
+            self.assert_directory_mask(args, path, home_bind)
+        for path in (self.repo / "keys.txt", self.repo / "project.key"):
+            self.assertLess(home_bind, args.index("--ro-bind", "/dev/null", path))
+        mount = args.index("--ro-bind", checkout, checkout)
+        self.assertLess(args.index("--tmpfs", outer), mount)
+        self.assert_directory_mask(args, inner, mount)
+        self.assertEqual(args.options.count(("--tmpfs", str(inner))), 1)
+        self.assertLess(args.index("--tmpfs", inner), args.index("--ro-bind", granted, granted))
+        self.assertLess(args.index("--remount-ro", inner), args.index("--remount-ro", outer))
+
+    def test_scoped(self):
+        (self.home / ".gnupg").mkdir()
+        self.env["XDG_RUNTIME_DIR"] = f"{self.runtime}//./"
+        args = self.wrapper("scoped")
+        work = args.index("--ro-bind", self.repo, self.repo)
+        self.assert_directory_mask(args, self.repo / ".secrets", work)
+        for path in (self.home / "input", self.home / ".ssh/config", self.runtime / "pulse",
+                     self.runtime / "pipewire-0", self.repo):
+            args.index("--ro-bind", path, path)
+        state = self.home / "state with spaces"
+        self.assertEqual(state.stat().st_mode & 0o777, 0o700)
+        args.index("--bind", state, state)
+        args.index("--bind", self.tmp, self.tmp)
+        for path, flag in (("/dev/bus/usb", "--dev-bind"), ("/sys/bus/usb", "--ro-bind"), ("/sys/devices", "--ro-bind")):
+            self.assertEqual((flag, path, path) in args.options, Path(path).is_dir())
+        for path in (self.home, self.home / ".ssh", self.home / "absent", Path("/tmp")):
+            self.assertNotIn(("--ro-bind", str(path), str(path)), args.options)
+        args.index("--ro-bind", self.home / ".gnupg", self.home / ".gnupg")
+        self.assertNotIn(("--tmpfs", str(self.home / ".gnupg")), args.options)
+        granted = str(self.repo / ".secrets/granted")
+        self.assertIn(("--ro-bind", granted, granted), args.options[args.index("--tmpfs", self.repo / ".secrets") + 1:])
+        self.assertEqual(args.env["TMPDIR"], str(self.tmp))
+        self.assertEqual(args.env["XDG_RUNTIME_DIR"], str(self.runtime))
+        self.assertEqual(args.env["FIXED_VALUE"], "declared $value")
+
+    def test_restricted_scoped_working_roots(self):
+        for path in (self.runtime, Path("/etc"), Path("/persist")):
+            with self.subTest(path=path):
+                self.env["TMPDIR"] = str(path)
+                args = self.wrapper("scoped", cwd=path if path.is_dir() else self.repo)
+                for flag in ("--ro-bind", "--bind"):
+                    self.assertNotIn((flag, str(path), str(path)), args.options)
+                self.assertEqual(args.env["TMPDIR"], "/tmp")
+
+    def test_scoped_read_only_tmpdir(self):
+        self.env["TMPDIR"] = str(self.repo / "nested")
+        args = self.wrapper("scoped-ro-cwd")
+        args.index("--ro-bind", self.repo, self.repo)
+        args.index("--tmpfs", "/tmp")
+        self.assertEqual(args.env["TMPDIR"], "/tmp")
+
+    def test_invalid_audio_runtime(self):
+        for runtime in (os.path.relpath(self.runtime, self.repo), f"{self.runtime}/../runtime"):
+            with self.subTest(runtime=runtime):
+                self.env["XDG_RUNTIME_DIR"] = runtime
+                args = self.wrapper("scoped")
+                self.assertNotIn("XDG_RUNTIME_DIR", args.env)
+                self.assertFalse(any(op[0] == "--ro-bind" and Path(op[1]).name in {"pulse", "pipewire-0"}
+                                     for op in args.options))
+
+    def test_tool_policies(self):
+        wrangler = f'{config["wrangler"]}/bin/wrangler'
+        _, _, argv = self.record(wrangler, "--help")
+        plain = Arguments(argv)
+        plain.index("--dir", self.repo)
+        self.assertNotIn(("--ro-bind", str(self.repo / "ordinary"), str(self.repo / "ordinary")), plain.options)
+        for marker in ("wrangler.json", "wrangler.jsonc", "wrangler.toml"):
+            marker = self.repo / marker
+            marker.touch()
+            _, _, argv = self.record(wrangler, "deploy")
+            args = Arguments(argv)
+            start = args.index("--tmpfs", self.repo)
+            self.assert_directory_mask(args, self.repo, -1)
+            self.assertLess(start, args.index("--ro-bind", self.repo / "ordinary", self.repo / "ordinary"))
+            args.index("--bind", self.repo / ".wrangler", self.home / ".config/.wrangler")
+            self.assertTrue(any(op[0] == "--bind" and op[2] == str(self.repo / ".wrangler") for op in args.options))
+            self.assertEqual(args.env["WRANGLER_SEND_METRICS"], "false")
+            cache = self.repo / "tmp/.cache/nixos-config-tools/wrangler"
+            self.assertEqual(args.env["WRANGLER_CACHE_DIR"], str(cache / "cache"))
+            self.assertEqual(args.env["WRANGLER_LOG_PATH"], str(cache / "logs"))
+            self.assertEqual(args.env["MINIFLARE_CACHE_DIR"], str(cache / "cache/miniflare"))
+            self.assertNotIn("SSH_AUTH_SOCK", args.env)
+            marker.unlink()
+        tool = f'{config["tool"]}/bin/sandbox-probe'
+        (self.repo / "probe.toml").touch()
+        _, _, argv = self.record(tool)
+        args = Arguments(argv)
+        args.index("--ro-bind", self.home / "input", self.home / "input")
+        args.index("--bind", self.home / "Downloads", self.home / "Downloads")
+        private = self.repo / "private"
+        self.assertLess(args.index("--ro-bind", self.repo, self.repo), args.index("--tmpfs", self.repo))
+        self.assert_directory_mask(args, private, args.index("--tmpfs", self.repo))
+        self.assertLess(args.index("--remount-ro", private), args.index("--remount-ro", self.repo))
+        args.index("--ro-bind", self.agent, self.agent)
+        self.assertEqual(args.env["SSH_AUTH_SOCK"], str(self.agent))
+
+        for parent, cwd in ((private, private / "sub"), (self.repo / "tmp", self.repo / "tmp/vps/subscriptions/sub")):
+            with self.subTest(cwd=cwd):
+                cwd.mkdir(parents=True)
+                (cwd / "probe.toml").touch()
+                _, _, argv = self.record(tool, cwd=cwd)
+                args = Arguments(argv)
+                empty = args.index("--dir", cwd)
+                self.assertLess(args.index("--tmpfs", parent), empty)
+                self.assertLess(empty, args.index("--remount-ro", parent))
+                self.assertLess(args.index("--remount-ro", private), args.index("--remount-ro", self.repo / "tmp"))
+                self.assertNotIn(("--tmpfs", str(cwd)), args.options)
+
+    def test_static_etc_dependencies(self):
+        static_etc_mounts = runpy.run_path(config["sandboxSource"])["static_etc_mounts"]
+        etc = self.runtime.parent / "etc"
+        ssh, static = etc / "ssh", etc / "static"
+        store = self.runtime.parent / "nix/store"
+        tree, package, config_files = store / "system-etc/etc", store / "package", store / "config-files"
+        for path in (ssh, tree / "ssh", package / "defaults", config_files):
+            path.mkdir(parents=True)
+        static.symlink_to(tree)
+        (config_files / "client.conf").touch()
+        (package / "defaults/client.conf").symlink_to(config_files / "client.conf")
+        (tree / "ssh/client.d").symlink_to(package / "defaults")
+        (ssh / "client.d").symlink_to("../static/ssh/client.d")
+        unrelated = store / "unrelated"
+        unrelated.touch()
+        (ssh / "other").symlink_to(unrelated)
+        (ssh / "dangling").symlink_to(static / "absent")
+        self.assertEqual(static_etc_mounts(ssh, static, store), {static, package, config_files})
+        (ssh / "client.d").unlink()
+        self.assertEqual(static_etc_mounts(ssh, static, store), set())
+
+    def test_firejail(self):
+        original = Path(config["fixture"])
+        for private, key in ((True, "privateEtc"), (False, "hostEtc")):
+            output = Path(config[key])
+            self.assertIn(f'--profile={config["profile"]} ', (output / "bin/sandbox-probe").read_text())
+            descriptors = {
+                "share/applications/probe.desktop": [f'Exec="{output}/bin/sandbox-probe" --open %U',
+                                                      f"TryExec={output}/bin/optional", "Exec=/other/bin/sandbox-probe %F"],
+                "etc/xdg/autostart/probe.desktop": [f"Exec={output}/libexec/kdeconnectd --autostart",
+                                                    f"TryExec={output}/libexec/kdeconnectd"],
+                "share/dbus-1/services/probe.service": [f'Exec="{output}/libexec/kdeconnectd" --dbus'],
+            }
+            for path, expected in descriptors.items():
+                self.assertFalse((output / path).is_symlink())
+                for line in expected:
+                    self.assertIn(line, (output / path).read_text().splitlines())
+                self.assertNotIn(str(output), (original / path).read_text())
+            self.assertFalse((output / "bin/missing").exists())
+            # Capture the host launcher and provide a deterministic /etc/localtime lookup.
+            driver = f'''
+function {config["realpath"]} {{
+  if [[ $* == "-e /etc/localtime" ]]; then echo /fixture/zoneinfo/Asia/Tokyo
+  else command {config["realpath"]} "$@"; fi
+}}
+function exec {{ printf '%s\\0' "$@"; }}
+source "$@"
+'''
+            for target in ("bin/sandbox-probe", "bin/optional", "libexec/kdeconnectd"):
+                for tz in (None, "UTC"):
+                    env = self.env if tz is None else self.env | {"TZ": tz, "TZDIR": str(self.runtime)}
+                    argv = invoke(["bash", "-c", driver, "probe", output / target, "runtime arg"], env=env)
+                    expected = ["/run/wrappers/bin/firejail", "--quiet",
+                                f'--env=TZDIR={self.runtime if tz else "/fixture/zoneinfo"}']
+                    if tz or private:
+                        expected.append(f'--env=TZ={tz or "Asia/Tokyo"}')
+                    expected += [f'--profile={config["profile"]}', "--", str(original / target), "two words", "runtime arg"]
+                    self.assertEqual(argv.decode().removesuffix("\0").split("\0"), expected)
+
+    def test_live_namespaces(self):
+        probe = subprocess.run(["unshare", "--user", "true"], capture_output=True, text=True)
+        if probe.returncode:
+            self.skipTest(probe.stderr.strip())
+        common = '''
+set -eu
+test "$LANG" = C.UTF-8
+test -z "${BW_SESSION+x}"
+test -r /etc/nsswitch.conf
+test -x /bin/sh && test -x /bin/bash
+test "$(id -u)" = "$(cut -d: -f3 /etc/passwd)"
+test "$(id -g)" = "$(cut -d: -f3 /etc/group)"
+hello >/dev/null
+test "$(cat "$1")" = "fixture data"
+'''
+        host = '''
+test "$(cat ordinary)" = fixture
+for path in "$HOME/.ssh" "$HOME/backups" .secrets tmp/vps; do
+  test -z "$(ls -A -- "$path")"
+  if touch "$path/new" 2>/dev/null; then exit 1; fi
+done
+for path in keys.txt project.key "$HOME/.pki" "$HOME/.gemini" "$HOME/.git-credentials"; do
+  test -c "$path"
+  test ! -s "$path"
+done
+if touch "$HOME/new" 2>/dev/null; then exit 1; fi
+test -z "${SSH_AUTH_SOCK+x}"
+'''
+        scripts = {
+            "hermetic": 'test ! -e ordinary && test ! -e "$HOME/input" && test -z "${SSH_AUTH_SOCK+x}"',
+            "ro-host": host + 'test -s "$SSL_CERT_FILE"\nif touch new 2>/dev/null; then exit 1; fi',
+            "rw-work": host + 'touch new "$HOME/Downloads/new"',
+            "scoped": '''
+test "$(cat "$HOME/input")" = fixture
+test "$(cat "$HOME/.ssh/config")" = fixture
+test ! -e "$HOME/backups"
+test ! -e .secrets/data
+test "$(cat .secrets/granted)" = fixture
+test -d "$XDG_RUNTIME_DIR/pulse"
+test -S "$XDG_RUNTIME_DIR/pipewire-0"
+test -n "$SSH_AUTH_SOCK"
+touch "$TMPDIR/new" "$HOME/state with spaces/new"
+''',
+        }
+        for mode, script in scripts.items():
+            with self.subTest(mode=mode):
+                invoke([config["real"][mode], "-c", common + script, "probe", config["storeFile"]],
+                       cwd=self.repo, env=self.env, timeout=20)
+        for path in (self.repo / "new", self.home / "Downloads/new", self.tmp / "new", self.home / "state with spaces/new"):
+            self.assertTrue(path.is_file())
+        key = self.repo / "link.key"
+        key.symlink_to("ordinary")
+        invoke([config["real"]["ro-host"], "-c", 'test -c link.key && test "$(cat ordinary)" = fixture'],
+               cwd=self.repo, env=self.env, timeout=20)
+        mounted = subprocess.run([config["real"]["rw-work"], "-c", "touch executed && test -c link.key"],
+                                 cwd=self.repo, env=self.env, capture_output=True, text=True, timeout=20)
+        self.assertNotEqual(mounted.returncode, 0)
+        self.assertIn(str(key), mounted.stderr)
+        self.assertFalse((self.repo / "executed").exists())
+        for mode in ("host-pid", "host-pid-network"):
+            with subprocess.Popen([config["real"][mode], "-c", 'echo "$PPID"; readlink /proc/self/ns/pid'],
+                                  env=self.env, cwd=self.repo, stdout=subprocess.PIPE, text=True) as proc:
+                output, _ = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0)
+            self.assertEqual(output.splitlines(), [str(proc.pid), os.readlink("/proc/self/ns/pid")])
+        with subprocess.Popen([config["real"]["hermetic"], "-c", "cat"], cwd=self.repo, env=self.env,
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
+            try:
+                proc.stdin.write("❌🧙中文\n".encode())
+                proc.stdin.flush()
+                self.assertTrue(select.select([proc.stdout], [], [], 10)[0])
+                self.assertEqual(proc.stdout.readline(), "❌🧙中文\n".encode())
+            finally:
+                proc.stdin.close()
+                proc.wait(timeout=10)
+            self.assertEqual(proc.returncode, 0)
+
+
+if __name__ == "__main__":
+    config = json.loads(Path(sys.argv.pop(1)).read_text())
+    unittest.main(verbosity=2)
