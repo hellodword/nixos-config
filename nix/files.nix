@@ -56,7 +56,10 @@ in
         pkgs.file
         pkgs.iproute2
         pkgs.openssl
-        pkgs.qrencode
+        (import ./bwrap.nix { inherit pkgs; } {
+          package = pkgs.qrencode;
+          mode = "hermetic";
+        })
       ];
       text = ''
         exec python3 ${../scripts/files/httpserver.py} \

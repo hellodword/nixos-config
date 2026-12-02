@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import select
+import shlex
 import socket
 import subprocess
 import sys
@@ -120,6 +121,23 @@ class Sandbox(unittest.TestCase):
                     if flag in ("--ro-bind", "--bind", "--dev-bind"):
                         self.assertFalse(Path(values[0]).is_relative_to(self.home))
                         self.assertNotIn(values[0], ("/", "/tmp", "/etc", "/run/current-system"))
+
+    def test_qrencode_formats(self):
+        for key, flags in (("qrencode", ["-t", "utf8"]), ("qrencodePng", ["-t", "png", "-o", "-"])):
+            with self.subTest(wrapper=key):
+                _, _, argv = self.record(config[key], "-m", "1")
+                args = Arguments(argv[:-2])
+                args.index("--unshare-all")
+                self.assertNotIn(("--share-net",), args.options)
+                for flag, *values in args.options:
+                    if flag in ("--bind", "--ro-bind", "--dev-bind"):
+                        self.assertTrue(Path(values[0]).is_relative_to("/nix/store"), values[0])
+                self.assertEqual(args.command[1:], [*flags, "-m", "1"])
+                output = invoke(args.command, input=b"fixture\n")
+                if key == "qrencode":
+                    self.assertRegex(output.decode(), "[▀▄█]")
+                else:
+                    self.assertTrue(output.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def assert_directory_mask(self, args, path, parent):
         mask = args.index("--tmpfs", path)
@@ -495,6 +513,98 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
                 proc.stdin.close()
                 proc.wait(timeout=10)
             self.assertEqual(proc.returncode, 0)
+
+
+class Devc(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspaces = self.home / "dev/workspace"
+        self.rules = self.workspaces / "agents-misc"
+        self.primary = self.workspaces / "primary project"
+        self.peer = self.workspaces / "peer"
+        for directory in (self.rules / ".agents", self.primary, self.peer):
+            directory.mkdir(parents=True)
+        (self.rules / "AGENTS.md").write_text("Shared instructions\n")
+        (self.rules / ".agents/rule.md").write_text("Shared rule\n")
+
+    def dry_run(self, primary, *peers, layout=None):
+        if layout is None:
+            layout = {"mounts": [{"id": "fixture", "target": "/var/cache/fixture", "mode": "0700"}]}
+        labels = {"devcontainers.nix.cache-layout": json.dumps(layout)}
+        image = {"Id": "sha256:" + "1" * 64, "Config": {"Labels": labels}}
+        env = {"HOME": str(self.home), "PATH": os.environ["PATH"], "DOCKER_INSPECT_JSON": json.dumps([image])}
+        command = [config["devc"], "--dry-run"]
+        for peer in peers:
+            command.extend(["--add-dir", peer])
+        return subprocess.run(command, cwd=primary, env=env, capture_output=True, text=True, timeout=10)
+
+    def assert_workspace_mounts(self, primary, peers, overlays):
+        result = self.dry_run(primary, *peers)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = shlex.split(result.stdout)
+        mounts = [spec for flag, spec in zip(argv, argv[1:]) if flag == "-v" and ":/workspaces/" in spec]
+        expected = [f"{primary}:/workspaces/{primary.name}"]
+        expected.extend(f"{self.workspaces / peer.removesuffix(':ro')}:/workspaces/{peer}" for peer in peers)
+        expected.extend(f"{self.rules / rule}:/workspaces/{workspace.name}/{rule}:ro"
+                        for workspace, rules in overlays.items() for rule in rules)
+        self.assertCountEqual(mounts, expected)
+
+    def test_devc_rule_mounts(self):
+        readonly = self.workspaces / "readonly"
+        readonly.mkdir()
+        peers = (self.peer.name, f"{readonly.name}:ro", self.rules.name)
+        rules = ("AGENTS.md", ".agents")
+        overlays = {self.primary: rules, self.peer: rules}
+        self.assert_workspace_mounts(self.primary, peers, overlays)
+
+        (readonly / "AGENTS.md").touch()
+        self.assert_workspace_mounts(self.primary, peers, {**overlays, readonly: ("AGENTS.md",)})
+        (readonly / ".agents").mkdir()
+        self.assert_workspace_mounts(self.primary, peers, {**overlays, readonly: rules})
+        (self.peer / ".agents").mkdir()
+        self.assert_workspace_mounts(self.rules, [self.peer.name], {self.peer: rules})
+
+    def test_devc_rejects_rule_conflicts(self):
+        empty = self.primary / "empty"
+        empty.touch()
+        for rule, extra_kinds in (("AGENTS.md", ("empty-directory",)),
+                                  (".agents", ("empty-file", "unreadable-directory"))):
+            for kind in ("symlink", "dangling", "directory", "file", "fifo", *extra_kinds):
+                workspace = self.workspaces / f"conflict-{rule}-{kind}"
+                workspace.mkdir()
+                path = workspace / rule
+                if kind == "symlink":
+                    path.symlink_to(empty)
+                elif kind == "dangling":
+                    path.symlink_to("missing")
+                elif kind in ("directory", "unreadable-directory"):
+                    path.mkdir()
+                    (path / ".hidden").touch()
+                    if kind == "unreadable-directory":
+                        self.addCleanup(path.chmod, 0o700)
+                        path.chmod(0o000)
+                elif kind == "empty-directory":
+                    path.mkdir()
+                elif kind == "file":
+                    path.write_text("Local instructions\n")
+                elif kind == "empty-file":
+                    path.touch()
+                else:
+                    os.mkfifo(path)
+                for cwd, peers in ((workspace, ()), (self.primary, (workspace.name,)),
+                                   (self.primary, (f"{workspace.name}:ro",))):
+                    with self.subTest(rule=rule, kind=kind, cwd=cwd.name, peers=peers):
+                        if kind == "unreadable-directory" and os.geteuid() == 0:
+                            self.skipTest("root can list a mode 000 directory")
+                        result = self.dry_run(cwd, *peers)
+                        self.assertEqual(result.returncode, 1, result.stderr)
+                        self.assertEqual(result.stderr.strip(), f"devc: refusing to shadow conflicting {path}")
+                        self.assertEqual(result.stdout, "")
+
+    def test_devc_rejects_empty_cache_layout(self):
+        result = self.dry_run(self.primary, layout={})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cache layout mounts", result.stderr)
 
 
 if __name__ == "__main__":

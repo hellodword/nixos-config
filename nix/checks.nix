@@ -98,6 +98,17 @@ rec {
       recordedPkgs = pkgs // {
         bubblewrap = recorder;
       };
+      cliPackages =
+        (import ../home/cli-packages.nix {
+          pkgs = recordedPkgs // {
+            docker = pkgs.writeShellScriptBin "docker" ''
+              [[ $# == 3 && $1 == image && $2 == inspect ]] || exit 1
+              printf '%s\n' "$DOCKER_INSPECT_JSON"
+            '';
+          };
+        }).home.packages;
+      cliPackage =
+        name: pkgs.lib.findFirst (pkg: pkg.name == name) (throw "missing CLI package ${name}") cliPackages;
       storeFile = pkgs.writeText "sandbox-store-input" "fixture data\n";
       modes = {
         hermetic = { };
@@ -183,6 +194,9 @@ rec {
           runtime = pkgs.hello;
           bwrap = "${pkgs.bubblewrap}/bin/bwrap";
           realpath = "${pkgs.coreutils}/bin/realpath";
+          devc = pkgs.lib.getExe' (cliPackage "devc-suite") "devc";
+          qrencode = pkgs.lib.getExe (cliPackage "qrencode");
+          qrencodePng = pkgs.lib.getExe (cliPackage "qrencode-png");
           real = wrappers pkgs;
           recorded = wrappers recordedPkgs;
           privateEtc = firejail true;

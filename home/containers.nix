@@ -243,25 +243,42 @@ let
         fi
       }
 
-      add_devcontainer_guard "$primary_real" "$repo_name"
-      if [[ "$primary_real" != "$rule_real" ]]; then
+      rule_placeholder_matches() {
+        local rule_path="$1" target="$2" entries
+        [[ ! -L "$rule_path" ]] || return 1
+        if [[ -d "$target" ]]; then
+          [[ -d "$rule_path" ]] &&
+            entries="$(ls -A -- "$rule_path" 2>/dev/null)" &&
+            [[ -z "$entries" ]]
+        else
+          [[ -f "$rule_path" && ! -s "$rule_path" ]]
+        fi
+      }
+
+      add_rule_mounts() {
+        local ws_dir="$1" ws_name="$2" ws_ro="$3" rule rule_path target
+        if [[ "$ws_dir" == "$rule_real" ]]; then
+          return 0
+        fi
         for rule in AGENTS.md .agents; do
-          if [[ -L "$primary_real/$rule" ]]; then
-            echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
-            exit 1
-          elif [[ -d "$primary_real/$rule" ]]; then
-            if [[ -n "$(ls -A -- "$primary_real/$rule")" ]]; then
-              echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
-              exit 1
-            fi
-          elif [[ -s "$primary_real/$rule" ]]; then
-            echo "devc: refusing to shadow non-empty $primary_real/$rule" >&2
+          target="$(realpath -e -- "$rule_base/$rule")"
+          if [[ ! -d "$target" && ! -f "$target" ]]; then
+            echo "devc: expected a regular file or directory at $target" >&2
             exit 1
           fi
-          target="$(realpath -e -- "$rule_base/$rule")"
-          ro_mounts+=(-v "$target:/workspaces/$repo_name/$rule:ro")
+          rule_path="$ws_dir/$rule"
+          if [[ -e "$rule_path" || -L "$rule_path" ]] && ! rule_placeholder_matches "$rule_path" "$target"; then
+            echo "devc: refusing to shadow conflicting $rule_path" >&2
+            exit 1
+          fi
+          if ((ws_ro == 0)) || [[ -e "$rule_path" ]]; then
+            ro_mounts+=(-v "$target:/workspaces/$ws_name/$rule:ro")
+          fi
         done
-      fi
+      }
+
+      add_devcontainer_guard "$primary_real" "$repo_name"
+      add_rule_mounts "$primary_real" "$repo_name" 0
 
       peer_mounts=()
       tilde='~'
@@ -326,6 +343,7 @@ let
           peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name")
           add_devcontainer_guard "$peer_dir" "$peer_name"
         fi
+        add_rule_mounts "$peer_dir" "$peer_name" "$peer_ro"
       done
 
       android_dir="$HOME/.android"
@@ -651,22 +669,6 @@ in
   devcSuite
   portForwardSuite
   (pkgs.writeShellApplication {
-    name = "qrencode";
-    runtimeInputs = [ pkgs.docker ];
-    text = ''
-      exec docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --network=none --runtime=runsc -i leplusorg/qrcode qrencode -t utf8 "$@"
-    '';
-  })
-  (pkgs.writeShellApplication {
-    name = "qrencode-png";
-    runtimeInputs = [ pkgs.docker ];
-    text = ''
-      exec docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --network=none --runtime=runsc -i leplusorg/qrcode qrencode -t png -o /dev/stdout "$@"
-    '';
-  })
-  (pkgs.writeShellApplication {
     name = "apkid";
     runtimeInputs = with pkgs; [
       coreutils
@@ -707,20 +709,6 @@ in
         --network=none --runtime=runsc -i \
         --volume "$target_path:/input/$input_file:ro" \
         ghcr.io/hellodword/apkid "''${args[@]}"
-    '';
-  })
-  (pkgs.writeShellApplication {
-    name = "emcc";
-    runtimeInputs = with pkgs; [
-      coreutils
-      docker
-    ];
-    text = ''
-      workdir="$(pwd -P)"
-      exec docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --network=none --runtime=runsc \
-        -v "$workdir:/src" -w /src --user "$(id -u):$(id -g)" \
-        emscripten/emsdk emcc "$@"
     '';
   })
   (pkgs.writeShellApplication {

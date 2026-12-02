@@ -5,6 +5,7 @@
   ...
 }:
 let
+  bwrap = import ../nix/bwrap.nix { inherit pkgs; };
   gitSigning = pkgs.writeShellApplication {
     name = "git-signing";
     runtimeInputs = [ pkgs.git ];
@@ -104,6 +105,26 @@ in
       nix-prefetch
       nix-prefetch-scripts
       (p7zip.override { enableUnfree = true; })
+      (bwrap {
+        package = pkgs.qrencode;
+        mode = "hermetic";
+        extraArgs = [
+          "-t"
+          "utf8"
+        ];
+      })
+      (bwrap {
+        package = pkgs.qrencode;
+        name = "qrencode-png";
+        executable = "qrencode";
+        mode = "hermetic";
+        extraArgs = [
+          "-t"
+          "png"
+          "-o"
+          "-"
+        ];
+      })
       gitSigning
       gitBackup
     ])
