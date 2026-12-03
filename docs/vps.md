@@ -243,6 +243,8 @@ ssh "$ssh_host" 'systemctl reboot'
 
 订阅 URL 为 Cloudflare 路由前缀拼接 `subscriptions.<名称>.path`（未知订阅 UUID 统一返回 `404`），支持 `?client=linux`、`?client=sing-box`、`?client=shadowrocket`、`?client=shadowrocket-subscribe`、`?client=shadowrocket-config` 及 `&mode=hy2|trojan|trojan-chain`（未传 `client` 时按官方客户端 UA 识别）。
 
+`?client=linux` 提供宿主网络策略使用的节点与分组，宿主从系统代次读取用途规则。移动 sing-box 配置从 `purposes.toml` 生成 `remote` 规则集，Shadowrocket 分流配置引用相应的远程列表。每日工作流检查这些上游资源。见[宿主规则来源](network.md#共享-route-子集与规则更新)和[规则集检查工作流](../.github/workflows/rule-sets.yml)。
+
 - **移动 sing-box**：直接导入默认 HY2 与 `&mode=trojan`；`trojan-chain` 下载后在 `tmp/devtools/network/` 与本地 `chain.json` 执行 `sing-box merge trojan-chain.json -c sing-box.json -c chain.json` 后私下导入设备。
 - **Shadowrocket**：可直接导入 `?client=shadowrocket` 完整配置，或用以下脚本打印一键导入 URI：
   ```sh

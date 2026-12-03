@@ -14,8 +14,6 @@ SDDM 登录界面使用 24 像素的 Breeze 光标。输入用户密码后进入
 
 Rofi 提供应用和命令入口。Firefox 默认打开 PDF。字体选择见[字体与缩放](#字体与缩放)，可写设置的位置见[本机配置](local-state.md)。
 
-下载好的共享网络规则通过桌面通知等待确认，操作与重连影响见[规则来源与更新](network.md#共享-route-子集与规则更新)。
-
 ## 注销与电源操作
 
 Sway 的 Super+Shift+P 打开电源菜单，也可运行 `desktop-power`。菜单提供 Log out、Reboot、Power off。执行前列出仍在运行的 Firefox、Chrome/Chromium、VS Code、Bitwarden 和 VirtualBox/QEMU 虚拟机，以应用名、进程数和 PID 展示；重启与关机还检查其他用户的虚拟机，以及正在执行或排队的备份、检查、恢复演练和仓库维护任务。
@@ -26,7 +24,7 @@ Log out 通过 `swaymsg exit` 注销并返回 SDDM。Super+Shift+E 打开 Sway �
 
 注销会结束当前图形会话及其窗口，桌面专属服务、通知和 portal 随会话停止。系统服务和系统级备份任务不随图形注销停止。普通用户服务是否继续取决于其所属 target、其他登录会话和用户管理器生命周期；关闭桌面终端前，应将需要继续运行的任务放入适当的服务中。新桌面重新建立图形环境，应用的恢复能力由应用自身决定。
 
-健康检查和规则通知各有五秒的停止期限。注销中断壁纸下载时，会话保留当前图片与下载时间，下次登录恢复调度。
+`desktop-health.service` 的停止期限为五秒。注销中断壁纸下载时，会话保留当前图片与下载尝试时间，下次登录恢复调度。
 
 其他关机入口如何中断备份，以及遗留锁的处理，见[备份退出行为](backup.md#注销关机保护与陈旧锁恢复)。
 
@@ -110,7 +108,11 @@ Waybar 的有线和 Wi-Fi 分别显示，悬浮信息包含接口名、IP、网�
 
 Sway 登录时自动启动 Fcitx5。输入法主题可在 Fcitx 配置工具中选择。显示器、Wi-Fi 和输入法偏好的保存位置见[本机配置](local-state.md)。
 
-`firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`，`firefox-origin` 读取 `origin`，受管的 `direct` 资料位于 `~/.config/mozilla/firefox/direct`（显式 `--profile` 或 `-P` 使用指定资料）：默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey；`origin` 保持空白独立配置且与默认 `firefox`、`google-chrome` 一样走系统透明分流与 DNS；启用 Lockdown 时提供的 `firefox-direct`（`-P direct`，共享基础隐私偏好）与 `google-chrome-direct`（独立 `~/.config/google-chrome-direct` 与 `~/.cache/google-chrome-direct`）则在保持各自 Firejail 沙箱的前提下经 `network-exclude` 直接走物理网络与排除环境 DNS。VS Code 既支持声明式扩展也支持界面安装，扩展数据与编辑器运行状态持久化。
+`firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`。默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey。`firefox-origin` 使用独立的空白 `origin` 资料，显式传入 `--profile` 或 `-P` 可选择其他资料。
+
+启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 使用 `~/.config/mozilla/firefox/direct` 与基础隐私偏好，`google-chrome-direct` 使用独立的 `~/.config/google-chrome-direct` 和 `~/.cache/google-chrome-direct`。这两个入口在各自的 Firejail 沙箱中经 `network-exclude` 访问物理网络与排除环境 DNS。见[网络指南](network.md#临时排除应用与-shell)。
+
+VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化。
 
 Sway 下的 VS Code 和 Bitwarden Desktop 通过共享包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以 XWayland 模式运行（`unset NIXOS_OZONE_WL` 并注入 `--ozone-platform=x11`），同时显式设置 `GTK_IM_MODULE=fcitx` 与 `GTK_IM_MODULE_FILE=/run/current-system/sw/etc/gtk-3.0/immodules.cache`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 XWayland 的 Electron 进程必须附带上述 GTK3 模块配置才能在普通环境与 Firejail 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden 搜索框）。
 

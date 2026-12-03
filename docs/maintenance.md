@@ -14,24 +14,24 @@ nix build --out-link result ".#nixosConfigurations.${host}.config.system.build.t
 sudo nixos-rebuild switch --flake ".#${host}"
 ```
 
-系统闭包同时包含 NixOS 服务与 Home Manager 用户配置；构建阶段不解密 SOPS 密文，凭据在目标机激活时由 `sops-nix` 解密（见 [凭据指南](secrets.md)）。
+系统 closure 包含 NixOS 服务与 Home Manager 用户配置。`sops-nix` 在目标机激活时解密凭据。见[凭据指南](secrets.md)。
 
-涉及内核、initrd、持久挂载、物理网络或 Lockdown 组合调整时，安装下次启动代次并重启切换：
+调整内核、initrd、持久挂载、物理网络配置或 `site.network.enable` 时，用 `nixos-rebuild boot` 安装下次启动的代次，核对启动项后重启。日常切换 Wi-Fi、应用本机节点和分流规则均在运行期间生效。见[网络指南](network.md#日常操作与排障)。
 
 ```sh
 sudo nixos-rebuild boot --flake ".#${host}"
 sudo bootctl list
 ```
 
-重启后检查 `sudo sbctl status`、`systemctl --failed`、`systemctl --user --failed`、`sudo network-ipv6 status` 与 `backup-status`。构建缓存的持久配置见 [构建缓存](cache.md)。
+重启后检查 `sudo sbctl status`、`systemctl --failed`、`systemctl --user --failed` 与 `backup-status`。启用 `site.network.enable` 时，再用 `sudo network-ipv6 status` 核对地址族与服务状态。构建缓存的持久配置见[构建缓存](cache.md)。
 
 ## Flake 输入与子 Flake 依赖更新
 
-根仓库声明 **19 个 Flake 输入**，其中 `infra` 指向仓内公共基础设施子 flake `./infra`（`infra/flake.lock` 锁定共享 `nixpkgs`、`treefmt-nix` 与跟随两者的 `oranc`），主包集 `nixpkgs` 跟随 `infra/nixpkgs`。按更新节奏与影响边界分为三组（自动更新目标与工作流定义见 [nix/ci.nix](../nix/ci.nix) 与 [update.yml](../.github/workflows/update.yml)）：
+根仓库声明 **18 个 Flake 输入**。`infra` 指向仓内子 flake `./infra`，根 `nixpkgs` 跟随 `infra/nixpkgs`。`infra/flake.lock` 锁定共享的 `nixpkgs`、`treefmt-nix` 与跟随两者的 `oranc`。下表列出自动更新范围和手动更新入口。[CI 清单](../nix/ci.nix)和[更新工作流](../.github/workflows/update.yml)
 
 | 分组 | 包含输入与锁文件 | 更新方式 |
 | --- | --- | --- |
-| `laptop` 自动更新（`infra/flake.lock` + `flake.lock`） | `infra` 内的 `nixpkgs`，以及根仓的 `infra`、`home-manager`、`plasma-manager`、`nixos-hardware`、`nix-index-database`、`arkenfox-userjs`、`catppuccin-fcitx5`、`reproducible-violentmonkey`、`sing-box-geosite`、`sing-box-geoip` | 定时或手动运行 `Update flake inputs`（`laptop`）；本地运行 `nix flake update nixpkgs --flake ./infra && nix flake update infra home-manager plasma-manager nixos-hardware nix-index-database arkenfox-userjs catppuccin-fcitx5 reproducible-violentmonkey sing-box-geosite sing-box-geoip` |
+| `laptop` 自动更新（`infra/flake.lock` + `flake.lock`） | `infra` 内的 `nixpkgs`，以及根仓的 `infra`、`home-manager`、`nixos-hardware`、`nix-index-database`、`arkenfox-userjs`、`catppuccin-fcitx5`、`reproducible-violentmonkey`、`sing-box-geosite`、`sing-box-geoip` | 定时或手动运行 `Update flake inputs`（`laptop`）。本地运行 `nix flake update nixpkgs --flake ./infra && nix flake update infra home-manager nixos-hardware nix-index-database arkenfox-userjs catppuccin-fcitx5 reproducible-violentmonkey sing-box-geosite sing-box-geoip` |
 | `remote` 自动更新（仅根 `flake.lock`） | `nixpkgs-remote`、`colmena`、`cloudflare-ips-v4`、`cloudflare-ips-v6` | 定时或手动运行 `Update flake inputs`（`remote`），推进 VPS 包集、部署器与 Cloudflare 回源白名单 |
 | 按需手动更新 | `infra` 内的 `treefmt-nix`、`oranc`，以及根仓的 `disko`、`impermanence`、`lanzaboote`、`sops-nix` | `infra` 子输入执行 `nix flake update <名称> --flake ./infra && nix flake update infra`；其余根输入执行 `nix flake update <名称>` 并做针对性验证 |
 

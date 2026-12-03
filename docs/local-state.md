@@ -38,7 +38,7 @@ NetworkManager 管理物理网卡。在 Sway 托盘中通过 `nm-applet` 连接�
 
 常用连接的声明、凭据和 UUID 由[主机凭据](secrets.md#声明式-wi-fi)管理。要把某个声明式连接完全交给本机维护，可用 `nmcli connection clone home home-local` 创建独立 UUID，再从声明中移除原连接。
 
-启用本项目 DNS 时，NetworkManager 只管理链路、地址和路由；关闭该 DNS 功能后使用网络提供的解析器。Mullvad、Tailscale 和容器接口由各自服务管理。
+启用 `site.network.enable` 时，NetworkManager 管理物理链路、地址和路由，系统 DNS 由集成网络栈接管。关闭该选项时，主机按常规系统网络配置选择解析器。Mullvad、Tailscale 和容器接口由各自服务管理。
 
 ## 显示器与输入法
 

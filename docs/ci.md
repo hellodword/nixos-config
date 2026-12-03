@@ -11,7 +11,7 @@
 | `push` 到 `master` | `./infra/actions/verify` | 分别验证 `laptop` 和 `remote`，构建期间由独立旁路容器增量发布签名缓存 |
 | 手动运行 `Verify and cache` | `./infra/actions/verify` | 可选 `laptop`、`remote` 或 `all`；在 `master` 分支运行时传入签名密钥同步发布缓存 |
 | 定时或手动运行 `Update flake inputs` | `./infra/actions/update` | 按 `nix/ci.nix` 的 `update.targets` 先更新并验证 `remote`（根 `flake.lock`），合并后再以最新 `master` 为基线更新 `laptop`（同步推进 `infra/flake.lock` 的共享 `nixpkgs` 与根 `flake.lock` 的桌面输入）；无实质锁变更时直接退出 |
-| 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 独立于构建并发锁，每日定时将 `purposes.toml` 声明的全部 `sing-box` 与 `Shadowrocket` 远程规则集映射至上游 GitHub `raw.githubusercontent.com` 源站拉取，执行原生编译、正则与语法校验 |
+| 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 每日独立检查 VPS 客户端订阅引用的远程规则集，将 `purposes.toml` 中的 jsDelivr GitHub 地址映射到上游源站，验证 sing-box 规则集的可编译性、正则及 Shadowrocket 规则语法 |
 
 候选仅在包含受管锁文件白名单（`update.allowedLockfiles`）内的实质输入变更（且不全为 `ignoreOnlyInputs` 声明的纯规则快照变化）时进入构建验证。验证与可选 `preflight` 钩子通过后，`nix-ci update merge` 先核对远端 `refs/heads/master`：若已等于当前 `head`（前次推送合并已完成）则幂等确认合并提交并清理残留临时分支；若仍等于候选基线 `base` 则推送候选分支、创建附带验证运行链接的 PR、调用非强制 `force=false` 原子快进合并并清理临时分支；若 `master` 已前进到其他提交则记录原因并以退出码 `0` 结束。合并确认后执行可选 `release` 钩子。
 
@@ -40,9 +40,9 @@
 
 | 阶段 | 内容 |
 | --- | --- |
-| 准备与启动缓存 | 磁盘清理、swap/KVM/Nix 卷初始化，按 `infra#oranc.outPath` 恢复或构建 `oranc` 闭包（`master` 未命中且归档不超过 `512 MiB` 时写回 Actions Cache） |
+| 准备与启动缓存 | 磁盘清理、swap/KVM/Nix 卷初始化，按 `infra#oranc.outPath` 恢复或构建 `oranc` closure（`master` 未命中且归档不超过 `512 MiB` 时写回 Actions Cache） |
 | 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、按作用域选择 `nixpkgs` 或 `nixpkgs-remote` 的 `tests.integration.cache`、`tests.integration.updates`，以及 `laptop` 作用域的 `tests.integration.rule_sets`） |
-| `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含 `lint`、领域检查与未命中缓存 VM 的 `.driver` 准备目标），完成 `publish-dependencies` 检查点后按 `maxJobs = 1` 顺序执行 `vm-network-backup`（`vm-network-dns`、`vm-network`、`vm-backup`、`vm-files`）、`vm-desktop`（`vm-desktop-sway`、`vm-desktop-plasma`）、`vm-applications`（`vm-applications-sway`、`vm-applications-plasma`） |
+| `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含 `lint`、领域检查与未命中缓存 VM 的 `.driver`）。通过 `publish-dependencies` 检查点后依次执行三个组，每组 `maxJobs = 1`。`vm-network-backup` 包含 `vm-network`、`vm-backup`、`vm-files`，`vm-desktop` 和 `vm-applications` 各执行一项同名检查 |
 | `remote` 执行组 | 先构建无 KVM 需求的 `dependencies`，当 `vm-vps` 未命中缓存时在 `kvm = true` 组构建 `vm-vps-driver`（含 `vpsBootstrap` BIOS/UEFI 磁盘镜像）并以 `maxJobs = 1` 执行 `vm-vps` |
 | 汇总、交付与收尾 | 核对必需目标、排空 `publish-results` 检查点、（`update` 下执行 `preflight` 与 PR 原子快进、）运行可选 `release` 钩子、采集内核/OOM 日志、输出 Summary 并上传诊断制品 |
 

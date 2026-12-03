@@ -100,7 +100,7 @@ sudo journalctl -u site-backup-b2-backup -u site-backup-b2-check --since today
 
 系统级备份服务不随桌面注销停止。运行期间通过 `systemd-inhibit --what=shutdown --mode=delay` 注册关机延迟锁，同时 Rofi 电源菜单在检测到运行或排队的备份作业时提示等待；若通过系统命令触发关机，runner 停止进入后续阶段并持续排空 Restic 输出（最长 25 秒清理预算，systemd 单元停止上限 30 秒），让 Restic 正常释放远端锁并落盘 `interrupted` 记录。
 
-强制断电或网络中断遗留远端锁并触发 Restic `exit 11` 时，开启 `recoverStaleLocks = true` 的单机独占仓库会在持有本地互斥锁的前提下检查所有远端锁：仅当全部锁均属于当前主机名，且锁记录的 PID 已不存在、或锁创建时间早于本次开机时间（`/proc/stat` `btime`）、或当前同名 PID 的 `/proc/<pid>/comm` 并非 `restic` 时，才执行普通 `restic unlock`（绝不使用 `--remove-all`）并自动重试一次；否则保留远端锁并报错，诊断写入 `lock-recovery.log`。
+操作因仓库锁返回 Restic 退出码 `11` 时，设置 `recoverStaleLocks = true` 的单机独占仓库在本地互斥锁内检查所有远端锁。开发 shell 中的 Restic 使用宿主 PID。每把锁都须属于本机，且有证据表明所有者已经退出，如 PID 消失、锁时间早于本次开机（`/proc/stat` 的 `btime`），或该 PID 的 `/proc/<pid>/comm` 显示其他程序。识别出的 Restic 进程名包括 `restic` 和 `.restic-wrapped`。所有锁均通过检查后，runner 执行普通 `restic unlock` 并重试一次。所有者仍可能存活或无法核实时保留锁并报错，诊断写入 `lock-recovery.log`。
 
 ## 请求与下载预算参考
 

@@ -22,9 +22,9 @@
 
 笔记本在主机目录声明用户名、UID、系统与 Home Manager 的 `stateVersion`、磁盘和密钥位置，并在 flake 中注册。VPS 从私有 inventory 生成 Colmena hive，按节点组合服务模块。两类系统的包集分别锁定与更新，客户端和服务端通过共享协议场景验证兼容性。profile 维护同类机器的共同选择，测试使用独立的合成资料。
 
-Home Manager 使用系统的 `pkgs`，通过 NixOS 模块构建和激活用户配置。系统闭包已经包含用户激活产物，维护入口统一见[主机维护](maintenance.md)。
+Home Manager 使用系统的 `pkgs`，通过 NixOS 模块构建和激活用户配置。用户激活产物包含在系统 closure 中。见[主机维护](maintenance.md)。
 
-能力通过 `site.*.enable` 和原生 NixOS 选项选择。DNS 与 sing-box 可分别启用，Lockdown 需要同时启用两者。Tailscale 使用原生模块。桌面会话采用 Sway。非自由软件的许可声明与选择它的模块放在一起，Home Manager 与系统共用这项策略。
+能力通过 `site.*.enable` 和原生 NixOS 选项选择。laptop profile 默认启用 `site.network.enable`，统一提供加密 DNS 竞速、sing-box 分流、FakeIP 和 Mullvad Lockdown。Tailscale 由 `services.tailscale.enable` 独立控制。桌面会话采用 Sway。非自由软件的许可声明与选择它的模块放在一起，Home Manager 与系统共用这项策略。
 
 ## 从服务找到脚本
 
@@ -58,7 +58,9 @@ laptop profile 的持久清单独立于功能开关。禁用应用后数据仍�
 
 ## 权限边界
 
-宿主机直接持有 GPG/SSH 身份、SOPS 解密材料与长期桌面会话；不受信任的第三方二进制、下载器、抓包器及复杂解析工具不在宿主机直接执行，而是按运行形态分别隔离在 Docker / `runsc`（gVisor）容器（[home/containers.nix](../home/containers.nix)）、Bubblewrap 命名空间（[tool-sandbox.nix](../nix/tool-sandbox.nix)）或 Firejail 沙箱（[home/sandbox.nix](../home/sandbox.nix)）中。桌面应用的文件访问范围集中在[桌面指南](desktop.md#应用隔离)：Firejail 保护处理外部内容的桌面程序，复用上游 profile 并保留浏览器的原生沙箱；VS Code Dev Containers 和 Kitty 需要完整开发环境，由常规桌面入口运行。
+宿主机持有 GPG/SSH 身份、SOPS 解密材料与长期桌面会话。下载器和抓包器按工具配置在 Docker 或 `runsc`（gVisor）容器中运行。CLI 的 Bubblewrap 包装由 `nix/bwrap.nix` 声明可见的宿主路径和 namespace，由 `nix/tool-sandbox.nix` 为项目工具分配缓存、临时目录与所需的凭据访问。[容器入口](../home/containers.nix)、[Bubblewrap 模式](../nix/bwrap.nix)、[项目工具沙箱](../nix/tool-sandbox.nix)
+
+处理外部内容的桌面程序使用 Firejail 和各自的上游 profile，浏览器同时启用原生沙箱。VS Code Dev Containers 和 Kitty 通过常规桌面入口访问开发环境。文件访问范围见[桌面指南](desktop.md#应用隔离)和[Firejail 配置](../home/sandbox.nix)。
 
 后台桌面服务以 systemd 隔离各自的 home 状态和运行目录。dnsdist、dnsproxy、DNS Collector、oranc、harmonia 处理网络输入，使用独立身份、只读系统及设备/能力限制；harmonia 进一步通过套接字激活运行在独立私有网络命名空间，并由容器缓存回收服务在 `--network none` 的临时容器内清理容器可写缓存树。LuaJIT 所需的内存执行能力仅对 dnsdist 保留。整机接管由 Mullvad 完成，sing-box 通过用户态 WireGuard endpoint 接收流量，并用 FakeIP 恢复域名。引擎以专用用户运行，保留物理出口绑定及可选原生 endpoint 所需的网络能力；配置生成先在无网络、只读输入的独立沙箱完成，发布进程仅控制声明的服务。
 
