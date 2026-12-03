@@ -46,6 +46,9 @@ let
     ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd \
       DISPLAY WAYLAND_DISPLAY SWAYSOCK XDG_CURRENT_DESKTOP XDG_SESSION_TYPE XDG_SESSION_ID XDG_VTNR \
       QT_IM_MODULE
+    if [ -n "''${SSH_AUTH_SOCK:-}" ]; then
+      ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd SSH_AUTH_SOCK
+    fi
     # The compositor has exported its sockets; paint before wallet initialization.
     ${pkgs.systemd}/bin/systemctl --user start site-wallpaper-apply.service || true
     if [ -n "''${PAM_KWALLET5_LOGIN:-}" ]; then
