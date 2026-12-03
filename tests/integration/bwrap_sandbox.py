@@ -1,9 +1,12 @@
 """Exercise the generated sandbox entry points with an isolated home and checkout."""
 
+import errno
+import fcntl
 from itertools import product
 import json
 import os
 from pathlib import Path
+import pty
 import re
 import runpy
 import select
@@ -14,12 +17,88 @@ import socket
 import subprocess
 import sys
 import tempfile
+import termios
 import time
 import unittest
 
 
 def invoke(command, **kwargs):
-    return subprocess.run(command, check=True, stdout=subprocess.PIPE, **kwargs).stdout
+    result = subprocess.run(command, stdout=subprocess.PIPE, **kwargs)
+    if result.returncode != 0:
+        parts = []
+        for stream in (result.stdout, result.stderr):
+            if not stream:
+                continue
+            text = stream.decode(errors="replace") if isinstance(stream, bytes) else stream
+            if text.strip():
+                parts.append(text.strip())
+        details = f":\n{'\n'.join(parts)}" if parts else ""
+        raise AssertionError(f"command {command!r} exited {result.returncode}{details}")
+    return result.stdout
+
+
+def invoke_pty(command, *, input_text, cwd, env, timeout=20):
+    master, slave = pty.openpty()
+    pending = input_text.encode()
+    chunks = []
+    try:
+        with subprocess.Popen(
+            command,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            cwd=cwd,
+            env=env,
+            start_new_session=True,
+            preexec_fn=lambda: fcntl.ioctl(0, termios.TIOCSCTTY, 0),
+        ) as proc:
+            os.close(slave)
+            slave = -1
+            os.set_blocking(master, False)
+            deadline = time.monotonic() + timeout
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                    output = b"".join(chunks).decode(errors="replace")
+                    raise AssertionError(f"command {command!r} timed out after {timeout}s:\n{output}")
+                write_fds = [master] if pending else []
+                readable, writable, _ = select.select([master], write_fds, [], min(remaining, 0.2))
+                if writable and pending:
+                    try:
+                        written = os.write(master, pending)
+                        pending = pending[written:]
+                    except BlockingIOError:
+                        pass
+                if readable:
+                    try:
+                        data = os.read(master, 4096)
+                    except OSError as exc:
+                        if exc.errno == errno.EIO:
+                            break
+                        raise
+                    if not data:
+                        break
+                    chunks.append(data)
+                elif not pending and proc.poll() is not None:
+                    break
+            remaining = max(0.1, deadline - time.monotonic())
+            try:
+                returncode = proc.wait(timeout=remaining)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+                output = b"".join(chunks).decode(errors="replace")
+                raise AssertionError(f"command {command!r} timed out waiting for exit:\n{output}") from None
+    finally:
+        if slave >= 0:
+            os.close(slave)
+        os.close(master)
+    output = b"".join(chunks).decode(errors="replace")
+    if returncode != 0:
+        raise AssertionError(f"command {command!r} exited {returncode}:\n{output}")
+    return output
 
 
 class Arguments:
@@ -626,10 +705,9 @@ shopt -q promptvars || exit 1
 ''')
         env = self.env | {"KITTY_INSTALLATION_DIR": config["kittyDir"], "TERM": "xterm-kitty",
                           "STARSHIP_SHELL": "bash", "STARSHIP_CONFIG": str(starship_config), "dollar": "EXPANDED"}
-        output = invoke(["script", "--quiet", "--return", "/dev/null", "--",
-                         "bash", "--noprofile", "--rcfile", rc, "--noediting", "-i"],
-                        input="false | true\nEPOCHREALTIME=101.025000\n\n(false)\nunset BW_SESSION\nexit 0\n",
-                        cwd=directory, env=env, stderr=subprocess.STDOUT, text=True, timeout=20)
+        output = invoke_pty(["bash", "--noprofile", "--rcfile", str(rc), "--noediting", "-i"],
+                            input_text="false | true\nEPOCHREALTIME=101.025000\n\n(false)\nunset BW_SESSION\nexit 0\n",
+                            cwd=directory, env=env, timeout=20)
         self.assertNotIn("_ksi_get_current_command", output)
         self.assertIn("\x1b]133;C;cmdline=", output)
         self.assertFalse((directory / "PWNED").exists())
@@ -914,6 +992,11 @@ class Devc(unittest.TestCase):
         result = self.dry_run(primary, *peers)
         self.assertEqual(result.returncode, 0, result.stderr)
         argv = shlex.split(result.stdout)
+        name = argv[argv.index("--name") + 1]
+        hostname = argv[argv.index("--hostname") + 1]
+        self.assertEqual(hostname, name)
+        self.assertLessEqual(len(hostname), 63)
+        self.assertRegex(hostname, r"^[A-Za-z0-9][A-Za-z0-9.-]*-[0-9A-F]{8}$")
         mounts = [spec for flag, spec in zip(argv, argv[1:]) if flag == "-v" and ":/workspaces/" in spec]
         expected = [f"{primary}:/workspaces/{primary.name}"]
         expected.extend(f"{self.workspaces / peer.removesuffix(':ro')}:/workspaces/{peer}" for peer in peers)

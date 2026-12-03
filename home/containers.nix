@@ -178,8 +178,9 @@ let
       [[ -n "$repo_name" && "$repo_name" != "/" ]] || repo_name="workspace"
       rand_hex="$(od -vAn -N4 -tx1 /dev/urandom | tr -d ' \n' | tr '[:lower:]' '[:upper:]')"
       [[ -n "$rand_hex" ]]
-      name_prefix="$(printf '%s' "$repo_name" | tr -cs '[:alnum:]_.-' '-')"
+      name_prefix="$(printf '%s' "$repo_name" | tr -cs '[:alnum:].-' '-')"
       name_prefix="''${name_prefix#"''${name_prefix%%[[:alnum:]]*}"}"
+      name_prefix="''${name_prefix:0:54}"
       while [[ "$name_prefix" == *[-.] ]]; do
         name_prefix="''${name_prefix%?}"
       done
@@ -387,6 +388,7 @@ let
       cmd=(
         docker run --rm -it --pull=never
         --name "$container_name"
+        --hostname "$container_name"
         --init
         --cap-drop=ALL
         --security-opt=no-new-privileges:true
