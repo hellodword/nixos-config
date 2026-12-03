@@ -111,6 +111,39 @@ def wait_tunnel():
     raise RuntimeError("the local Mullvad tunnel did not become ready")
 
 
+def tailscale_status(timeout=5):
+    try:
+        result = run("tailscale", "status", "--json", check=False, timeout=timeout)
+        status = json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return status if isinstance(status, dict) else None
+
+
+def tailscale_routed(ipv6=False, timeout=5):
+    try:
+        result = run("ip", "-6" if ipv6 else "-4", "route", "show", "table", "52", check=False, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return bool(result.stdout.strip())
+
+
+def wait_tailscale(only4):
+    deadline = time.monotonic() + 30
+
+    def remaining(limit):
+        return min(limit, max(0, deadline - time.monotonic()))
+
+    while time.monotonic() < deadline:
+        status = tailscale_status(timeout=remaining(5))
+        if status and status.get("BackendState") == "Running" and tailscale_routed(False, timeout=remaining(5)):
+            needs_ipv6 = not only4 and any(":" in ip for ip in status.get("TailscaleIPs") or [])
+            if not needs_ipv6 or tailscale_routed(True, timeout=remaining(5)):
+                return
+        time.sleep(remaining(0.25))
+    raise RuntimeError("Tailscale did not finish reconnecting")
+
+
 def guard(enable, *, allow_loopback=False):
     commands = []
     for family in ("inet", "bridge"):
@@ -233,6 +266,10 @@ def transition(root, only4, disconnect, apply_policy, tailscale=False):
     previous_only4 = ipv4_only(root)
     current = {"override": not only4, "ipv4_only": only4, "phase": "applying"}
     tail_active = tailscale and active("tailscaled.service")
+    tail_running = False
+    if tail_active:
+        status = tailscale_status()
+        tail_running = (status is not None and status.get("BackendState") == "Running") or tailscale_routed(False)
     guard(True, allow_loopback=not only4)
     policy_state.save(root / "ipv6-state.json", current)
     step = "stopping network services"
@@ -244,17 +281,20 @@ def transition(root, only4, disconnect, apply_policy, tailscale=False):
         configure_family(only4)
         step = "activating DNS and proxy configuration"
         online = apply_policy()
+        if not only4:
+            guard(False)
         if tail_active:
             run("systemctl", "start", "tailscaled.service")
         if active("systemd-resolved.service"):
             run("resolvectl", "flush-caches")
         if only4:
             interfaces(True)
-        else:
-            guard(False)
         step = "waiting for the local tunnel"
         if online:
             wait_tunnel()
+            if tail_running:
+                step = "waiting for Tailscale"
+                wait_tailscale(only4)
         current["phase"] = "ready"
         policy_state.save(root / "ipv6-state.json", current)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

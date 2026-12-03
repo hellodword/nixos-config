@@ -135,13 +135,16 @@ let
     set -eu
     export LC_ALL=C
     export PATH=${
-      lib.makeBinPath [
-        pkgs.systemd
-        pkgs.iproute2
-        pkgs.nftables
-        pkgs.networkmanager
-        config.services.mullvad-vpn.package
-      ]
+      lib.makeBinPath (
+        [
+          pkgs.systemd
+          pkgs.iproute2
+          pkgs.nftables
+          pkgs.networkmanager
+          config.services.mullvad-vpn.package
+        ]
+        ++ lib.optional config.services.tailscale.enable config.services.tailscale.package
+      )
     }:$PATH
     export MULLVAD_RPC_SOCKET_PATH=/run/site-network-control/mullvad.sock
     if [ "$EUID" -ne 0 ]; then echo 'network-policy requires root' >&2; exit 1; fi

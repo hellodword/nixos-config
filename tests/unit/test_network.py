@@ -664,6 +664,81 @@ class NetworkConfiguration(unittest.TestCase):
                 server.server_close()
 
 
+class IPv6Transition(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        ipv6_mod.policy_state.save(self.root / "ipv6-state.json", {"ipv4_only": True, "phase": "ready"})
+        self.enterContext(mock.patch.object(ipv6_mod, "active", side_effect=lambda unit: unit == "tailscaled.service"))
+        self.guard = self.enterContext(mock.patch.object(ipv6_mod, "guard"))
+        self.enterContext(mock.patch.object(ipv6_mod, "configure_family"))
+        self.wait_tunnel = self.enterContext(mock.patch.object(ipv6_mod, "wait_tunnel"))
+        self.run = self.enterContext(mock.patch.object(ipv6_mod, "run"))
+        self.clock = self.enterContext(mock.patch.object(ipv6_mod, "time"))
+        self.clock.monotonic.side_effect = lambda: self.clock.sleep.call_count * 0.25
+
+    def enable_ipv6(self):
+        ipv6_mod.transition(self.root, False, mock.Mock(), lambda: True, tailscale=True)
+
+    def test_on_waits_for_running_tailscale_and_both_route_families(self):
+        running = json.dumps({"BackendState": "Running", "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]})
+        route4 = "100.64.0.2 dev tailscale0"
+        route6 = "fd7a:115c:a1e0::2 dev tailscale0"
+        responses = {
+            ("tailscale", "status", "--json"): iter([running, '{"BackendState":"NoState"}', running, running, running]),
+            ("ip", "-4", "route", "show", "table", "52"): iter(["", route4, route4]),
+            ("ip", "-6", "route", "show", "table", "52"): iter(["", route6]),
+        }
+
+        def run(*command, **kwargs):
+            if command == ("systemctl", "stop", "tailscaled.service"):
+                return
+            if command == ("systemctl", "start", "tailscaled.service"):
+                self.guard.assert_called_with(False)
+                return
+            return SimpleNamespace(stdout=next(responses[command]))
+
+        self.run.side_effect = run
+        self.enable_ipv6()
+        self.run.assert_any_call("systemctl", "start", "tailscaled.service")
+        self.wait_tunnel.assert_called_once_with()
+        self.assertEqual(self.clock.sleep.call_args_list, [mock.call(0.25)] * 3)
+        self.assertEqual(ipv6_mod.state(self.root)["phase"], "ready")
+
+    def test_on_restarts_tailscale_needing_login_without_waiting(self):
+        self.run.side_effect = [SimpleNamespace(stdout='{"BackendState":"NeedsLogin"}'), SimpleNamespace(stdout=""),
+                                None, None]
+        self.enable_ipv6()
+        self.assertEqual(self.run.call_args_list, [
+            mock.call("tailscale", "status", "--json", check=False, timeout=5),
+            mock.call("ip", "-4", "route", "show", "table", "52", check=False, timeout=5),
+            mock.call("systemctl", "stop", "tailscaled.service"),
+            mock.call("systemctl", "start", "tailscaled.service"),
+        ])
+        self.clock.sleep.assert_not_called()
+        self.assertEqual(ipv6_mod.state(self.root)["phase"], "ready")
+
+    def test_previously_routed_tailscale_timeout_restores_guard(self):
+        with mock.patch.object(ipv6_mod, "tailscale_status", return_value=None), \
+             mock.patch.object(ipv6_mod, "tailscale_routed", return_value=True), \
+             self.assertRaisesRegex(RuntimeError, "Tailscale did not finish reconnecting"):
+            self.enable_ipv6()
+        self.assertEqual(self.clock.monotonic(), 30)
+        self.guard.assert_called_with(True, allow_loopback=False)
+        state = ipv6_mod.state(self.root)
+        self.assertEqual((state["phase"], state["failed_step"]), ("incomplete", "waiting for Tailscale"))
+
+    def test_ipv4_only_mode_or_node_needs_only_ipv4_routes(self):
+        for only4, addresses in ((True, ["100.64.0.1", "fd7a:115c:a1e0::1"]), (False, ["100.64.0.1"])):
+            with self.subTest(only4=only4, addresses=addresses):
+                self.run.side_effect = [
+                    SimpleNamespace(stdout=json.dumps({"BackendState": "Running", "TailscaleIPs": addresses})),
+                    SimpleNamespace(stdout="100.64.0.2 dev tailscale0"),
+                ]
+                ipv6_mod.wait_tailscale(only4)
+                self.run.assert_called_with("ip", "-4", "route", "show", "table", "52", check=False, timeout=5)
+        self.clock.sleep.assert_not_called()
+
+
 class ProxyActivation(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
