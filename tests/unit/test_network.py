@@ -3,6 +3,7 @@ import copy
 from contextlib import contextmanager
 import errno
 import fcntl
+from itertools import count
 import json
 import os
 from pathlib import Path
@@ -330,7 +331,8 @@ class NetworkConfiguration(unittest.TestCase):
                 operations.append(cmd)
                 output = b""
                 if cmd[:2] == ("systemctl", "show"):
-                    output = state.encode()
+                    pid = 123 if state == "active" else 0
+                    output = f"ActiveState={state}\nMainPID={pid}\nNRestarts=0\n".encode()
                 elif cmd == ("systemctl", "stop", runtime.PROXY):
                     state = "inactive"
                 elif cmd == ("systemctl", "start", runtime.PROXY):
@@ -660,3 +662,76 @@ class NetworkConfiguration(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+
+class ProxyActivation(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.previous = self.root / "generation-1"
+        self.stage = self.root / "generation-2"
+        self.manifest = {runtime.PROXY: {"provider.json": "unchanged"}}
+        for generation in (self.previous, self.stage):
+            generation.mkdir()
+            (generation / "provider.json").write_text("{}")
+            runtime.policy_state.save(generation / "activation.json", self.manifest)
+            runtime.policy_state.save(generation / "listeners.json", {runtime.PROXY: []})
+        runtime.publish(self.root, self.previous)
+        observed = self.root / "underlay.json"
+        binding = {"interface": "eth0", "ipv4": "192.0.2.2"}
+        for path in (observed, self.root / "active-underlay.json"):
+            runtime.policy_state.save(path, binding)
+
+        self.main_pid, self.n_restarts = 123, 1
+        self.operations = []
+        self.enterContext(mock.patch.object(runtime.underlay, "STATE", observed))
+        self.enterContext(mock.patch.object(runtime.ipv6, "tunnel_state", return_value="connected"))
+        self.enterContext(mock.patch.object(runtime, "command", side_effect=self.systemctl))
+        self.clock = self.enterContext(mock.patch.object(runtime, "time"))
+        self.clock.monotonic.side_effect = count().__next__
+
+    def systemctl(self, program, action, *args, **kwargs):
+        self.assertEqual((program, args[-1]), ("systemctl", runtime.PROXY))
+        output = ""
+        if action == "show":
+            state = {"ActiveState": "active", "MainPID": str(self.main_pid), "NRestarts": str(self.n_restarts),
+                     "Result": "success", "ExecMainStatus": "0"}
+            keys = args[0].removeprefix("--property=").split(",")
+            output = "\n".join(state[k] if "--value" in args else f"{k}={state[k]}" for k in keys)
+        else:
+            self.operations.append(action)
+            if action == "reset-failed":
+                self.n_restarts = 0
+            elif action == "start":
+                self.main_pid = 124
+        return subprocess.CompletedProcess((program, action, *args), 0, output.encode())
+
+    def apply(self):
+        return runtime.activate(SimpleNamespace(root=self.root, action="apply"), self.stage, self.manifest)
+
+    def test_apply_keeps_proxy_with_historical_restart(self):
+        self.assertEqual(self.apply(), self.previous)
+        self.assertEqual((self.root / "current").resolve(), self.stage)
+        self.assertEqual(self.operations, [])
+
+    def assert_restart_rejected(self):
+        def auto_restart(_delay):
+            self.main_pid += 1
+            self.n_restarts += 1
+            self.clock.sleep.side_effect = None
+
+        self.clock.sleep.side_effect = auto_restart
+        with self.assertRaisesRegex(ValueError, r"sing-box\.service failed during policy activation") as failure:
+            self.apply()
+        self.assertEqual((self.root / "current").resolve(), self.previous)
+        self.assertFalse(getattr(failure.exception, "__notes__", []))
+
+    def test_apply_rejects_new_restart_of_kept_proxy(self):
+        self.assert_restart_rejected()
+        self.assertEqual(self.n_restarts, 2)
+        self.assertEqual(self.operations, [])
+
+    def test_apply_rejects_first_restart_of_replaced_proxy(self):
+        self.main_pid = 0
+        self.assert_restart_rejected()
+        self.assertEqual(self.n_restarts, 1)
+        self.assertEqual(self.operations, ["stop", "reset-failed", "start"])

@@ -159,7 +159,12 @@ def publish(root, generation):
     os.replace(pending, root / "current")
 
 
-def ready(generation, units, run):
+def unit_properties(unit, properties, run, **options):
+    output = run("systemctl", "show", f"--property={properties}", unit, **options).stdout.decode()
+    return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+
+
+def ready(generation, units, run, *, restarts=None):
     """Require live, stable processes and their local TCP listeners within 30s."""
     listeners = json.loads((generation / "listeners.json").read_text())
     enabled = enabled_units(json.loads((generation / "activation.json").read_text()))
@@ -175,10 +180,9 @@ def ready(generation, units, run):
             if remaining <= 0:
                 pending.append(f"{unit}: readiness deadline reached")
                 break
-            output = run("systemctl", "show", "--property=ActiveState,MainPID,NRestarts,Result,ExecMainStatus", unit,
-                         timeout=remaining).stdout.decode()
-            state = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-            if state.get("ActiveState") == "failed" or int(state.get("NRestarts", 0)) > 0:
+            state = unit_properties(unit, "ActiveState,MainPID,NRestarts,Result,ExecMainStatus", run, timeout=remaining)
+            baseline = (restarts or {}).get(unit, 0)
+            if state.get("ActiveState") == "failed" or int(state.get("NRestarts", 0)) > baseline:
                 raise ValueError(f"{unit} failed during policy activation: "
                                  f"result={state.get('Result')}, exit={state.get('ExecMainStatus')}")
             elif state.get("ActiveState") != "active" or state.get("MainPID", "0") == "0":
@@ -220,6 +224,11 @@ def unit_state(unit):
     return command("systemctl", "show", "--property=ActiveState", "--value", unit).stdout.decode().strip()
 
 
+def unit_snapshot(unit):
+    state = unit_properties(unit, "ActiveState,MainPID,NRestarts", command)
+    return state.get("ActiveState", "unknown"), state.get("MainPID", "0"), int(state.get("NRestarts", 0))
+
+
 def stop_proxy(root):
     command("systemctl", "stop", PROXY)
     reset = command("systemctl", "reset-failed", PROXY, check=False)
@@ -244,13 +253,14 @@ def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, 
         policy_state.save(intent, {"connected": mode != "disconnect"})
     if not policy_state.connected(root):
         disconnect_runtime(root)
-        return False
+        return False, {}
 
     observed = policy_state.read(underlay.STATE)
     bound = root / "active-underlay.json"
     wanted = observed is not None and (root / "current/provider.json").is_file()
-    state = unit_state(PROXY)
-    replace = restart_proxy or state not in {"active", "reloading"} or policy_state.read(bound) != observed
+    state, main_pid, n_restarts = unit_snapshot(PROXY)
+    replace = (restart_proxy or state not in {"active", "reloading"} or main_pid == "0"
+               or policy_state.read(bound) != observed)
     if not wanted or (replace and state != "inactive"):
         stop_proxy(root)
     restart_tunnel = mode == "connect" or reconnect
@@ -268,7 +278,8 @@ def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, 
         except (OSError, subprocess.SubprocessError):
             stop_proxy(root)
             raise
-    return wanted
+    baseline = 0 if replace else n_restarts
+    return wanted, {PROXY: baseline} if wanted else {}
 
 
 def activate(args, stage, consumers):
@@ -302,8 +313,8 @@ def activate(args, stage, consumers):
         publish(root, stage)
         if start:
             command("systemctl", "start", *start)
-        proxy = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
-        ready(stage, start + ([PROXY] if proxy else []), command)
+        proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+        ready(stage, start + ([PROXY] if proxy else []), command, restarts=restarts)
         return proxy
 
     try:
@@ -323,8 +334,8 @@ def activate(args, stage, consumers):
             with recovery_step(error):
                 command("systemctl", "start", *restore)
         with recovery_step(error):
-            proxy = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
-            ready(previous, restore + ([PROXY] if proxy else []), command)
+            proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+            ready(previous, restore + ([PROXY] if proxy else []), command, restarts=restarts)
         raise
     return previous
 
