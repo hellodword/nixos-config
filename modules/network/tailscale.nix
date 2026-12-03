@@ -64,7 +64,7 @@ in
         site.reservedPorts = lib.optional (cfg.port > 0) cfg.port;
         systemd.services.tailscaled.restartTriggers = [ config.security.pki.caBundle ];
       }
-      (lib.mkIf config.site.network.lockdown.enable {
+      (lib.mkIf (config.site.network.enable or false) {
         services.tailscale.openFirewall = true;
         services.tailscale.package = wrappedTailscale;
         networking.nftables.tables.site-tailnet = {

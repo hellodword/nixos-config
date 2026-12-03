@@ -8,8 +8,6 @@
 let
   cfg = config.site.desktop;
   swayPackage = import ../../nix/sway.nix { inherit pkgs; };
-  networkRulesEnabled =
-    (config.site.network.dns.enable or false) || (config.site.network.singBox.enable or false);
   locker = import ../../nix/desktop-lock.nix { inherit pkgs; };
   userHome = config.home-manager.users.${userName};
   gtkSettings = {
@@ -242,21 +240,8 @@ in
               ]
             }
             exec ${pkgs.python3}/bin/python3 ${../../scripts/desktop/health.py} \
-              ${lib.optionalString (config.site.backup.enable or false) "--check-backup"} \
-              ${lib.optionalString networkRulesEnabled "--check-network-rules"}
+              ${lib.optionalString (config.site.backup.enable or false) "--check-backup"}
           '';
-        };
-      };
-      site-network-rules-notify = lib.mkIf networkRulesEnabled {
-        description = "Review downloaded network rules";
-        partOf = [ "graphical-session.target" ];
-        after = [ "graphical-session.target" ];
-        unitConfig.Requisite = "graphical-session.target";
-        serviceConfig = {
-          Type = "exec";
-          KillSignal = "SIGINT";
-          TimeoutStopSec = "5s";
-          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/desktop/network_rules.py} --notify-send ${pkgs.libnotify}/bin/notify-send --rofi ${userHome.programs.rofi.finalPackage}/bin/rofi --systemctl ${pkgs.systemd}/bin/systemctl";
         };
       };
       sway-session-watch = lib.mkIf cfg.sway.enable {

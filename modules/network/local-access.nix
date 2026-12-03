@@ -7,6 +7,7 @@
 let
   cfg = config.site.network;
   lockdown = import ../../lib/lockdown.nix;
+  network = config.site.network.enable or false;
   firewall = config.networking.firewall;
   private4 = "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16";
   native4 = [
@@ -95,7 +96,7 @@ in
           }
           chain input {
             type filter hook input priority -14; policy accept;
-            ${lib.optionalString cfg.lockdown.enable ''iifname "${lockdown.interface}" return''}
+            ${lib.optionalString network ''iifname "${lockdown.interface}" return''}
             meta l4proto { tcp, udp } jump services
           }
           chain services {
@@ -111,12 +112,12 @@ in
           chain forward {
             type filter hook forward priority -14; policy accept;
             ct direction original ct status dnat oifname @docker_bridges jump published
-            ${lib.optionalString cfg.lockdown.enable ''
+            ${lib.optionalString network ''
               ip saddr { ${private4} } ip daddr { ${private4}, 224.0.0.0/4, 255.255.255.255 } ct mark set ${lockdown.ctMark}
               ${lib.optionalString tailnet.enable ''iifname "${tailnet.interfaceName}" ip daddr { ${private4} } ct mark set ${lockdown.ctMark}''}
             ''}
           }
-          ${lib.optionalString cfg.lockdown.enable ''
+          ${lib.optionalString network ''
             chain prerouting {
               type filter hook prerouting priority -135; policy accept;
               ct direction reply ct mark ${lockdown.ctMark} meta mark set ${lockdown.mark}
@@ -134,7 +135,7 @@ in
     networking.firewall.extraInputRules = ''
       meta mark 0x6c6f636c ct mark ${lockdown.ctMark} accept
     '';
-    systemd.services.site-local-routes = lib.mkIf cfg.lockdown.enable {
+    systemd.services.site-local-routes = lib.mkIf network {
       description = "Native IPv4 private-network and service reply routes";
       wantedBy = [ "multi-user.target" ];
       before = [ "site-network-routing.service" ];

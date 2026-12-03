@@ -33,14 +33,11 @@ let
       source = catalog.rule_sets.${tag};
       seed = lib.findFirst (seed: lib.hasPrefix seed.prefix source.url) null seeds;
     in
-    catalog.rule_set_defaults
-    // builtins.removeAttrs source [
-      "shadowrocket"
-      "seed"
-    ]
-    // {
+    {
       inherit tag;
-      initial_path =
+      type = "local";
+      format = source.format or catalog.rule_set_defaults.format;
+      path =
         if source ? seed then
           pkgs.fetchurl source.seed
         else
@@ -67,15 +64,7 @@ let
     )
     // {
       "40-purpose-000-${scope}.json" = {
-        rule_set = map (
-          tag:
-          builtins.removeAttrs (definition tag) (
-            lib.optionals (scope == "domain") [
-              "http_client"
-              "update_interval"
-            ]
-          )
-        ) tags;
+        rule_set = map definition tags;
       }
       // lib.optionalAttrs (scope == "domain") { inherit (catalog) final; };
     };

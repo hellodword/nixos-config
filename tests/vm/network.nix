@@ -1,16 +1,6 @@
-{
-  inputs,
-  mode ? "lockdown",
-}:
-assert mode == "dns" || mode == "lockdown";
+{ inputs }:
 { pkgs, lib, ... }:
 let
-  isDns = mode == "dns";
-  indentBody =
-    text:
-    lib.concatMapStringsSep "\n" (line: if line == "" then "" else "    " + line) (
-      lib.splitString "\n" text
-    );
   notification = import ../fixtures/notifications.nix { inherit pkgs; };
   caches = import ../../nix/cache-config.nix;
   devTools = import ../../nix/dev-tools.nix {
@@ -24,45 +14,7 @@ let
     system = pkgs.stdenv.hostPlatform.system;
   };
   cachePayload = pkgs.writeText "network-cache-payload" "shared host cache content\n";
-  initialRules = pkgs.runCommand "initial-domain-rules.srs" { } ''
-    ${pkgs.sing-box}/bin/sing-box rule-set compile ${
-      pkgs.writeText "initial-domain-rules.json" (
-        builtins.toJSON {
-          version = 3;
-          rules = [ { domain = "initial.policy.example"; } ];
-        }
-      )
-    } -o $out
-  '';
   cacheURI = "http://${caches.local.listen}/cache.test.nix:5000/synthetic/network-cache";
-  purposeCatalog =
-    (lib.evalModules {
-      modules = [
-        {
-          options.site.network = {
-            purposeGroups = lib.mkOption { type = lib.types.unspecified; };
-            routeFragments = lib.mkOption { type = lib.types.unspecified; };
-            connectionFragments = lib.mkOption { type = lib.types.unspecified; };
-          };
-          config = {
-            _module.check = false;
-            _module.args = { inherit inputs pkgs; };
-            site.network.purposeRouting.enable = true;
-          };
-        }
-        ../../modules/network/purpose-routing.nix
-      ];
-    }).config.site.network;
-  localRuleSets =
-    fragment:
-    fragment
-    // {
-      rule_set = map (entry: {
-        type = "local";
-        inherit (entry) tag format;
-        path = entry.initial_path;
-      }) fragment.rule_set;
-    };
   kdeconnect = pkgs.kdePackages.kdeconnect-kde;
   discoveryNode = {
     environment.systemPackages = [ kdeconnect ];
@@ -226,112 +178,11 @@ let
       serverName = "dns.test.nix";
     }
   ];
-  notificationNode = proxy: address: {
-    imports = [
-      inputs.impermanence.nixosModules.impermanence
-      ../../profiles/laptop/persistence.nix
-      ../../modules/network
-      ../../modules/network/connections.nix
-      ../../modules/services/containers.nix
-      ../../modules/services/notifications.nix
-      notification.credentials
-      containerNode
-    ];
-    _module.args.userName = "developer";
-    users.users.developer.isNormalUser = true;
-    virtualisation.memorySize = lib.mkForce 2048;
-    virtualisation.emptyDiskImages = [ 2048 ];
-    virtualisation.fileSystems."/persist" = {
-      device = "/dev/vdb";
-      fsType = "ext4";
-      autoFormat = true;
-      neededForBoot = true;
-    };
-    site.containers = {
-      enable = true;
-    };
-    site.connections.enable = true;
-    networking.interfaces.eth1 = {
-      ipv4.addresses = lib.mkForce [ ];
-      ipv6.addresses = lib.mkForce [ ];
-    };
-    networking.networkmanager = {
-      unmanaged = [ "interface-name:eth0" ];
-      settings.main.no-auto-default = "eth1";
-      ensureProfiles.profiles.underlay = {
-        connection = {
-          id = "underlay";
-          uuid = "4279ef70-b90f-41e2-ae23-472c61e58a68";
-          type = "ethernet";
-          interface-name = "eth1";
-        };
-        ipv4 = {
-          method = "manual";
-          address1 = "${address}/24,192.168.1.20";
-        };
-        ipv6 = {
-          method = "manual";
-          address1 = "2001:db8:10::${lib.last (lib.splitString "." address)}/64,2001:db8:10::20";
-        };
-      };
-    };
-    environment.etc."test/provider.json".text = builtins.toJSON (
-      {
-        outbounds = [
-          {
-            type = "hysteria2";
-            tag = "synthetic";
-            server = "192.168.1.20";
-            server_port = 4443;
-            password = "public-test-fixture-only";
-            tls = {
-              enabled = true;
-              server_name = "dns.test.nix";
-              certificate_path = "${certificates.ca.cert}";
-            };
-          }
-        ];
-      }
-      // lib.optionalAttrs proxy {
-        exits.fixture.paths = [ "synthetic" ];
-        groups = {
-          proxy = {
-            exits = [ "fixture" ];
-            default = "fixture";
-          };
-          hideme = "proxy";
-        };
-      }
-    );
-    site.network = {
-      ipv6.enable = false;
-      dns.enable = true;
-      singBox.enable = proxy;
-      purposeGroups = lib.optional proxy "hideme";
-      providerFile = "/etc/test/provider.json";
-      dnsPolicy = {
-        caStore = "${certificates.ca.cert}";
-        groups = {
-          cn.upstreams = upstreams 24001;
-          global.upstreams = upstreams 24003;
-        }
-        // lib.optionalAttrs proxy { hideme.upstreams = upstreams 24003; };
-      };
-      routeFragments = lib.optionalAttrs proxy {
-        "40-purpose.json".rules = [
-          {
-            domain = "www.example.org";
-            outbound = "hideme";
-          }
-        ];
-      };
-    };
-  };
 
 in
 {
-  name = if isDns then "shared-dns-and-cache" else "mullvad-lockdown-and-routing";
-  globalTimeout = if isDns then 1800 else 3600;
+  name = "mullvad-lockdown-and-routing";
+  globalTimeout = 3600;
   qemu.forceAccel = true;
   node.specialArgs = { inherit inputs; };
   defaults = {
@@ -360,713 +211,639 @@ in
       python
     ];
   };
-  nodes =
-    lib.optionalAttrs isDns {
-      dnsOnly = notificationNode false "192.168.1.11";
-      dnsProxy = notificationNode true "192.168.1.12";
-    }
-    // lib.optionalAttrs (!isDns) {
-      client = {
-        virtualisation.memorySize = lib.mkForce 3072;
-        imports = [
-          ../fixtures/vm-sops.nix
-          ../../profiles/laptop/persistence.nix
-          ../../modules/network
-          ../../modules/network/connections.nix
-          ../../modules/services/containers.nix
-          ../../modules/services/notifications.nix
-          notification.credentials
-          containerNode
-          discoveryNode
+  nodes = {
+    client = {
+      virtualisation.vlans = [
+        1
+        3
+      ];
+      networking.interfaces.eth2 = {
+        ipv4.addresses = lib.mkForce [ ];
+        ipv6.addresses = lib.mkForce [ ];
+      };
+      virtualisation.memorySize = lib.mkForce 3072;
+      imports = [
+        ../fixtures/vm-sops.nix
+        ../../profiles/laptop/persistence.nix
+        ../../modules/network
+        ../../modules/network/connections.nix
+        ../../modules/services/containers.nix
+        ../../modules/services/notifications.nix
+        notification.credentials
+        containerNode
+        discoveryNode
+      ];
+      _module.args.userName = "desktop";
+      site.connections.enable = true;
+      site.containers = {
+        enable = true;
+      };
+      virtualisation.emptyDiskImages = [ 2048 ];
+      virtualisation.fileSystems."/persist" = {
+        device = "/dev/vdb";
+        fsType = "ext4";
+        autoFormat = true;
+        neededForBoot = true;
+      };
+      services.tailscale = {
+        enable = true;
+        useRoutingFeatures = "both";
+        extraSetFlags = [
+          "--shields-up=false"
+          "--advertise-exit-node=true"
+          "--snat-subnet-routes=true"
         ];
-        _module.args.userName = "desktop";
-        site.connections.enable = true;
-        site.containers = {
-          enable = true;
-        };
-        virtualisation.emptyDiskImages = [ 2048 ];
-        virtualisation.fileSystems."/persist" = {
-          device = "/dev/vdb";
-          fsType = "ext4";
-          autoFormat = true;
-          neededForBoot = true;
-        };
-        services.tailscale = {
-          enable = true;
-          useRoutingFeatures = "both";
-          extraSetFlags = [
-            "--shields-up=false"
-            "--advertise-exit-node=true"
-            "--snat-subnet-routes=true"
+      };
+      systemd.services.tailscaled.environment.TS_DEBUG_DISCO = "true";
+      users.users.desktop = {
+        isNormalUser = true;
+        uid = 1000;
+      };
+      security.sudo-rs.extraRules = [
+        {
+          users = [ "desktop" ];
+          commands = [
+            {
+              command = "ALL";
+              options = [ "NOPASSWD" ];
+            }
           ];
-        };
-        systemd.services.tailscaled.environment.TS_DEBUG_DISCO = "true";
-        users.users.desktop = {
-          isNormalUser = true;
-          uid = 1000;
-        };
-        security.sudo-rs.extraRules = [
-          {
-            users = [ "desktop" ];
-            commands = [
-              {
-                command = "ALL";
-                options = [ "NOPASSWD" ];
-              }
-            ];
-          }
+        }
+      ];
+      services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
+      systemd.services.chronyd.wantedBy = lib.mkOverride 40 [ "multi-user.target" ];
+      systemd.services.site-network-ipv6-reconcile.postStart = ''
+        if test -p /run/ipv6-hotplug-gate; then
+          mv /run/ipv6-hotplug-gate /run/ipv6-scan-finished
+          read -r -t 120 <>/run/ipv6-scan-finished
+        fi
+      '';
+      networking.interfaces.eth1 = {
+        ipv4.addresses = lib.mkForce [ ];
+        ipv6.addresses = lib.mkForce [ ];
+      };
+      networking.networkmanager = {
+        unmanaged = [
+          "interface-name:eth0"
+          "interface-name:eth2"
         ];
-        services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
-        systemd.services.chronyd.wantedBy = lib.mkOverride 40 [ "multi-user.target" ];
-        systemd.services.site-network-ipv6-reconcile.postStart = ''
-          if test -p /run/ipv6-hotplug-gate; then
-            mv /run/ipv6-hotplug-gate /run/ipv6-scan-finished
-            read -r -t 120 <>/run/ipv6-scan-finished
-          fi
-        '';
-        networking.interfaces.eth1 = {
-          ipv4.addresses = lib.mkForce [ ];
-          ipv6.addresses = lib.mkForce [ ];
-        };
-        networking.networkmanager = {
-          unmanaged = [ "interface-name:eth0" ];
-          # This link uses the declared static profile; the fixture has no DHCP server.
-          settings.main.no-auto-default = "eth1";
-          ensureProfiles.profiles.underlay = {
-            connection = {
-              id = "underlay";
-              uuid = "4279ef70-b90f-41e2-ae23-472c61e58a68";
-              type = "ethernet";
-              interface-name = "eth1";
-            };
-            ipv4 = {
-              method = "manual";
-              address1 = "192.168.1.10/24,192.168.1.20";
-              route1 = "192.0.2.0/24,192.168.1.30";
-              route2 = "198.51.100.0/24,192.168.1.30";
-            };
-            ipv6 = {
-              method = "manual";
-              address1 = "2001:db8:10::10/64,2001:db8:10::20";
-              route1 = "2001:db8:1::/64,2001:db8:10::30";
-              route2 = "2001:db8:2::/64,2001:db8:10::30";
-            };
+        # This link uses the declared static profile; the fixture has no DHCP server.
+        settings.main.no-auto-default = "eth1";
+        ensureProfiles.profiles.underlay = {
+          connection = {
+            id = "underlay";
+            uuid = "4279ef70-b90f-41e2-ae23-472c61e58a68";
+            type = "ethernet";
+            interface-name = "eth1";
           };
-        };
-        site.network = {
-          ipv6.enable = false;
-          dns.enable = true;
-          dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
-          singBox.enable = true;
-          lockdown.enable = true;
-          purposeRouting.enable = true;
-          connectionFragments."40-purpose-000-connection.json" = lib.mkForce (
-            localRuleSets purposeCatalog.connectionFragments."40-purpose-000-connection.json"
-          );
-          exclude = {
-            dns = [ "tls://dns.test.nix:24003" ];
-            bootstrap = [ "192.168.1.20" ];
+          ipv4 = {
+            method = "manual";
+            address1 = "192.168.1.10/24,192.168.1.20";
+            route1 = "192.0.2.0/24,192.168.1.30";
+            route2 = "198.51.100.0/24,192.168.1.30";
           };
-          providerFile = "/run/provider.json";
-          runtimeRouteDirectory = "/var/lib/network-policy/route.d";
-          runtimeConnectionDirectory = "/var/lib/network-policy/connection.d";
-          directNetworks = [
-            "192.0.2.30/32"
-            "2001:db8:1::30/128"
-          ];
-          blockedNetworks = [ "198.51.100.31/32" ];
-          dnsPolicy = {
-            caStore = "${certificates.ca.cert}";
-            groups = {
-              cn.upstreams = upstreams 24001;
-              global.upstreams = upstreams 24003;
-            };
-          };
-          routeFragments = {
-            "40-purpose-000-domain.json" = lib.mkForce (
-              localRuleSets purposeCatalog.routeFragments."40-purpose-000-domain.json"
-            );
-            "35-remote.json" = {
-              rule_set = [
-                {
-                  type = "remote";
-                  tag = "downloaded-domains";
-                  format = "binary";
-                  url = "http://192.168.1.20:18089/domains.srs";
-                  initial_path = "${initialRules}";
-                }
-              ];
-              rules = [
-                {
-                  rule_set = "downloaded-domains";
-                  outbound = "direct";
-                }
-              ];
-            };
-            "20-private.json".rules = [
-              {
-                domain_suffix = [
-                  "home.arpa"
-                  "lan"
-                  "ts.net"
-                ];
-                outbound = "private";
-              }
-            ];
-            "40-fixture.json".rules = [
-              {
-                domain = "special.example.test";
-                outbound = "proxy";
-              }
-              {
-                domain = "api.other.test";
-                outbound = "direct";
-              }
-              {
-                domain_suffix = [
-                  "direct.test"
-                  "example.test"
-                ];
-                outbound = "direct";
-              }
-              {
-                domain_suffix = "blocked.test";
-                action = "reject";
-              }
-            ];
-          };
-        };
-        systemd.tmpfiles.rules = [
-          "d /var/lib/network-policy 0700 root root -"
-          "f /var/lib/network-policy/fakeip-exclude.jsonc 0600 root root - {}"
-        ];
-        systemd.services.continuous = {
-          wantedBy = [ "sysinit.target" ];
-          after = [ "local-fs.target" ];
-          before = [
-            "network-pre.target"
-            "sysinit.target"
-          ];
-          unitConfig.DefaultDependencies = false;
-          serviceConfig = {
-            User = "desktop";
-            RuntimeDirectory = "continuous";
-            ExecStart = "${fixture} continuous";
+          ipv6 = {
+            method = "manual";
+            address1 = "2001:db8:10::10/64,2001:db8:10::20";
+            route1 = "2001:db8:1::/64,2001:db8:10::30";
+            route2 = "2001:db8:2::/64,2001:db8:10::30";
           };
         };
       };
-      peer = {
-        virtualisation.vlans = [ 2 ];
-        networking.firewall.allowedTCPPorts = [ 18083 ];
-        networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-          {
-            address = "192.168.2.50";
-            prefixLength = 24;
-          }
-        ];
-        networking.interfaces.eth1.ipv6.addresses = lib.mkForce [ ];
-        networking.defaultGateway = "192.168.2.20";
-        services.tailscale = {
-          enable = true;
-          openFirewall = true;
-          useRoutingFeatures = "client";
+      site.network = {
+        ipv6.enable = false;
+        enable = true;
+        dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
+        purposeRouting.enable = true;
+        exclude = {
+          dns = [ "tls://dns.test.nix:24003" ];
+          bootstrap = [ "192.168.1.20" ];
         };
-        systemd.services.tailscaled.environment.TS_DEBUG_DISCO = "true";
-        systemd.services.tailnet-http = {
-          wantedBy = [ "multi-user.target" ];
-          serviceConfig.ExecStart = "${python}/bin/python3 -m http.server 18083 --bind :: --directory ${pkgs.writeTextDir "tailnet.txt" "tailnet peer"}";
+        providerFile = "/run/provider.json";
+        runtimeRouteDirectory = "/var/lib/network-policy/route.d";
+        runtimeConnectionDirectory = "/var/lib/network-policy/connection.d";
+        directNetworks = [
+          "192.0.2.30/32"
+          "2001:db8:1::30/128"
+        ];
+        blockedNetworks = [ "198.51.100.31/32" ];
+        dnsPolicy = {
+          caStore = "${certificates.ca.cert}";
+          groups = {
+            cn.upstreams = upstreams 24001;
+            global.upstreams = upstreams 24003;
+          };
+        };
+        routeFragments = {
+          "20-private.json".rules = [
+            {
+              domain_suffix = [
+                "home.arpa"
+                "lan"
+                "ts.net"
+              ];
+              outbound = "private";
+            }
+          ];
+          "40-fixture.json".rules = [
+            {
+              domain = "special.example.test";
+              outbound = "proxy";
+            }
+            {
+              domain = "api.other.test";
+              outbound = "direct";
+            }
+            {
+              domain_suffix = [
+                "direct.test"
+                "example.test"
+              ];
+              outbound = "direct";
+            }
+            {
+              domain_suffix = "blocked.test";
+              action = "reject";
+            }
+          ];
         };
       };
-    }
-    // {
-      upstream = {
-        virtualisation.vlans = [
-          1
-          2
+      systemd.tmpfiles.rules = [
+        "d /var/lib/network-policy 0700 root root -"
+        "f /var/lib/network-policy/fakeip-exclude.jsonc 0600 root root - {}"
+      ];
+      systemd.services.continuous = {
+        wantedBy = [ "sysinit.target" ];
+        after = [ "local-fs.target" ];
+        before = [
+          "network-pre.target"
+          "sysinit.target"
         ];
-        networking.firewall.enable = false;
-        systemd.services.rule-source = {
-          wantedBy = [ "multi-user.target" ];
-          serviceConfig = {
-            RuntimeDirectory = "rule-source";
-            ExecStartPre = "${pkgs.coreutils}/bin/cp ${initialRules} /run/rule-source/domains.srs";
-            ExecStart = "${python}/bin/python3 -m http.server 18089 --bind 0.0.0.0 --directory /run/rule-source";
-          };
-        };
-        boot.kernel.sysctl."net.ipv4.ip_local_reserved_ports" = "51830";
-        boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
-        # The peer underlay is an IPv4 NAT segment. Tailnet carries both families.
-        networking.interfaces.eth2 = {
-          ipv4.addresses = lib.mkForce [
-            {
-              address = "192.168.2.20";
-              prefixLength = 24;
-            }
-          ];
-          ipv6.addresses = lib.mkForce [ ];
-        };
-        networking.nftables = {
-          enable = true;
-          tables.peer-nat = {
-            family = "ip";
-            content = ''
-              chain forward {
-                type filter hook forward priority 0; policy accept;
-                ct state established,related accept
-                iifname "eth1" oifname "eth2" drop
-              }
-              chain postrouting {
-                type nat hook postrouting priority srcnat; policy accept;
-                ip saddr 192.168.2.0/24 oifname "eth1" masquerade
-              }
-            '';
-          };
-        };
-        networking.interfaces.eth1 = {
-          ipv4.addresses = lib.mkForce [
-            {
-              address = "192.168.1.20";
-              prefixLength = 24;
-            }
-          ];
-          ipv4.routes =
-            map
-              (address: {
-                inherit address;
-                prefixLength = 24;
-                via = "192.168.1.30";
-              })
-              [
-                "192.0.2.0"
-                "198.51.100.0"
-              ];
-          ipv6.addresses = lib.mkForce [
-            {
-              address = "2001:db8:10::20";
-              prefixLength = 64;
-            }
-          ];
-          ipv6.routes =
-            map
-              (address: {
-                inherit address;
-                prefixLength = 64;
-                via = "2001:db8:10::30";
-              })
-              [
-                "2001:db8:1::"
-                "2001:db8:2::"
-              ];
-        };
-        systemd.services.dns-fixture = {
-          wantedBy = [ "multi-user.target" ];
-          after = [ "network.target" ];
-          serviceConfig.ExecStart = "${fixture} dns --cert ${cert} --key ${key}";
-        };
-        systemd.services.proxy = {
-          wantedBy = [ "multi-user.target" ];
-          after = [
-            "network.target"
-            "dns-fixture.service"
-          ];
-          preStart = ''
-            if ! test -e /run/proxy.json; then cp ${hyConfig} /run/proxy.json; fi
-          '';
-          serviceConfig.ExecStart = "${pkgs.sing-box}/bin/sing-box run -c /run/proxy.json";
-        };
-      };
-      target = {
-        imports = [
-          notification.server
-          discoveryNode
-        ];
-        services.openssh.enable = true;
-        services.openssh.settings.PasswordAuthentication = false;
-        services.chrony = {
-          enable = true;
-          enableNTS = true;
-          servers = lib.mkForce [ ];
-          extraConfig = ''
-            local stratum 1
-            allow 0.0.0.0/0
-            ntsservercert ${cert}
-            ntsserverkey ${key}
-          '';
-        };
-        systemd.services.notification-fixture.serviceConfig.ExecStart =
-          notification.command + " --address 198.51.100.30";
-        networking.firewall.enable = false;
-        nix.settings.experimental-features = [ "nix-command" ];
-        virtualisation.additionalPaths = [ cachePayload ];
-        virtualisation.emptyDiskImages = [ 2048 ];
-        virtualisation.fileSystems."/persist" = {
-          device = "/dev/vdb";
-          fsType = "ext4";
-          autoFormat = true;
-        };
-        services.dockerRegistry = {
-          enable = true;
-          listenAddress = "192.168.1.30";
-          extraConfig.http.tls = {
-            certificate = "${cert}";
-            key = "${key}";
-          };
-        };
-        # STUN observes the peer after SNAT, on a server outside its router.
-        services.headscale = {
-          enable = true;
-          port = 8080;
-          settings = {
-            server_url = "https://headscale.test.nix";
-            derp = {
-              urls = [ ];
-              server = {
-                enabled = true;
-                region_id = 999;
-                region_code = "fixture";
-                ipv4 = "192.168.1.30";
-                stun_listen_addr = "0.0.0.0:3478";
-              };
-            };
-            dns = {
-              base_domain = "fixture.ts.net";
-              override_local_dns = false;
-            };
-          };
-        };
-        services.nginx = {
-          enable = true;
-          virtualHosts."headscale.test.nix" = {
-            onlySSL = true;
-            listenAddresses = [ "192.168.1.30" ];
-            sslCertificate = cert;
-            sslCertificateKey = key;
-            locations."/" = {
-              proxyPass = "http://127.0.0.1:8080";
-              proxyWebsockets = true;
-            };
-          };
-        };
-        environment.systemPackages = [
-          pkgs.headscale
-          pkgs.gitMinimal
-          pkgs.dig
-        ];
-        networking.interfaces.eth1 = {
-          ipv4.addresses = lib.mkForce (
-            map
-              (address: {
-                inherit address;
-                prefixLength = if address == "192.168.1.30" then 24 else 32;
-              })
-              [
-                "192.168.1.30"
-                "192.0.2.30"
-                "198.51.100.30"
-                "198.51.100.31"
-              ]
-          );
-          ipv6.addresses = lib.mkForce (
-            map
-              (address: {
-                inherit address;
-                prefixLength = 64;
-              })
-              [
-                "2001:db8:10::30"
-                "2001:db8:1::30"
-                "2001:db8:2::30"
-              ]
-          );
-        };
-        systemd.services.observer = {
-          wantedBy = [ "multi-user.target" ];
-          after = [ "network.target" ];
-          serviceConfig.ExecStart = "${fixture} target --cert ${cert} --key ${key}";
+        unitConfig.DefaultDependencies = false;
+        serviceConfig = {
+          User = "desktop";
+          RuntimeDirectory = "continuous";
+          ExecStart = "${fixture} continuous";
         };
       };
     };
+    peer = {
+      virtualisation.vlans = [ 2 ];
+      networking.firewall.allowedTCPPorts = [ 18083 ];
+      networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
+        {
+          address = "192.168.2.50";
+          prefixLength = 24;
+        }
+      ];
+      networking.interfaces.eth1.ipv6.addresses = lib.mkForce [ ];
+      networking.defaultGateway = "192.168.2.20";
+      services.tailscale = {
+        enable = true;
+        openFirewall = true;
+        useRoutingFeatures = "client";
+      };
+      systemd.services.tailscaled.environment.TS_DEBUG_DISCO = "true";
+      systemd.services.tailnet-http = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig.ExecStart = "${python}/bin/python3 -m http.server 18083 --bind :: --directory ${pkgs.writeTextDir "tailnet.txt" "tailnet peer"}";
+      };
+    };
+    upstream = {
+      virtualisation.vlans = [
+        1
+        2
+      ];
+      networking.firewall.enable = false;
+      boot.kernel.sysctl."net.ipv4.ip_local_reserved_ports" = "51830";
+      boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
+      # The peer underlay is an IPv4 NAT segment. Tailnet carries both families.
+      networking.interfaces.eth2 = {
+        ipv4.addresses = lib.mkForce [
+          {
+            address = "192.168.2.20";
+            prefixLength = 24;
+          }
+        ];
+        ipv6.addresses = lib.mkForce [ ];
+      };
+      networking.nftables = {
+        enable = true;
+        tables.peer-nat = {
+          family = "ip";
+          content = ''
+            chain forward {
+              type filter hook forward priority 0; policy accept;
+              ct state established,related accept
+              iifname "eth1" oifname "eth2" drop
+            }
+            chain postrouting {
+              type nat hook postrouting priority srcnat; policy accept;
+              ip saddr 192.168.2.0/24 oifname "eth1" masquerade
+            }
+          '';
+        };
+      };
+      networking.interfaces.eth1 = {
+        ipv4.addresses = lib.mkForce [
+          {
+            address = "192.168.1.20";
+            prefixLength = 24;
+          }
+        ];
+        ipv4.routes =
+          map
+            (address: {
+              inherit address;
+              prefixLength = 24;
+              via = "192.168.1.30";
+            })
+            [
+              "192.0.2.0"
+              "198.51.100.0"
+            ];
+        ipv6.addresses = lib.mkForce [
+          {
+            address = "2001:db8:10::20";
+            prefixLength = 64;
+          }
+        ];
+        ipv6.routes =
+          map
+            (address: {
+              inherit address;
+              prefixLength = 64;
+              via = "2001:db8:10::30";
+            })
+            [
+              "2001:db8:1::"
+              "2001:db8:2::"
+            ];
+      };
+      systemd.services.dns-fixture = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        serviceConfig.ExecStart = "${fixture} dns --cert ${cert} --key ${key}";
+      };
+      systemd.services.proxy = {
+        wantedBy = [ "multi-user.target" ];
+        after = [
+          "network.target"
+          "dns-fixture.service"
+        ];
+        preStart = ''
+          if ! test -e /run/proxy.json; then cp ${hyConfig} /run/proxy.json; fi
+        '';
+        serviceConfig.ExecStart = "${pkgs.sing-box}/bin/sing-box run -c /run/proxy.json";
+      };
+    };
+    target = {
+      imports = [
+        notification.server
+        discoveryNode
+      ];
+      services.openssh.enable = true;
+      services.openssh.settings.PasswordAuthentication = false;
+      services.chrony = {
+        enable = true;
+        enableNTS = true;
+        servers = lib.mkForce [ ];
+        extraConfig = ''
+          local stratum 1
+          allow 0.0.0.0/0
+          ntsservercert ${cert}
+          ntsserverkey ${key}
+        '';
+      };
+      systemd.services.notification-fixture.serviceConfig.ExecStart =
+        notification.command + " --address 198.51.100.30";
+      networking.firewall.enable = false;
+      nix.settings.experimental-features = [ "nix-command" ];
+      virtualisation.additionalPaths = [ cachePayload ];
+      virtualisation.emptyDiskImages = [ 2048 ];
+      virtualisation.fileSystems."/persist" = {
+        device = "/dev/vdb";
+        fsType = "ext4";
+        autoFormat = true;
+      };
+      services.dockerRegistry = {
+        enable = true;
+        listenAddress = "192.168.1.30";
+        extraConfig.http.tls = {
+          certificate = "${cert}";
+          key = "${key}";
+        };
+      };
+      # STUN observes the peer after SNAT, on a server outside its router.
+      services.headscale = {
+        enable = true;
+        port = 8080;
+        settings = {
+          server_url = "https://headscale.test.nix";
+          derp = {
+            urls = [ ];
+            server = {
+              enabled = true;
+              region_id = 999;
+              region_code = "fixture";
+              ipv4 = "192.168.1.30";
+              stun_listen_addr = "0.0.0.0:3478";
+            };
+          };
+          dns = {
+            base_domain = "fixture.ts.net";
+            override_local_dns = false;
+          };
+        };
+      };
+      services.nginx = {
+        enable = true;
+        virtualHosts."headscale.test.nix" = {
+          onlySSL = true;
+          listenAddresses = [ "192.168.1.30" ];
+          sslCertificate = cert;
+          sslCertificateKey = key;
+          locations."/" = {
+            proxyPass = "http://127.0.0.1:8080";
+            proxyWebsockets = true;
+          };
+        };
+      };
+      environment.systemPackages = [
+        pkgs.headscale
+        pkgs.gitMinimal
+        pkgs.dig
+      ];
+      networking.interfaces.eth1 = {
+        ipv4.addresses = lib.mkForce (
+          map
+            (address: {
+              inherit address;
+              prefixLength = if address == "192.168.1.30" then 24 else 32;
+            })
+            [
+              "192.168.1.30"
+              "192.0.2.30"
+              "198.51.100.30"
+              "198.51.100.31"
+            ]
+        );
+        ipv6.addresses = lib.mkForce (
+          map
+            (address: {
+              inherit address;
+              prefixLength = 64;
+            })
+            [
+              "2001:db8:10::30"
+              "2001:db8:1::30"
+              "2001:db8:2::30"
+            ]
+        );
+      };
+      systemd.services.observer = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        serviceConfig.ExecStart = "${fixture} target --cert ${cert} --key ${key}";
+      };
+    };
+  };
   testScript = ''
     import runpy
     runtime = runpy.run_path("${inputs.infra.lib.testing.runtimePy}")
-    with runtime["scenario"](${
-      if isDns then "[target, upstream, dnsOnly, dnsProxy]" else "[client, peer, target, upstream]"
-    }, lambda: [
-  ''
-  + (
-    if isDns then
-      ''
-            (dnsOnly, "dns-only", "systemctl --failed --no-pager; journalctl -b -u site-dns -u site-container-network -n 120 --no-pager"),
-            (dnsProxy, "dns-proxy", "systemctl --failed --no-pager; journalctl -b -u site-dns -u sing-box -u site-container-network -n 120 --no-pager"),
-            (target, "observations", "flock --shared /run/observations.jsonl cat /run/observations.jsonl"),
-            (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
-        ]):
-      ''
-    else
-      ''
-            (client, "network-state", "systemctl --failed --no-pager; ip rule; ip -6 rule; nft list ruleset; cat /run/continuous/*.json"),
-            (client, "network-journal", "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager"),
-            (client, "udp-state", "ss -uanp; ${pkgs.conntrack-tools}/bin/conntrack -L -p udp --dst 192.0.2.30"),
-            (peer, "traffic", "systemctl status exit-continuous --no-pager; cat /run/continuous/*.json"),
-            (target, "observations", "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl"),
-            (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
-        ]):
-      ''
-  )
-  + indentBody ''
-    import ipaddress
-    import json
-    import shlex
-
-    compose_command = "docker compose -p network-workflow -f ${compose}"
-    compose_exec = compose_command + " exec -T --interactive=false app"
-
-    def udp_probe_cmd(host, port, expected, payload="host-access", source_ip=None, netns_pid_cmd=None):
-        bind_stmt = f"s.bind(({source_ip!r}, 0)); " if source_ip else ""
-        script = (
-            "import socket; "
-            "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-            "s.settimeout(2.0); "
-            + bind_stmt
-            + f"s.sendto({payload.encode()!r}, ({host!r}, {port})); "
-            + "data = s.recv(256).decode().strip(); "
-            + f"assert data == {expected!r}, (data, {expected!r})"
-        )
-        py_cmd = "python3 -c " + shlex.quote(script)
-        if netns_pid_cmd is not None:
-            return f'pid=$({netns_pid_cmd}) && test -n "$pid" && nsenter -n -t "$pid" {py_cmd}'
-        return py_cmd
-
-    def container_start(node):
-        node.wait_for_unit("site-container-network.service")
-        node.succeed("docker load -i ${containerImage}", timeout=120)
-        node.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
-        node.succeed(compose_command + " up -d", timeout=60)
-
-    def container_request(node, command):
-        try:
-            node.wait_until_succeeds("timeout -k 2 15 sh -c " + shlex.quote(command), timeout=60)
-        except Exception as error:
-            runtime["collect_failure"](error, [
-                (node, "container-services", "journalctl -u site-container-network -u systemd-resolved -n 80 --no-pager"),
-                (node, "container-routes", "ip -4 rule show; ip -6 rule show; ip -4 route show table all; ip -6 route show table all; ip -j address"),
-                (node, "container-firewall", "nft list ruleset"),
-                (node, "container-dns", "docker exec ordinary cat /etc/resolv.conf; docker network ls"),
-                (node, "container-ipv6", compose_exec + " ip -6 route; " + compose_exec + " ip -6 neigh"),
-            ])
-            raise
-
-    def container_web(node, proxy_source, ipv6=False, lockdown_client=False):
-        names = ("web.direct.test", "web.proxy.test") if lockdown_client else ("www.example.cn", "www.example.org")
-        sources = ("192.168.1.10" if lockdown_client else proxy_source, proxy_source)
-        checks = [
-            command + " sh -c " + shlex.quote(
-                f'observed=$(curl -4 --noproxy "*" --max-time 6 -sSf http://{name}:18080/container) && test "$observed" = {source}'
-            )
-            for command in ("docker exec ordinary", compose_exec)
-            for name, source in zip(names, sources)
-        ]
-        if ipv6:
-            checks.append(
-                compose_exec + " sh -c " + shlex.quote(
-                    'observed=$(curl -6 --noproxy "*" --max-time 6 -sSf "http://[2001:db8:2::30]:18080/container") && test "$observed" = 2001:db8:10::20'
-                )
-            )
-        container_request(
-            node,
-            'pids=""; '
-            + " ".join(f'({check}) & pids="$pids $!";' for check in checks)
-            + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"',
-        )
-
-    def container_local(node, address="192.168.1.10", lockdown_client=False):
-        container_request(node, compose_exec + " curl --max-time 6 -fsS http://web:8080 | grep -Fx 'container service'")
-        for host in ("127.0.0.1", address):
-            container_request(node, "curl --max-time 6 -fsS http://" + host + ":18084 | grep -Fx 'container service'")
-        gateway = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.Gateway}}'").strip()
-        source = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.IPAddress}}'").strip()
-        container_request(node, f"docker exec ordinary curl --max-time 6 -fsS http://{gateway}:18080/host | grep -Fx {source}")
-        container_request(
-            node,
-            udp_probe_cmd(gateway, 18081, source, netns_pid_cmd="docker inspect -f '{{.State.Pid}}' ordinary"),
-        )
-        # A custom bridge has the same host-service contract as docker0.
-        custom = node.succeed(compose_command + " ps -q app").strip()
-        network = json.loads(node.succeed("docker inspect " + custom))[0]["NetworkSettings"]["Networks"]
-        custom_network = next(iter(network.values()))
-        for command, endpoint, expected in ((compose_exec, custom_network["Gateway"], custom_network["IPAddress"]),
-                                             ("docker exec ordinary", address, source)):
-            container_request(node, f"{command} curl --max-time 6 -fsS http://{endpoint}:18080/host | grep -Fx {expected}")
-        # A wildcard UDP socket replies from the egress interface's address.
-        # Use each bridge's gateway for connected UDP clients; TCP also covers
-        # access through the host's physical-interface address above.
-        container_request(
-            node,
-            udp_probe_cmd(
-                custom_network["Gateway"],
-                18081,
-                custom_network["IPAddress"],
-                netns_pid_cmd="docker inspect -f '{{.State.Pid}}' " + shlex.quote(custom),
-            ),
-        )
-        name = "web.proxy.test" if lockdown_client else "www.example.org"
-        intercepted_dns(node, name, ["", "docker exec ordinary ", compose_exec + " "], use_fake_ip=lockdown_client)
-        shared_cache(node, verify_bridge_isolation=lockdown_client)
-
-    def shared_cache(node, verify_bridge_isolation=False):
-        # Every client downloads real NAR bytes through the hardened host
-        # service. A separate OCI integration verifies signature acceptance by
-        # native Nix; this scenario exercises the network and service lifecycle.
-        node.wait_for_unit("oranc.service")
-        narinfo = node.succeed("curl --max-time 15 -fsS ${cacheURI}/${
-          builtins.substring 0 32 (builtins.baseNameOf cachePayload)
-        }.narinfo")
-        fields = dict(line.split(": ", 1) for line in narinfo.splitlines() if ": " in line)
-        assert fields["StorePath"] == "${cachePayload}" and fields["Sig"].startswith("network-cache-test:"), fields
-        nar_url = "${cacheURI}/" + fields["URL"]
-        for prefix in ("", "docker exec ordinary ", compose_exec + " "):
-            command = "set -eu; curl --max-time 15 -fsS " + shlex.quote(nar_url) + " -o /tmp/cache-payload.nar.zst; "
-            command += "zstd -dc /tmp/cache-payload.nar.zst | sha256sum | cut -d' ' -f1 | grep -Fx " + cache_nar_hash
-            container_request(node, prefix + "sh -c " + shlex.quote(command))
-
-        node.wait_for_unit("harmonia.socket")
-        node.wait_for_unit("harmonia.service")
-        cache_info = node.succeed("curl --max-time 5 -fsS ${caches.hostStore.uri}/nix-cache-info")
-        info_fields = dict(line.split(": ", 1) for line in cache_info.splitlines() if ": " in line)
-        assert info_fields.get("StoreDir") == "/nix/store" and info_fields.get("Priority") == "${toString caches.hostStore.priority}", info_fields
-        system_path = node.succeed("readlink -f /run/current-system").strip()
-        system_hash = system_path.removeprefix("/nix/store/")[:32]
-        store_narinfo = node.succeed(f"curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo")
-        store_fields = dict(line.split(": ", 1) for line in store_narinfo.splitlines() if ": " in line)
-        assert store_fields["StorePath"] == system_path, store_fields
-        store_nar_url = "${caches.hostStore.uri}/" + store_fields["URL"]
-        for prefix in ("", "docker exec ordinary ", compose_exec + " "):
-            command = "set -eu; curl --max-time 15 -fsS -H 'Accept-Encoding: zstd' " + shlex.quote(store_nar_url) + " -o /tmp/host-store.nar.zst; "
-            command += "test -s /tmp/host-store.nar.zst"
-            container_request(node, prefix + "sh -c " + shlex.quote(command))
-        if verify_bridge_isolation:
-            target.succeed("ip route replace ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
-            try:
-                target.fail("curl --max-time 2 -fsS ${caches.hostStore.uri}/nix-cache-info")
-            finally:
-                target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
-            node.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
-
-    def fake_address(node, name, kind="A", transport=""):
-        address = node.succeed(f"dig {transport} +time=3 +tries=1 +short {name} {kind}").strip()
-        pool = "198.18.0.0/15" if kind == "A" else "2001:2::/48"
-        assert ipaddress.ip_address(address) in ipaddress.ip_network(pool), (name, address)
-        return address
-
-    def intercepted_dns(node, name, prefixes, dual=False, use_fake_ip=False):
-        expected = fake_address(node, name) if use_fake_ip else "198.51.100.30"
-        servers = ["203.0.113.53"] + (["2001:db8:ffff::53"] if dual else [])
-        for prefix in prefixes:
-            for server in servers:
-                for transport in ("", "+tcp"):
-                    container_request(node, f"{prefix}dig @{server} {transport} +time=3 +tries=1 +short {name} A | grep -Fx {expected}")
-
-    # Observe the first cold boot as well as later shutdown/crash recovery.
-    target.start()
-    upstream.start()
-    target.wait_for_unit("observer.service")
-    target.wait_for_open_port(18082, addr="2001:db8:2::30")
-    upstream.wait_for_unit("proxy.service")
-    upstream.wait_for_open_port(24001)
-    target.wait_for_unit("headscale.service")
-    target.wait_for_open_port(443, addr="192.168.1.30")
-    target.wait_for_unit("docker-registry.service")
-    target.wait_for_unit("notification-fixture.service")
-    target.succeed("mkdir -p /persist/tools/tmp/devtools/network /persist/tools/.github/workflows; git init -q /persist/tools")
-  ''
-  + lib.optionalString isDns (indentBody ''
-    with subtest("development tool policies support their ordinary workflows"):
-        directory = "/persist/tools/tmp/devtools/network"
-        configs = {
-            "proxy.json": {"listen-addrs": ["127.0.0.1"], "listen-ports": [11554], "upstream": ["192.168.1.20:53"]},
-            "sing-box.json": {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 11080}],
-                              "outbounds": [{"type": "direct", "tag": "direct"}]},
-            "collector.json": {"pipelines": [
-                {"name": "input", "dnstap": {"sock-path": directory + "/dnstap.sock"}, "routing-policy": {"forward": ["output"]}},
-                {"name": "output", "stdout": {"mode": "json", "flush-interval": 0.1}}]},
-        }
-        for filename, config in configs.items():
-            target.succeed("printf %s " + shlex.quote(json.dumps(config)) + " > " + directory + "/" + filename)
-        lua = 'setLocal("127.0.0.1:11553")\nsetACL({"127.0.0.0/8"})\nnewServer({address="127.0.0.1:11554"})\n'
-        lua += 'local log=newFrameStreamUnixLogger("' + directory + '/dnstap.sock")\naddAction(AllRule(),DnstapLogAction("devtools",log))\n'
-        target.succeed("printf %s " + shlex.quote(lua) + " > " + directory + "/dnsdist.conf")
-        workflow = 'name: fixture\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready\n'
-        target.succeed("printf %s " + shlex.quote(workflow) + " > /persist/tools/.github/workflows/check.yml")
-        target.succeed("cd /persist/tools; ${devTools.actionlint}/bin/actionlint")
-        for name, command in (
-            ("collector", "${devTools.dns-collector}/bin/go-dnscollector -config collector.json"),
-            ("dnsproxy", "${devTools.dnsproxy}/bin/dnsproxy --config-path proxy.json"),
-        ):
-            target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
-        target.wait_until_succeeds(f"test -S {directory}/dnstap.sock")
-        target.wait_for_open_port(11554, addr="127.0.0.1")
-        for name, command in (
-            ("dnsdist", "${devTools.dnsdist}/bin/dnsdist --supervised --disable-syslog -C dnsdist.conf"),
-            ("proxy", "${devTools.sing-box}/bin/sing-box run -c sing-box.json"),
-        ):
-            target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
-        target.wait_for_open_port(11080, addr="127.0.0.1")
-        target.wait_until_succeeds(
-            "dig @127.0.0.1 -p 11553 +short tools.example.org | grep -Fx 192.168.1.20 && "
-            "journalctl -u devtools-collector --no-pager | grep -q tools.example.org"
-        )
-        target.succeed("curl --fail --max-time 15 --proxy socks5h://127.0.0.1:11080 http://198.51.100.30:18080/")
-        target.succeed("systemctl stop devtools-collector devtools-dnsproxy devtools-dnsdist devtools-proxy")
-  '')
-  + indentBody ''
-    target.succeed("umask 077; nix key generate-secret --key-name network-cache-test > /run/cache-signing-key")
-    publisher = "${devTools.oranc}/bin/oranc push --registry cache.test.nix:5000 --repository synthetic/network-cache --no-closure --parallel 1 --zstd-level 3"
-    publisher = "cd /persist/tools; " + 'ORANC_SIGNING_KEY="$(cat /run/cache-signing-key)" ' + publisher
-    target.succeed(publisher + " initialize --priority 41")
-    target.succeed(publisher + " <<'PATHS'\n${cachePayload}\nPATHS")
-    cache_nar_hash = target.succeed("nix hash path --type sha256 --base16 ${cachePayload}").strip()
-  ''
-  + (
-    if isDns then
-      indentBody ''
-        for node, address in ((dnsOnly, "192.168.1.11"), (dnsProxy, "192.168.1.12")):
-            node.start()
-            node.wait_for_unit("multi-user.target")
-            node.wait_for_unit("site-dns.service")
-            container_start(node)
-            container_web(node, address)
-            container_local(node, address)
-            node.wait_until_succeeds("su -s /bin/sh sender -c 'bark 独立网络能力通知'", timeout=180)
-            deliveries = [json.loads(line) for line in target.succeed("cat /run/notification-fixture/events.jsonl").splitlines()]
-            delivered = [event for event in deliveries if event["status"] == 200 and
-                         event["body"].get("aps", {}).get("alert", {}).get("body") == "独立网络能力通知"]
-            assert any(event["peer"] == address for event in delivered), delivered
-            node.succeed("network-ipv6 off; network-policy apply; systemctl restart site-dns")
-            node.succeed("network-ipv6 status")
-            container_web(node, address)
-            assert node.succeed("dig +short www.example.org AAAA").strip() == ""
-            node.succeed("su -s /bin/sh sender -c 'bark IPv4网络通知'")
-            if node == dnsProxy:
-                node.succeed("curl --proxy socks5h://127.0.0.1:10800 --max-time 8 -sSf http://www.example.org:18080/family")
-                aliases = json.loads(node.succeed("cat /run/site-network-policy/current/dns-groups.json"))
-                assert aliases["hideme"] == aliases["global"], aliases
-            node.succeed("network-ipv6 on")
-            node.succeed("network-ipv6 status")
-            node.succeed("dig +short www.example.org AAAA | grep ':'")
-            intercepted_dns(node, "www.example.org", ["", "docker exec ordinary "], dual=True)
-            runtime["release_guest"](node)
-      ''
-    else
-      indentBody ''
+    with runtime["scenario"]([client, peer, target, upstream], lambda: [
+        (client, "network-state", "systemctl --failed --no-pager; ip rule; ip -6 rule; nft list ruleset; cat /run/continuous/*.json"),
+        (client, "network-journal", "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager"),
+        (client, "udp-state", "ss -uanp; ${pkgs.conntrack-tools}/bin/conntrack -L -p udp --dst 192.0.2.30"),
+        (peer, "traffic", "systemctl status exit-continuous --no-pager; cat /run/continuous/*.json"),
+        (target, "observations", "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl"),
+        (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
+    ]):
         from collections import Counter
         from pathlib import Path
         import time
+        import ipaddress
+        import json
+        import shlex
 
+        compose_command = "docker compose -p network-workflow -f ${compose}"
+        compose_exec = compose_command + " exec -T --interactive=false app"
+
+        def udp_probe_cmd(host, port, expected, payload="host-access", source_ip=None, netns_pid_cmd=None):
+            bind_stmt = f"s.bind(({source_ip!r}, 0)); " if source_ip else ""
+            script = (
+                "import socket; "
+                "s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                "s.settimeout(2.0); "
+                + bind_stmt
+                + f"s.sendto({payload.encode()!r}, ({host!r}, {port})); "
+                + "data = s.recv(256).decode().strip(); "
+                + f"assert data == {expected!r}, (data, {expected!r})"
+            )
+            py_cmd = "python3 -c " + shlex.quote(script)
+            if netns_pid_cmd is not None:
+                return f'pid=$({netns_pid_cmd}) && test -n "$pid" && nsenter -n -t "$pid" {py_cmd}'
+            return py_cmd
+
+        def container_start(node):
+            node.wait_for_unit("site-container-network.service")
+            node.succeed("docker load -i ${containerImage}", timeout=120)
+            node.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
+            node.succeed(compose_command + " up -d", timeout=60)
+
+        def container_request(node, command):
+            try:
+                node.wait_until_succeeds("timeout -k 2 15 sh -c " + shlex.quote(command), timeout=60)
+            except Exception as error:
+                runtime["collect_failure"](error, [
+                    (node, "container-services", "journalctl -u site-container-network -u systemd-resolved -n 80 --no-pager"),
+                    (node, "container-routes", "ip -4 rule show; ip -6 rule show; ip -4 route show table all; ip -6 route show table all; ip -j address"),
+                    (node, "container-firewall", "nft list ruleset"),
+                    (node, "container-dns", "docker exec ordinary cat /etc/resolv.conf; docker network ls"),
+                    (node, "container-ipv6", compose_exec + " ip -6 route; " + compose_exec + " ip -6 neigh"),
+                ])
+                raise
+
+        def container_web(node, proxy_source, ipv6=False, lockdown_client=False):
+            names = ("web.direct.test", "web.proxy.test") if lockdown_client else ("www.example.cn", "www.example.org")
+            sources = ("192.168.1.10" if lockdown_client else proxy_source, proxy_source)
+            checks = [
+                command + " sh -c " + shlex.quote(
+                    f'observed=$(curl -4 --noproxy "*" --max-time 6 -sSf http://{name}:18080/container) && test "$observed" = {source}'
+                )
+                for command in ("docker exec ordinary", compose_exec)
+                for name, source in zip(names, sources)
+            ]
+            if ipv6:
+                checks.append(
+                    compose_exec + " sh -c " + shlex.quote(
+                        'observed=$(curl -6 --noproxy "*" --max-time 6 -sSf "http://[2001:db8:2::30]:18080/container") && test "$observed" = 2001:db8:10::20'
+                    )
+                )
+            container_request(
+                node,
+                'pids=""; '
+                + " ".join(f'({check}) & pids="$pids $!";' for check in checks)
+                + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"',
+            )
+
+        def container_local(node, address="192.168.1.10", lockdown_client=False):
+            container_request(node, compose_exec + " curl --max-time 6 -fsS http://web:8080 | grep -Fx 'container service'")
+            for host in ("127.0.0.1", address):
+                container_request(node, "curl --max-time 6 -fsS http://" + host + ":18084 | grep -Fx 'container service'")
+            gateway = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.Gateway}}'").strip()
+            source = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.IPAddress}}'").strip()
+            container_request(node, f"docker exec ordinary curl --max-time 6 -fsS http://{gateway}:18080/host | grep -Fx {source}")
+            container_request(
+                node,
+                udp_probe_cmd(gateway, 18081, source, netns_pid_cmd="docker inspect -f '{{.State.Pid}}' ordinary"),
+            )
+            # A custom bridge has the same host-service contract as docker0.
+            custom = node.succeed(compose_command + " ps -q app").strip()
+            network = json.loads(node.succeed("docker inspect " + custom))[0]["NetworkSettings"]["Networks"]
+            custom_network = next(iter(network.values()))
+            for command, endpoint, expected in ((compose_exec, custom_network["Gateway"], custom_network["IPAddress"]),
+                                                 ("docker exec ordinary", address, source)):
+                container_request(node, f"{command} curl --max-time 6 -fsS http://{endpoint}:18080/host | grep -Fx {expected}")
+            # A wildcard UDP socket replies from the egress interface's address.
+            # Use each bridge's gateway for connected UDP clients; TCP also covers
+            # access through the host's physical-interface address above.
+            container_request(
+                node,
+                udp_probe_cmd(
+                    custom_network["Gateway"],
+                    18081,
+                    custom_network["IPAddress"],
+                    netns_pid_cmd="docker inspect -f '{{.State.Pid}}' " + shlex.quote(custom),
+                ),
+            )
+            name = "web.proxy.test" if lockdown_client else "www.example.org"
+            intercepted_dns(node, name, ["", "docker exec ordinary ", compose_exec + " "], use_fake_ip=lockdown_client)
+            shared_cache(node, verify_bridge_isolation=lockdown_client)
+
+        def shared_cache(node, verify_bridge_isolation=False):
+            # Every client downloads real NAR bytes through the hardened host
+            # service. A separate OCI integration verifies signature acceptance by
+            # native Nix; this scenario exercises the network and service lifecycle.
+            node.wait_for_unit("oranc.service")
+            narinfo = node.succeed("curl --max-time 15 -fsS ${cacheURI}/${
+              builtins.substring 0 32 (builtins.baseNameOf cachePayload)
+            }.narinfo")
+            fields = dict(line.split(": ", 1) for line in narinfo.splitlines() if ": " in line)
+            assert fields["StorePath"] == "${cachePayload}" and fields["Sig"].startswith("network-cache-test:"), fields
+            nar_url = "${cacheURI}/" + fields["URL"]
+            for prefix in ("", "docker exec ordinary ", compose_exec + " "):
+                command = "set -eu; curl --max-time 15 -fsS " + shlex.quote(nar_url) + " -o /tmp/cache-payload.nar.zst; "
+                command += "zstd -dc /tmp/cache-payload.nar.zst | sha256sum | cut -d' ' -f1 | grep -Fx " + cache_nar_hash
+                container_request(node, prefix + "sh -c " + shlex.quote(command))
+
+            node.wait_for_unit("harmonia.socket")
+            node.wait_for_unit("harmonia.service")
+            cache_info = node.succeed("curl --max-time 5 -fsS ${caches.hostStore.uri}/nix-cache-info")
+            info_fields = dict(line.split(": ", 1) for line in cache_info.splitlines() if ": " in line)
+            assert info_fields.get("StoreDir") == "/nix/store" and info_fields.get("Priority") == "${toString caches.hostStore.priority}", info_fields
+            system_path = node.succeed("readlink -f /run/current-system").strip()
+            system_hash = system_path.removeprefix("/nix/store/")[:32]
+            store_narinfo = node.succeed(f"curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo")
+            store_fields = dict(line.split(": ", 1) for line in store_narinfo.splitlines() if ": " in line)
+            assert store_fields["StorePath"] == system_path, store_fields
+            store_nar_url = "${caches.hostStore.uri}/" + store_fields["URL"]
+            for prefix in ("", "docker exec ordinary ", compose_exec + " "):
+                command = "set -eu; curl --max-time 15 -fsS -H 'Accept-Encoding: zstd' " + shlex.quote(store_nar_url) + " -o /tmp/host-store.nar.zst; "
+                command += "test -s /tmp/host-store.nar.zst"
+                container_request(node, prefix + "sh -c " + shlex.quote(command))
+            if verify_bridge_isolation:
+                target.succeed("ip route replace ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
+                try:
+                    target.fail("curl --max-time 2 -fsS ${caches.hostStore.uri}/nix-cache-info")
+                finally:
+                    target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
+                node.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
+
+        def fake_address(node, name, kind="A", transport=""):
+            address = node.succeed(f"dig {transport} +time=3 +tries=1 +short {name} {kind}").strip()
+            pool = "198.18.0.0/15" if kind == "A" else "2001:2::/48"
+            assert ipaddress.ip_address(address) in ipaddress.ip_network(pool), (name, address)
+            return address
+
+        def intercepted_dns(node, name, prefixes, dual=False, use_fake_ip=False):
+            expected = fake_address(node, name) if use_fake_ip else "198.51.100.30"
+            servers = ["203.0.113.53"] + (["2001:db8:ffff::53"] if dual else [])
+            for prefix in prefixes:
+                for server in servers:
+                    for transport in ("", "+tcp"):
+                        container_request(node, f"{prefix}dig @{server} {transport} +time=3 +tries=1 +short {name} A | grep -Fx {expected}")
+
+        # Observe the first cold boot as well as later shutdown/crash recovery.
+        target.start()
+        upstream.start()
+        target.wait_for_unit("observer.service")
+        target.wait_for_open_port(18082, addr="2001:db8:2::30")
+        upstream.wait_for_unit("proxy.service")
+        upstream.wait_for_open_port(24001)
+        target.wait_for_unit("headscale.service")
+        target.wait_for_open_port(443, addr="192.168.1.30")
+        target.wait_for_unit("docker-registry.service")
+        target.wait_for_unit("notification-fixture.service")
+        target.succeed("mkdir -p /persist/tools/tmp/devtools/network /persist/tools/.github/workflows; git init -q /persist/tools")
+        with subtest("development tool policies support their ordinary workflows"):
+            directory = "/persist/tools/tmp/devtools/network"
+            configs = {
+                "proxy.json": {"listen-addrs": ["127.0.0.1"], "listen-ports": [11554], "upstream": ["192.168.1.20:53"]},
+                "sing-box.json": {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 11080}],
+                                  "outbounds": [{"type": "direct", "tag": "direct"}]},
+                "collector.json": {"pipelines": [
+                    {"name": "input", "dnstap": {"sock-path": directory + "/dnstap.sock"}, "routing-policy": {"forward": ["output"]}},
+                    {"name": "output", "stdout": {"mode": "json", "flush-interval": 0.1}}]},
+            }
+            for filename, config in configs.items():
+                target.succeed("printf %s " + shlex.quote(json.dumps(config)) + " > " + directory + "/" + filename)
+            lua = 'setLocal("127.0.0.1:11553")\nsetACL({"127.0.0.0/8"})\nnewServer({address="127.0.0.1:11554"})\n'
+            lua += 'local log=newFrameStreamUnixLogger("' + directory + '/dnstap.sock")\naddAction(AllRule(),DnstapLogAction("devtools",log))\n'
+            target.succeed("printf %s " + shlex.quote(lua) + " > " + directory + "/dnsdist.conf")
+            workflow = 'name: fixture\non: push\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ready\n'
+            target.succeed("printf %s " + shlex.quote(workflow) + " > /persist/tools/.github/workflows/check.yml")
+            target.succeed("cd /persist/tools; ${devTools.actionlint}/bin/actionlint")
+            for name, command in (
+                ("collector", "${devTools.dns-collector}/bin/go-dnscollector -config collector.json"),
+                ("dnsproxy", "${devTools.dnsproxy}/bin/dnsproxy --config-path proxy.json"),
+            ):
+                target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
+            target.wait_until_succeeds(f"test -S {directory}/dnstap.sock")
+            target.wait_for_open_port(11554, addr="127.0.0.1")
+            for name, command in (
+                ("dnsdist", "${devTools.dnsdist}/bin/dnsdist --supervised --disable-syslog -C dnsdist.conf"),
+                ("proxy", "${devTools.sing-box}/bin/sing-box run -c sing-box.json"),
+            ):
+                target.succeed(f"systemd-run --unit=devtools-{name} --property=WorkingDirectory={directory} {command}")
+            target.wait_for_open_port(11080, addr="127.0.0.1")
+            target.wait_until_succeeds(
+                "dig @127.0.0.1 -p 11553 +short tools.example.org | grep -Fx 192.168.1.20 && "
+                "journalctl -u devtools-collector --no-pager | grep -q tools.example.org"
+            )
+            target.succeed("curl --fail --max-time 15 --proxy socks5h://127.0.0.1:11080 http://198.51.100.30:18080/")
+            target.succeed("systemctl stop devtools-collector devtools-dnsproxy devtools-dnsdist devtools-proxy")
+        target.succeed("umask 077; nix key generate-secret --key-name network-cache-test > /run/cache-signing-key")
+        publisher = "${devTools.oranc}/bin/oranc push --registry cache.test.nix:5000 --repository synthetic/network-cache --no-closure --parallel 1 --zstd-level 3"
+        publisher = "cd /persist/tools; " + 'ORANC_SIGNING_KEY="$(cat /run/cache-signing-key)" ' + publisher
+        target.succeed(publisher + " initialize --priority 41")
+        target.succeed(publisher + " <<'PATHS'\n${cachePayload}\nPATHS")
+        cache_nar_hash = target.succeed("nix hash path --type sha256 --base16 ${cachePayload}").strip()
         exit_active = False
         containers_active = False
 
         def ready_underlay():
             client.wait_until_succeeds("python3 -c 'import json; assert json.load(open(\"/run/site-network-underlay/underlay.json\"))[\"interface\"] == \"eth1\"'", timeout=90)
+
+        def proxy_inactive():
+            client.wait_until_succeeds(
+                "test $(systemctl show sing-box -p ActiveState --value) = inactive && "
+                "test $(systemctl show sing-box -p Result --value) = success"
+            )
+            assert client.succeed("systemctl --failed --plain --no-legend --no-pager").strip() == ""
+
+        def offline_underlay():
+            client.wait_until_succeeds("grep -Fx null /run/site-network-underlay/underlay.json", timeout=30)
 
         peer.start()
         peer.wait_for_unit("tailscaled.service")
@@ -1077,9 +854,18 @@ in
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
         )
-        # The underlay watcher stops the proxy while replacing its first binding.
-        # Installed capture routes do not mean that transition has finished.
         ready_underlay()
+        with subtest("cold boot waits for credentials and ignores an addressless physical default"):
+            client.wait_for_unit("multi-user.target")
+            client.succeed("test ! -e /run/provider.json")
+            proxy_inactive()
+            client.succeed("ip link set eth2 up", "ip -4 route add default dev eth2 metric 1")
+            try:
+                client.succeed("test -e /sys/class/net/eth2/device && test -z \"$(ip -4 -o addr show dev eth2 scope global)\"")
+                probe = "import sys; sys.path.insert(0, '${../../scripts/network}'); import underlay; assert underlay.observe()['interface'] == 'eth1'"
+                client.succeed("python3 -c " + shlex.quote(probe))
+            finally:
+                client.succeed("ip -4 route del default dev eth2 metric 1")
         provider = {"outbounds": [{"type": "hysteria2", "tag": "synthetic", "server": "192.168.1.20", "server_port": 4443,
           "password": "public-test-fixture-only", "tls": {"enabled": True, "server_name": "dns.test.nix", "certificate_path": "${certificates.ca.cert}"}}]}
         provider_text = shlex.quote("// synthetic nodes\n" + json.dumps(provider))
@@ -1530,37 +1316,6 @@ in
         direct_ready()
         tailnet()
         client.succeed("network-policy check")
-        def publish_rules(domains):
-            source = json.dumps({"version": 3, "rules": [{"domain": domains}]})
-            upstream.succeed("printf '%s' " + shlex.quote(source) + " > /run/rule-source/domains.json; "
-                             + "${pkgs.sing-box}/bin/sing-box rule-set compile /run/rule-source/domains.json -o /run/rule-source/domains.srs")
-        def rules_status():
-            return json.loads(user("network-policy rules-status"))
-        initial_rules = rules_status()["active"]
-        user("dig @127.0.0.1 -p 5300 +short initial.policy.example A | grep -Fx 192.0.2.30")
-        publish_rules(["initial.policy.example", "updated.policy.example"])
-        policy_pids = client.succeed("systemctl show site-dns sing-box -p MainPID")
-        client.succeed("systemctl start site-network-rules-update")
-        pending_rules = rules_status()["pending"]
-        assert pending_rules and rules_status()["active"] == initial_rules
-        assert client.succeed("systemctl show site-dns sing-box -p MainPID") == policy_pids
-        user("dig @127.0.0.1 -p 5300 +short updated.policy.example A | grep -Fx 198.51.100.30")
-        assert http("updated.policy.example") in {"192.168.1.20", "2001:db8:10::20"}
-        # A malformed download retains both the usable rules and the validated candidate.
-        upstream.succeed("printf invalid-srs > /run/rule-source/domains.srs")
-        client.fail("systemctl start site-network-rules-update")
-        assert rules_status()["pending"] == pending_rules
-        client.succeed("systemctl start site-network-rules-apply@" + pending_rules["id"])
-        healthy()
-        assert rules_status()["active"] == pending_rules and rules_status()["pending"] is None
-        user("dig @127.0.0.1 -p 5300 +short updated.policy.example A | grep -Fx 192.0.2.30")
-        assert http("updated.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
-        publish_rules(["initial.policy.example", "updated.policy.example", "pending.policy.example"])
-        client.succeed("systemctl start site-network-rules-update")
-        persisted_pending = rules_status()["pending"]
-        checked = rules_status()["checked"]
-        client.succeed("systemctl start site-network-rules-schedule")
-        assert rules_status()["checked"] == checked
         generation = client.succeed("readlink /run/site-network-policy/current")
         client.succeed("install -d -m700 /var/lib/network-policy/route.d; printf '%s' '{\"rules\":[{\"rule_set\":\"missing\",\"outbound\":\"direct\"}]}' > /var/lib/network-policy/route.d/05-local.json")
         client.fail("network-policy apply")
@@ -1694,10 +1449,21 @@ in
             client.succeed("systemctl --no-block start " + unit)
             client.succeed("systemctl --no-block restart site-network-connect sing-box")
             healthy()
-        client.succeed("network-lockdown disconnect")
-        blocked()
-        client.succeed("network-lockdown connect")
-        healthy()
+        with subtest("manual disconnect survives physical link changes"):
+            client.succeed("network-lockdown disconnect")
+            proxy_inactive()
+            blocked()
+            client.succeed("nmcli connection down underlay")
+            offline_underlay()
+            proxy_inactive()
+            client.succeed("nmcli connection up underlay")
+            ready_underlay()
+            client.succeed("network-policy reconcile-runtime")
+            proxy_inactive()
+            assert "Disconnected" in client.succeed("network-lockdown status")
+            blocked()
+            client.succeed("network-lockdown connect")
+            healthy()
         # Separate abrupt daemon loss from tunnel loss. A graceful service stop
         # cannot establish either of these failure boundaries.
         with subtest("abrupt mullvad-daemon loss preserves lockdown"):
@@ -1791,7 +1557,8 @@ in
         traffic_checkpoint("transition")
         client.succeed("nmcli connection down underlay")
         blocked()
-        client.wait_until_succeeds("python3 -c 'import json; state=json.load(open(\"/run/site-network-underlay/underlay.json\")); assert state is None or state[\"interface\"] != \"eth1\"'", timeout=30)
+        offline_underlay()
+        proxy_inactive()
         traffic_checkpoint("transition")
         client.succeed("nmcli connection up underlay")
         ready_underlay()
@@ -1815,6 +1582,7 @@ in
             client.succeed("journalctl --namespace=network -u site-dns-events -o cat --no-pager | network-dns-log --name after-rotation.direct.test | grep 192.0.2.30")
             client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
             client.succeed("test -s /var/log/mullvad-vpn/daemon.log.1.gz")
+            proxy_inactive()
             blocked()  # runtime provider deliberately absent; no permissive startup.
             client.wait_for_unit("tailscaled.service")
             client.wait_until_succeeds(direct_ping, timeout=90)
@@ -1837,10 +1605,6 @@ in
                 for kind in ("A", "AAAA"):
                     opaque_egress(fake_address(client, "web.direct.test", kind), {"192.168.1.10", "2001:db8:10::10"})
             user("dig @127.0.0.1 -p 5300 +short persisted.policy.example A | grep -Fx 192.0.2.30")
-            assert rules_status()["active"] == pending_rules
-            assert rules_status()["pending"] == persisted_pending
-            user("dig @127.0.0.1 -p 5300 +short updated.policy.example A | grep -Fx 192.0.2.30")
-            user("dig @127.0.0.1 -p 5300 +short pending.policy.example A | grep -Fx 198.51.100.30")
             assert http("persisted.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
             assert fake_address(peer, "persisted.policy.example") == fake_address(client, "persisted.policy.example")
             exit_dns()
@@ -1873,6 +1637,5 @@ in
         for flow in flows:
             assert any(key[:4] == flow and count >= 2 for key, count in connections.items()), "no reused socket for " + str(flow)
         print(json.dumps({"continuous_remote_observations": len(continuous), "flows": {"/".join(k): v for k, v in flows.items()}, "unexpected_sources": 0}))
-      ''
-  );
+  '';
 }

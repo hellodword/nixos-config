@@ -340,17 +340,8 @@ rec {
     inherit pkgs userName;
     config = laptop.config;
   };
-  vm-network-dns = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network.nix {
-      inherit inputs;
-      mode = "dns";
-    }
-  );
   vm-network = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network.nix {
-      inherit inputs;
-      mode = "lockdown";
-    }
+    import ../tests/vm/network.nix { inherit inputs; }
   );
   vm-desktop = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/desktop.nix { inherit inputs; }
@@ -368,7 +359,6 @@ rec {
         inherit name;
         path = builtins.getAttr name {
           inherit
-            vm-network-dns
             vm-network
             vm-desktop
             vm-applications
@@ -379,7 +369,6 @@ rec {
         };
       })
       [
-        "vm-network-dns"
         "vm-network"
         "vm-desktop"
         "vm-applications"

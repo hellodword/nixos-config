@@ -4,8 +4,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import tempfile
 import time
+
+import policy_state
+import underlay
 
 ROOT = Path("/run/site-network-policy")
 SYSCTL = Path("/proc/sys/net/ipv6/conf")
@@ -56,25 +58,12 @@ def run(*args, check=True, data=None, timeout=90):
 
 
 def state(root=ROOT):
-    path = root / "ipv6-state.json"
-    return json.loads(path.read_text()) if path.exists() else None
+    return policy_state.read(root / "ipv6-state.json")
 
 
 def ipv4_only(root=ROOT):
     current = state(root)
     return current["ipv4_only"] if current else not configuration()["enable"]
-
-
-def save(root, value):
-    fd, temporary = tempfile.mkstemp(prefix=".ipv6-", dir=root)
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(value, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, root / "ipv6-state.json")
-    finally:
-        Path(temporary).unlink(missing_ok=True)
 
 
 def active(unit):
@@ -194,7 +183,7 @@ def interfaces(only4):
 
 def initialize(root=ROOT):
     current = state(root) or {"override": None, "ipv4_only": not configuration()["enable"], "phase": "ready"}
-    save(root, current)
+    policy_state.save(root / "ipv6-state.json", current)
     guard(current["ipv4_only"])
     if current["ipv4_only"]:
         interfaces(True)
@@ -230,39 +219,31 @@ def wait_dad(timeout=5):
         time.sleep(min(0.1, max(0, deadline - time.monotonic())))
 
 
-def transition(root, only4, apply_policy, wait_policy, lockdown=False, tailscale=False):
-    """Keep external IPv6 blocked while coordinating the transition."""
-    import underlay
+def configure_family(only4):
+    interfaces(only4)
+    if not only4:
+        wait_dad()
+    policy_state.save(underlay.STATE, underlay.observe(only4))
+    run("systemctl", "restart", "site-network-routing.service")
+
+
+def transition(root, only4, disconnect, apply_policy, tailscale=False):
+    """Keep external IPv6 blocked until interfaces and consumers agree."""
+    previous = state(root)
+    previous_only4 = ipv4_only(root)
     current = {"override": not only4, "ipv4_only": only4, "phase": "applying"}
-    guard(True, allow_loopback=not only4)
-    save(root, current)
-    watching = lockdown and active("site-network-underlay.service")
     tail_active = tailscale and active("tailscaled.service")
+    guard(True, allow_loopback=not only4)
+    policy_state.save(root / "ipv6-state.json", current)
     step = "stopping network services"
     try:
-        if watching:
-            run("systemctl", "stop", "site-network-underlay.service")
-        if lockdown:
-            run("systemctl", "stop", "site-network-connect.service", "sing-box.service")
-            run("mullvad", "lockdown-mode", "set", "on")
-            run("mullvad", "disconnect")
+        disconnect()
         if tail_active:
             run("systemctl", "stop", "tailscaled.service")
         step = "applying interface settings"
-        interfaces(only4)
-        if not only4:
-            wait_dad()
-        observed = None
-        if lockdown:
-            observed = underlay.safe_observe(only4)
-            underlay.save(Path("/run/site-network-underlay/underlay.json"), observed)
-            run("systemctl", "restart", "site-network-routing.service")
-        offline = lockdown and observed is None
+        configure_family(only4)
         step = "activating DNS and proxy configuration"
-        previous = apply_policy(offline=offline)
-        step = "starting the local tunnel and Tailscale"
-        if lockdown:
-            run("systemctl", "restart", "site-network-connect.service")
+        online = apply_policy()
         if tail_active:
             run("systemctl", "start", "tailscaled.service")
         if active("systemd-resolved.service"):
@@ -271,39 +252,38 @@ def transition(root, only4, apply_policy, wait_policy, lockdown=False, tailscale
             interfaces(True)
         else:
             guard(False)
-        step = "waiting for physical bindings and network services"
-        if watching:
-            run("systemctl", "start", "site-network-underlay.service")
-        wait_policy(offline=offline)
-        if lockdown and not offline:
+        step = "waiting for the local tunnel"
+        if online:
             wait_tunnel()
         current["phase"] = "ready"
-        save(root, current)
-        return previous
+        policy_state.save(root / "ipv6-state.json", current)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        # Restore the interface family needed by the previous generation's
+        # listeners. Keep the external packet guard until a successful retry.
+        current = dict(previous or {"override": None}, ipv4_only=previous_only4,
+                       phase="incomplete", failed_step=step)
+        policy_state.save(root / "ipv6-state.json", current)
         try:
-            guard(True)
+            guard(True, allow_loopback=not previous_only4)
+            configure_family(previous_only4)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as recovery:
-            error.add_note("Restoring IPv6 guard: " + error_summary(recovery))
-        current.update(ipv4_only=True, phase="incomplete", failed_step=step)
-        save(root, current)
+            error.add_note("Restoring guarded interfaces: " + error_summary(recovery))
         raise RuntimeError(
             f"IPv6 transition incomplete after {step}: {error_summary(error)}; "
             "inspect network-ipv6 status, then retry on or off"
         ) from error
     finally:
-        primary = sys.exception()
-        for unit, enabled in (("site-network-underlay.service", watching), ("tailscaled.service", tail_active)):
-            if enabled:
-                try:
-                    run("systemctl", "start", unit)
-                except (OSError, subprocess.SubprocessError) as cleanup:
-                    if primary is None:
-                        raise
-                    primary.add_note("Restarting observer: " + error_summary(cleanup))
+        if tail_active and not active("tailscaled.service"):
+            primary = sys.exception()
+            try:
+                run("systemctl", "start", "tailscaled.service")
+            except (OSError, subprocess.SubprocessError) as cleanup:
+                if primary is None:
+                    raise
+                primary.add_note("Restarting Tailscale: " + error_summary(cleanup))
 
 
-def status(root, consumers, lockdown=False, tailscale=False):
+def status(root, consumers, tailscale=False):
     current = state(root)
     only4 = ipv4_only(root)
     print("Boot default: " + ("dual stack" if configuration()["enable"] else "IPv4 only"))
@@ -324,24 +304,28 @@ def status(root, consumers, lockdown=False, tailscale=False):
     tables = [run("nft", "list", "table", family, TABLE, check=False).returncode == 0 for family in ("inet", "bridge")]
     blocked = all(tables)
     print("IPv6 packet guard: " + ("active" if blocked else "partial" if any(tables) else "inactive"))
+    connected = policy_state.connected(root)
+    print("Connection intent: " + ("connected" if connected else "disconnected"))
+    offline = policy_state.read(underlay.STATE) is None
+    if offline:
+        print("Physical underlay: offline")
+    want_proxy = connected and not offline and (root / "current/provider.json").is_file()
+    complete = True
     for unit in consumers:
-        print(f"{unit}: " + run("systemctl", "show", "-p", "ActiveState", "--value", unit).stdout.strip())
+        actual = run("systemctl", "show", "-p", "ActiveState", "--value", unit).stdout.strip()
+        print(f"{unit}: {actual}")
+        expected = "inactive" if unit == "sing-box.service" and not want_proxy else "active"
+        complete &= actual == expected
     applied = root / "current/ipv6-mode.json"
     actual = json.loads(applied.read_text())["ipv4_only"] if applied.exists() else None
     print("DNS/proxy generation: " + ("IPv4 only" if actual else "normal" if actual is False else "unavailable"))
-    offline = False
-    if lockdown:
-        import underlay
-        offline = underlay.safe_observe(only4) is None
-        if offline:
-            print("Physical underlay: offline")
-    expected_units = [u for u in consumers if not (offline and u == "sing-box.service")]
-    complete = actual == only4 and all(active(unit) for unit in expected_units)
-    if lockdown:
-        tunnel = tunnel_state()
-        print("Mullvad tunnel: " + tunnel)
-        if not offline:
-            complete &= tunnel == "connected"
+    complete &= actual == only4
+    tunnel = tunnel_state()
+    print("Mullvad tunnel: " + tunnel)
+    if want_proxy:
+        complete &= tunnel == "connected"
+    elif not connected:
+        complete &= tunnel == "disconnected"
     if tailscale:
         print("Tailscale service: " + ("active" if active("tailscaled.service") else "inactive"))
     if only4:

@@ -1,9 +1,7 @@
 """Production resolver stack, queries and dnstap observations for process scenarios."""
 import base64
 import contextlib
-import grp
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -27,8 +25,8 @@ def processes(args, config, root, fragments=None, ipv4_only=False):
     source = root / "policy.json"
     source.write_text(json.dumps(config))
     runtime.prepare(SimpleNamespace(policy=source, fragments=fragments or root / "route.d", dnsdist=args.dnsdist,
-                    sing_box=None, provider=None, base=None, action="check", connections=None, bootstrap=False,
-                    ipv4_only=ipv4_only, rules_directory=None, group=grp.getgrgid(os.getgid()).gr_name), root)
+                    sing_box=None, provider=None, base=None, connections=None,
+                    ipv4_only=ipv4_only), root)
     check = subprocess.run([args.dnsdist, "--check-config", "-C", str(root / "dnsdist.conf")], capture_output=True, text=True)
     assert check.returncode == 0, check.stdout + check.stderr
     with contextlib.ExitStack() as stack:

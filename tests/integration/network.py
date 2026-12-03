@@ -115,10 +115,6 @@ def purpose_paths(args, templates):
             server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
         for inbound in base["inbounds"]:
             inbound["listen_port"] = mixed
-        # Use locked IP seeds here; native refresh and offline reuse have their own process scenario.
-        for fragment in policy["connectionFragments"].values():
-            fragment["rule_set"] = [{"type": "local", "tag": rs["tag"], "path": rs["initial_path"], "format": rs["format"]}
-                                     for rs in fragment.get("rule_set", [])]
         for name, value in (("base", base), ("policy", policy), ("provider", provider)):
             (root / f"{name}.json").write_text(json.dumps(value))
         selection = root / "selections.json"
@@ -136,8 +132,8 @@ def purpose_paths(args, templates):
             generation.mkdir()
             dns_test.runtime.prepare(SimpleNamespace(
                 policy=root / "policy.json", base=root / "base.json", provider=root / "provider.json",
-                selections=selection, fragments=None, connections=None, rules_directory=None,
-                dnsdist=args.dnsdist, sing_box=args.sing_box, bootstrap=False, ipv4_only=True,
+                selections=selection, fragments=None, connections=None,
+                dnsdist=args.dnsdist, sing_box=args.sing_box, ipv4_only=True,
                 fakeip_exclude=None, wireguard_key=None, wireguard_peer=None), generation)
             effective = json.loads((generation / "provider.json").read_text())
             bound = compiler.bind_groups(policy, effective)
@@ -286,14 +282,14 @@ def main():
             '{"rule_set":"local-ips", "port":' + str(origin) + ', "outbound":"fixture"},],'
             '"rule_set":[{"type":"local","tag":"local-ips","path":' + json.dumps(str(addresses)) + '},], }')
         model = assembler.domain_policy.compile_policy(policy, connection_directory=connections)
-        compiler.compile_policy(policy, root / "dns", model)
+        _, transports = compiler.compile_policy(policy, root / "dns", model)
         templates = json.loads(Path(args.template).read_text())
         base = templates["combined"]
         for server in base["dns"]["servers"]:
             server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
         for inbound in base["inbounds"]:
             inbound["listen_port"] = mixed
-        config = assembler.assemble(base, policy, json.loads((root / "dns/transports.json").read_text()), model)
+        config = assembler.assemble(base, policy, transports, model)
         api_port = free_port()
         config["experimental"]["clash_api"] = {"external_controller": f"127.0.0.1:{api_port}", "secret": "synthetic-api-token"}
         def api(method="GET", data=None):
@@ -418,9 +414,9 @@ def main():
             provider.write_text(json.dumps({"outbounds": [node | {"server_port": family_proxy}]}))
             for only4 in (True, False):
                 directory = root / ("ipv4" if only4 else "restored")
-                compiler.compile_policy(family_policy, directory, family_model, only4)
+                _, transports = compiler.compile_policy(family_policy, directory, family_model, only4)
                 template.write_text(json.dumps(assembler.assemble(base, family_policy,
-                    json.loads((directory / "transports.json").read_text()), family_model, only4)))
+                    transports, family_model, only4)))
                 renderer.render(template, provider, output, args.sing_box)
                 with proxy_process(args.sing_box, root, log, mixed), \
                      dns_test.processes(args, family_policy, directory, ipv4_only=only4):
@@ -469,9 +465,9 @@ def main():
                 for tag, port in (("first", first), ("second", second))]}))
             for only4 in (False, True, False):
                 directory = root / "fakeip-dns"
-                compiler.compile_policy(fake_policy, directory, fake_model, only4)
+                _, transports = compiler.compile_policy(fake_policy, directory, fake_model, only4)
                 template.write_text(json.dumps(assembler.assemble(fake_base, fake_policy,
-                    json.loads((directory / "transports.json").read_text()), fake_model, only4,
+                    transports, fake_model, only4,
                     assembler.domain_policy.read_json(exclude))))
                 renderer.render(template, provider, output, args.sing_box)
                 with proxy_process(args.sing_box, root, log, mixed), dns_test.processes(args, fake_policy, directory, ipv4_only=only4):
@@ -511,32 +507,8 @@ def main():
                     assert dns_test.query(fake_dns, "blocked.test").rcode() == 3
                     assertions += 20
 
-        # Run the standalone configuration after all DNS workers have exited.
-        # Its local resolver uses the OS hosts/resolver configuration.
-        with socks_server([], origin) as (standalone_proxy, calls):
-            standalone = templates["standalone"]
-            for inbound in standalone["inbounds"]:
-                inbound["listen_port"] = mixed
-            template.write_text(json.dumps(assembler.assemble(standalone, {
-                "routeFragments": {"50-local.json": {"rules": [
-                    {"domain": "localhost", "outbound": "direct"}, {"domain": "blocked.example", "action": "reject"}
-                ]}}})))
-            provider.write_text(json.dumps({"outbounds": [{"type": "socks", "tag": "standalone",
-                "server": "localhost", "server_port": standalone_proxy}]}))
-            renderer.render(template, provider, output, args.sing_box)
-            with proxy_process(args.sing_box, root, log, mixed):
-                assert socks_http(mixed, "localhost", origin) == "direct"
-                assert socks_http(mixed, "remote.example", origin) == "proxy"
-                try:
-                    socks_http(mixed, "blocked.example", origin)
-                except (OSError, EOFError):
-                    pass
-                else:
-                    raise AssertionError("standalone blocked route reached origin")
-                assert ("remote.example", origin) in calls
-                assertions += 4
-            remote_ip_rules(args.sing_box, root / "remote-rules")
-            print(json.dumps({"passed": assertions, "scope": "DNS + proxy egress, remote rule updates and offline cache"}))
+        remote_ip_rules(args.sing_box, root / "remote-rules")
+        print(json.dumps({"passed": assertions, "scope": "DNS + proxy egress, remote rule updates and offline cache"}))
 
 
 if __name__ == "__main__":

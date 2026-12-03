@@ -1,8 +1,7 @@
 #!/usr/bin/env python3
 """Validate and apply local domain overrides without changing network protection."""
 import argparse
-from contextlib import ExitStack, contextmanager
-import fcntl
+from contextlib import contextmanager
 import grp
 import hashlib
 import json
@@ -23,14 +22,23 @@ import render as renderer
 from provider_groups import apply_selections
 import ipv6
 import underlay
-import rules as rule_updates
+import policy_state
+
 SERVICE_FILES = {
     "sing-box.service": ["network.json", "provider.json"],
     "site-dns.service": ["dnsdist.conf"],
     "site-dns-race-cn.service": ["race-cn.json"],
     "site-dns-race-global.service": ["race-global.json"],
 }
-WATCHER = "site-network-underlay.service"
+PROXY = "sing-box.service"
+CONNECT = "site-network-connect.service"
+PRIVATE_FILES = {
+    "provider": "provider.json",
+    "selections": "selections.json",
+    "fakeip_exclude": "fakeip-exclude.jsonc",
+    "wireguard_key": "gateway.key",
+    "wireguard_peer": "client.pub",
+}
 
 
 def service_files(policy):
@@ -61,8 +69,8 @@ def read_inputs(args):
                 provider_data["localChain"] = domain_policy.read_json(chain_file)
             selection = getattr(args, "selections", None)
             if selection and selection.exists():
-                apply_selections(provider_data.get("groups", {}), json.loads(selection.read_text()))
-        elif args.bootstrap:
+                apply_selections(provider_data.get("groups", {}), domain_policy.read_json(selection))
+        else:
             provider_data = {"outbounds": [{"type": "http", "tag": "schema-check", "server": "192.0.2.1", "server_port": 443}]}
             if policy.get("purposeGroups"):
                 provider_data.update(exits={"schema": {"paths": ["schema-check"]}},
@@ -79,9 +87,8 @@ def read_inputs(args):
 
 def prepare_dns(args, stage, policy, model):
     listeners = {}
-    listeners["site-dns.service"] = compiler.compile_policy(policy, stage, model, args.ipv4_only)
+    listeners["site-dns.service"], transports = compiler.compile_policy(policy, stage, model, args.ipv4_only)
     command(args.dnsdist, "--check-config", "-C", str(stage / "dnsdist.conf"))
-    transports = json.loads((stage / "transports.json").read_text())
     for group in ("cn", "global", *policy.get("purposeGroups", [])):
         race_file = stage / f"race-{group}.json"
         if not race_file.exists():
@@ -110,7 +117,7 @@ def prepare_proxy(args, stage, policy, base, provider_data, model, transports):
         provider.write_text(json.dumps(provider_data) + "\n")
         provider.chmod(0o600)
     validation_provider = provider
-    if args.bootstrap and not provider.exists():
+    if not provider.exists():
         validation_provider = stage / ".schema-provider.json"
         validation_provider.write_text(json.dumps(provider_data))
     try:
@@ -127,7 +134,7 @@ def prepare(args, stage):
     policy, base, provider_data = read_inputs(args)
     files = service_files(policy)
     model = domain_policy.compile_policy(policy, args.fragments, args.connections,
-        include_connections=bool(args.sing_box), rule_paths=rule_updates.paths(args.rules_directory))
+        include_connections=bool(args.sing_box))
     listeners, transports, services = {}, [], []
     if args.dnsdist:
         listeners, transports = prepare_dns(args, stage, policy, model)
@@ -145,17 +152,6 @@ def prepare(args, stage):
     (stage / "ipv6-mode.json").write_text(json.dumps({"ipv4_only": args.ipv4_only}) + "\n")
 
 
-def finish_stage(stage, group):
-    gid = grp.getgrnam(group).gr_gid
-    for path in stage.iterdir():
-        if not stat.S_ISREG(path.lstat().st_mode):
-            raise ValueError("generated policy must contain regular files")
-        os.chown(path, -1, gid)
-        path.chmod(0o600 if path.name == "provider.json" else 0o640)
-    os.chown(stage, -1, gid)
-    stage.chmod(0o750)
-
-
 def publish(root, generation):
     pending = root / ".current-next"
     pending.unlink(missing_ok=True)
@@ -163,7 +159,7 @@ def publish(root, generation):
     os.replace(pending, root / "current")
 
 
-def ready(generation, units, run, *, wait_binding=False):
+def ready(generation, units, run):
     """Require live, stable processes and their local TCP listeners within 30s."""
     listeners = json.loads((generation / "listeners.json").read_text())
     enabled = enabled_units(json.loads((generation / "activation.json").read_text()))
@@ -182,10 +178,7 @@ def ready(generation, units, run, *, wait_binding=False):
             output = run("systemctl", "show", "--property=ActiveState,MainPID,NRestarts,Result,ExecMainStatus", unit,
                          timeout=remaining).stdout.decode()
             state = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-            failed = state.get("ActiveState") == "failed"
-            if failed and wait_binding and unit == "sing-box.service" and state.get("Result") == "signal":
-                pending.append(f"{unit}: restarting for physical binding update")
-            elif failed or int(state.get("NRestarts", 0)) > 0:
+            if state.get("ActiveState") == "failed" or int(state.get("NRestarts", 0)) > 0:
                 raise ValueError(f"{unit} failed during policy activation: "
                                  f"result={state.get('Result')}, exit={state.get('ExecMainStatus')}")
             elif state.get("ActiveState") != "active" or state.get("MainPID", "0") == "0":
@@ -200,11 +193,6 @@ def ready(generation, units, run, *, wait_binding=False):
                         pass
                 except OSError as error:
                     pending.append(f"{unit} [{address}]:{port}: {error}")
-        if wait_binding:
-            observed = underlay.observe(timeout=max(0.001, deadline - time.monotonic()))
-            binding = Path("/run/site-network-underlay/underlay.json")
-            if observed is None or json.loads(binding.read_text()) != observed:
-                pending.append("physical route/address binding is still changing")
         now = time.monotonic()
         if not pending:
             if stable_since is None or processes != previous:
@@ -228,121 +216,185 @@ def recovery_step(primary):
         primary.add_note("Restoring previous policy: " + ipv6.error_summary(error))
 
 
-def activate(root, stage, watch, run=command, wait_ready=ready, consumers=None, restart_all=False, offline=None):
-    if offline is None:
-        offline = bool(watch) and underlay.safe_observe() is None
-    current = root / "current"
-    previous = current.resolve(strict=True)
+def unit_state(unit):
+    return command("systemctl", "show", "--property=ActiveState", "--value", unit).stdout.decode().strip()
+
+
+def stop_proxy(root):
+    command("systemctl", "stop", PROXY)
+    reset = command("systemctl", "reset-failed", PROXY, check=False)
+    # systemd can unload a cleanly stopped unit before reset-failed reaches it.
+    if reset.returncode and (unit_state(PROXY) != "inactive" or
+            command("systemctl", "show", "-p", "Result", "--value", PROXY).stdout.strip() != b"success"):
+        reset.check_returncode()
+    (root / "active-underlay.json").unlink(missing_ok=True)
+
+
+def disconnect_runtime(root):
+    command("mullvad", "lockdown-mode", "set", "on")
+    stop_proxy(root)
+    command("systemctl", "stop", CONNECT)
+    command("mullvad", "disconnect")
+
+
+def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False):
+    """Converge the tunnel and its credential binding while holding the policy lock."""
+    intent = root / "intent.json"
+    if mode is not None or not intent.exists():
+        policy_state.save(intent, {"connected": mode != "disconnect"})
+    if not policy_state.connected(root):
+        disconnect_runtime(root)
+        return False
+
+    observed = policy_state.read(underlay.STATE)
+    bound = root / "active-underlay.json"
+    wanted = observed is not None and (root / "current/provider.json").is_file()
+    state = unit_state(PROXY)
+    replace = restart_proxy or state not in {"active", "reloading"} or policy_state.read(bound) != observed
+    if not wanted or (replace and state != "inactive"):
+        stop_proxy(root)
+    restart_tunnel = mode == "connect" or reconnect
+    if restart_tunnel or ipv6.tunnel_state() == "disconnected":
+        command("mullvad", "lockdown-mode", "set", "on")
+        command("systemctl", "restart" if restart_tunnel else "start", CONNECT)
+    if wanted and replace:
+        # LoadCredential must use the binding chosen for this start.
+        policy_state.save(bound, observed)
+        try:
+            # On a policy unit restart the proxy's start job is ordered after
+            # this bootstrap job. The watcher also reconciles at startup.
+            options = ["--no-block"] if bootstrap else []
+            command("systemctl", *options, "start", PROXY)
+        except (OSError, subprocess.SubprocessError):
+            stop_proxy(root)
+            raise
+    return wanted
+
+
+def activate(args, stage, consumers):
+    root = args.root
+    previous = (root / "current").resolve(strict=True)
     if previous.parent != root or not previous.name.startswith("generation-"):
         raise ValueError("unexpected active generation")
     before = json.loads((previous / "activation.json").read_text())
     after = json.loads((stage / "activation.json").read_text())
-    allowed = set(consumers if consumers is not None else SERVICE_FILES)
-    if set(after) != allowed:
+    if set(after) != set(consumers):
         raise ValueError("generation does not match the declared policy consumers")
-    changed, active, restore = [], [], []
+    family_change = args.action == "ipv6"
+    changed, start, restore = [], [], []
     before_enabled, after_enabled = enabled_units(before), enabled_units(after)
-    for unit in after:
-        state = run("systemctl", "show", "--property=ActiveState", "--value", unit).stdout.decode().strip()
-        # Restart=on-failure spends its delay in activating, not failed. An
-        # explicit apply must finish that recovery before reporting success.
-        recovering = state in {"failed", "activating"}
-        if before.get(unit) != after[unit] or recovering or restart_all:
-            changed.append(unit)
-            if offline and unit == "sing-box.service":
-                continue
-            running = state in {"active", "reloading", "activating", "failed"}
-            if unit in before_enabled and (restart_all or running):
-                restore.append(unit)
-            if unit in after_enabled and (restart_all or running or unit not in before_enabled):
-                active.append(unit)
-    watching = (watch and "sing-box.service" in changed and
-                run("systemctl", "is-active", "--quiet", WATCHER, check=False).returncode == 0)
-    try:
-        if watching:
-            run("systemctl", "stop", WATCHER)
+    for unit in after.keys() - {PROXY}:
+        state = unit_state(unit)
+        if before.get(unit) == after[unit] and state not in {"failed", "activating"} and not family_change:
+            continue
+        changed.append(unit)
+        running = state in {"active", "reloading", "activating", "failed"}
+        if unit in before_enabled and (running or family_change):
+            restore.append(unit)
+        if unit in after_enabled and (running or family_change or unit not in before_enabled):
+            start.append(unit)
+
+    proxy_changed = family_change or before.get(PROXY) != after[PROXY]
+    def switch():
         if changed:
-            run("systemctl", "stop", *changed)
-            run("systemctl", "reset-failed", *changed)
+            command("systemctl", "stop", *changed)
+            command("systemctl", "reset-failed", *changed)
         publish(root, stage)
-        if active:
-            run("systemctl", "start", *active)
-            wait_ready(stage, active, run)
+        if start:
+            command("systemctl", "start", *start)
+        proxy = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+        ready(stage, start + ([PROXY] if proxy else []), command)
+        return proxy
+
+    try:
+        if family_change:
+            ipv6.transition(root, args.ipv4_only, lambda: disconnect_runtime(root), switch, args.tailscale)
+        else:
+            switch()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         if changed:
             with recovery_step(error):
-                run("systemctl", "stop", *changed)
+                command("systemctl", "stop", *changed)
             with recovery_step(error):
-                run("systemctl", "reset-failed", *changed)
+                command("systemctl", "reset-failed", *changed)
         with recovery_step(error):
             publish(root, previous)
         if restore:
             with recovery_step(error):
-                run("systemctl", "start", *restore)
-            with recovery_step(error):
-                wait_ready(previous, restore, run)
+                command("systemctl", "start", *restore)
+        with recovery_step(error):
+            proxy = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+            ready(previous, restore + ([PROXY] if proxy else []), command)
         raise
-    finally:
-        if watching:
-            primary = sys.exception()
-            try:
-                run("systemctl", "start", WATCHER)
-            except (OSError, subprocess.SubprocessError) as cleanup:
-                if primary is None:
-                    raise
-                primary.add_note("Restarting underlay watcher: " + ipv6.error_summary(cleanup))
     return previous
 
 
+def copy_input(source, destination, *, follow_symlinks=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK
+    fd = os.open(source, flags if follow_symlinks else flags | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as reader:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("policy inputs must be regular files")
+        with open(destination, "xb") as writer:
+            shutil.copyfileobj(reader, writer)
+            os.fchmod(writer.fileno(), 0o444)
+
+
+def stage_inputs(args, inputs):
+    # Only the bind mounts in the preparation unit bypass the 0700 parent.
+    inputs.mkdir()
+    files = {name: getattr(args, field) for field, name in PRIVATE_FILES.items()}
+    files["chain.json"] = args.provider.with_name("chain.json")
+    for name, source in files.items():
+        if source is not None and source.exists():
+            copy_input(source, inputs / name, follow_symlinks=True)
+    for source, name in ((args.fragments, "route.d"), (args.connections, "connection.d")):
+        if source is None:
+            continue
+        destination = inputs / name
+        destination.mkdir()
+        if source.exists():
+            for entry in source.iterdir():
+                if entry.suffix not in {".json", ".jsonc"}:
+                    continue
+                target = destination / entry.name
+                if entry.is_symlink():
+                    # Resolve fragment links inside the validation sandbox.
+                    target.symlink_to(entry.readlink())
+                elif entry.is_file():
+                    copy_input(entry, target)
+        destination.chmod(0o555)
+    inputs.chmod(0o555)
+
+
 def validate_candidate(args, stage):
-    if not args.prepare_command:
-        raise ValueError("a sandboxed preparation command is required")
-    try:
-        command(args.prepare_command, str(stage), args.action, "ipv4" if args.ipv4_only else "dual",
-                str(args.rules_directory) if args.rules_directory else "", timeout=300)
-    except subprocess.CalledProcessError as error:
-        fd = os.open(args.root / "last-prepare.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as log:
-            log.write((error.stdout or b"") + (error.stderr or b""))
-        raise ValueError("Candidate validation failed; inspect the protected last-prepare.log") from error
-    finish_stage(stage, args.group)
-
-
-def commit_policy(args, stage, rule_store, snapshot, definitions, consumers):
-    """Commit state after activation; restore services if the state write fails."""
-    if args.action == "bootstrap":
-        rule_store.state["active"] = snapshot
-        if pending := rule_store.state.get("pending"):
-            if set(rule_updates.paths(rule_store.directory(pending))) != {
-                    rule_updates.remote_source(definition) for definition in definitions}:
-                rule_store.state["pending"] = None
-        rule_store.save()
-        publish(args.root, stage)
-    elif args.action == "ipv6":
-        previous = ipv6.transition(args.root, args.ipv4_only,
-            lambda offline=False: activate(args.root, stage, False, consumers=consumers,
-                                           restart_all=True, offline=offline),
-            lambda offline=False: ready(stage, [u for u in consumers if not (offline and u == "sing-box.service")],
-                                        command, wait_binding=args.watch_underlay and not offline),
-            lockdown=args.watch_underlay, tailscale=args.tailscale)
-        shutil.rmtree(previous)
-    elif args.action in {"apply", "apply-rules"}:
-        offline = args.watch_underlay and underlay.safe_observe(args.ipv4_only) is None
-        previous = activate(args.root, stage, args.watch_underlay, consumers=consumers, offline=offline)
-        saved = rule_store.state.copy()
+    gid = grp.getgrnam(args.group).gr_gid
+    with tempfile.TemporaryDirectory(prefix=".prepare-", dir=args.root) as temporary:
+        private = Path(temporary)
+        os.chown(private, 0, 0)
+        stage_inputs(args, private / "inputs")
+        output = private / "output"
+        output.mkdir()
+        output.chmod(0o777)
         try:
-            rule_store.state["active"] = snapshot
-            if args.action == "apply-rules":
-                rule_store.state.update(pending=None, result="applied")
-            rule_store.save()
-        except OSError as error:
-            rule_store.state = saved
-            with recovery_step(error):
-                rule_store.save()
-            with recovery_step(error):
-                activate(args.root, previous, args.watch_underlay, consumers=consumers, offline=offline)
-            raise
-        shutil.rmtree(previous)
+            command(args.prepare_command, private, "--config", args.config,
+                    *(["--ipv4-only"] if args.ipv4_only else []), timeout=310)
+        except subprocess.CalledProcessError as error:
+            fd = os.open(args.root / "last-prepare.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "wb") as log:
+                log.write((error.stdout or b"") + (error.stderr or b""))
+            raise ValueError("Candidate validation failed; inspect the protected last-prepare.log") from error
+        # The transient unit and its processes have exited. Never promote a link
+        # or operate on an inode that has another name outside this generation.
+        for path in output.iterdir():
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError("generated policy must contain regular, single-link files")
+            os.chown(path, 0, gid)
+            path.chmod(0o600 if path.name == "provider.json" else 0o640)
+            path.rename(stage / path.name)
+        os.chown(stage, 0, gid)
+        stage.chmod(0o750)
 
 
 def show_policy(args, stage):
@@ -373,36 +425,18 @@ def show_status(args, consumers):
             pass
     print(f"Address family: {family_text}")
 
-    if args.watch_underlay:
-        underlay_file = Path("/run/site-network-underlay/underlay.json")
-        underlay_data = None
-        if underlay_file.is_file():
-            try:
-                underlay_data = json.loads(underlay_file.read_text())
-            except (OSError, ValueError):
-                underlay_data = None
-        if isinstance(underlay_data, dict) and underlay_data.get("interface"):
-            parts = [underlay_data["interface"]]
-            if underlay_data.get("gateway"):
-                parts.append(f"gw={underlay_data['gateway']}")
-            if underlay_data.get("ipv4"):
-                parts.append(f"v4={underlay_data['ipv4']}")
-            if underlay_data.get("ipv6"):
-                parts.append(f"v6={underlay_data['ipv6']}")
-            print("Physical underlay: " + " ".join(parts))
-        else:
-            print("Physical underlay: offline")
-        print("Mullvad tunnel: " + ipv6.tunnel_state())
-
-    if args.rules_status_file.is_file():
-        try:
-            rules_info = json.loads(args.rules_status_file.read_text())
-            if isinstance(rules_info, dict):
-                active_id = str((rules_info.get("active") or {}).get("id") or "none")[:12]
-                pending_id = str((rules_info.get("pending") or {}).get("id") or "none")[:12]
-                print(f"Shared rules: active={active_id} pending={pending_id}")
-        except (OSError, ValueError, AttributeError, TypeError):
-            pass
+    connected = policy_state.connected(args.root)
+    print("Connection intent: " + ("connected" if connected else "disconnected"))
+    observed = policy_state.read(underlay.STATE)
+    if observed:
+        parts = [observed["interface"]]
+        parts.extend(f"{label}={observed[key]}" for key, label in
+                     (("gateway", "gw"), ("ipv4", "v4"), ("ipv6", "v6")) if observed.get(key))
+        print("Physical underlay: " + " ".join(parts))
+    else:
+        print("Physical underlay: offline")
+    print("Mullvad tunnel: " + ipv6.tunnel_state())
+    want_proxy = connected and observed is not None and (current_link / "provider.json").is_file()
 
     units = list(consumers) + (["tailscaled.service"] if args.tailscale else [])
     for unit in units:
@@ -415,7 +449,8 @@ def show_status(args, consumers):
             ).stdout.strip() or "unknown"
         except (OSError, subprocess.SubprocessError):
             state = "unknown"
-        print(f"{unit}: {state}")
+        expected = " (expected inactive)" if unit == PROXY and not want_proxy else ""
+        print(f"{unit}: {state}{expected}")
 
     error_json = args.root / "last-error.json"
     if error_json.is_file():
@@ -434,136 +469,105 @@ def show_status(args, consumers):
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["bootstrap", "check", "apply", "prepare", "ipv6", "initialize", "reconcile",
-                                         "update-rules", "apply-rules", "rules-status", "status"])
-    parser.add_argument("mode", nargs="?", choices=["on", "off", "status"])
-    parser.add_argument("--ipv4-only", action="store_true")
-    parser.add_argument("--tailscale", action="store_true")
-    for flag in ("policy", "root"):
-        parser.add_argument("--" + flag, type=Path, required=True)
-    parser.add_argument("--fragments", type=Path)
-    parser.add_argument("--base", type=Path)
-    parser.add_argument("--connections", type=Path)
-    parser.add_argument("--fakeip-exclude", type=Path)
+    parser.add_argument("action", choices=["bootstrap", "check", "apply", "prepare", "ipv6", "initialize",
+                                          "reconcile", "reconcile-runtime", "lockdown", "status"])
+    parser.add_argument("mode", nargs="?")
+    parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage", type=Path)
-    parser.add_argument("--bootstrap", action="store_true")
-    parser.add_argument("--prepare-command", required=False)
-    parser.add_argument("--provider", type=Path)
-    parser.add_argument("--selections", type=Path)
-    parser.add_argument("--dnsdist")
-    parser.add_argument("--sing-box")
-    parser.add_argument("--wireguard-key", type=Path)
-    parser.add_argument("--wireguard-peer", type=Path)
-    parser.add_argument("--group", required=True)
-    parser.add_argument("--watch-underlay", action="store_true")
-    parser.add_argument("--rules-state", type=Path, default=Path("/var/lib/site-network-rules"))
-    parser.add_argument("--rules-status-file", type=Path, default=Path("/run/site-network-rules/status.json"))
-    parser.add_argument("--rules-directory", type=Path)
-    parser.add_argument("--generation", help="Apply only this pending rule generation")
-    parser.add_argument("--if-due", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--curl", default="curl")
-    parser.add_argument("--download-proxy")
+    parser.add_argument("--ipv4-only", action="store_true")
     args = parser.parse_args()
-    if args.action == "ipv6" and args.mode is None:
-        args.mode = "status"
-    if args.action == "rules-status":
-        return args
-    if not (args.dnsdist or args.sing_box):
-        parser.error("select DNS or sing-box")
-    if args.sing_box and not (args.base and args.provider):
-        parser.error("sing-box requires --base and --provider")
-    if os.geteuid() != 0:
+    if args.action == "ipv6":
+        args.mode = args.mode or "status"
+        if args.mode not in {"on", "off", "status"}:
+            parser.error("ipv6 expects on, off or status")
+    elif args.action == "lockdown":
+        if args.mode not in {"connect", "disconnect"}:
+            parser.error("lockdown expects connect or disconnect")
+    elif args.mode is not None:
+        parser.error(f"{args.action} takes no mode")
+    if args.action == "prepare":
+        if os.geteuid() == 0 or args.stage is None:
+            parser.error("prepare requires an unprivileged sandbox and an output directory")
+    elif os.geteuid() != 0:
         parser.exit(1, "network-policy requires root\n")
-    return args
+    config = json.loads(args.config.read_text())
+    for field in ("root", "policy", "base", "fragments", "connections", *PRIVATE_FILES):
+        if config[field] is not None:
+            config[field] = (Path("/inputs") / PRIVATE_FILES[field] if args.action == "prepare" and field in PRIVATE_FILES
+                             else Path(config[field]))
+    return argparse.Namespace(**vars(args), **config)
 
 
 def main():
     args = parse_arguments()
-    if args.action == "rules-status":
-        try:
-            print(args.rules_status_file.read_text().strip())
-            return 0
-        except FileNotFoundError:
-            print("Rule update status is not available yet", file=sys.stderr)
-            return 1
     if args.action == "prepare":
         prepare(args, args.stage)
         return 0
-    stage = None
-    rule_store = None
+    lock_path = args.root / ".lock"
     phase = args.action
-    files = service_files(json.loads(args.policy.read_text()))
-    consumers = ([unit for unit in files if unit != "sing-box.service"] if args.dnsdist else []) + (["sing-box.service"] if args.sing_box else [])
+    consumers = service_files(json.loads(args.policy.read_text()))
     def show_ipv6_status():
-        manifest = args.root / "current/activation.json"
-        active = enabled_units(json.loads(manifest.read_text())) if manifest.exists() else set(consumers)
-        return ipv6.status(args.root, [unit for unit in consumers if unit in active], args.watch_underlay, args.tailscale)
-    if args.action == "status":
-        return show_status(args, consumers)
+        manifest = policy_state.read(args.root / "current/activation.json")
+        enabled = enabled_units(manifest) if manifest is not None else consumers
+        return ipv6.status(args.root, [unit for unit in consumers if unit in enabled], args.tailscale)
     try:
+        if args.action == "status":
+            return show_status(args, consumers)
         if args.action == "ipv6" and args.mode == "status":
             return show_ipv6_status()
-        with (args.root / ".lock").open("a") as lock, ExitStack() as cleanup:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if args.action == "initialize":
-                ipv6.initialize(args.root)
-                return 0
-            if args.action == "reconcile":
-                ipv6.reconcile(args.root)
-                return 0
-            rule_store = rule_updates.Store(args.rules_state, args.rules_status_file)
-            def finish_rules(exc_type, error, traceback):
-                if error is not None and args.action == "update-rules":
-                    rule_store.state.update(result="failure", checked=rule_updates.timestamp())
-                    with recovery_step(error):
-                        rule_store.save()
-                rule_store.cleanup()
-            cleanup.push(finish_rules)
-            definitions = domain_policy.remote_rule_sets(json.loads(args.policy.read_text()), args.fragments)
-            if args.action == "update-rules":
-                if not definitions or (args.if_due and not rule_store.due()):
-                    return 0
-                rule_store.state.update(lastAttempt=time.time(), result="checking")
-                rule_store.save()
-                phase = "rule download"
-                snapshot = rule_store.snapshot(definitions, download=True, curl=args.curl, proxy=args.download_proxy)
-            elif args.action == "apply-rules":
-                snapshot = rule_store.state.get("pending")
-                if snapshot is None:
-                    print("No pending rule update")
-                    return 0
-                if args.generation and args.generation != snapshot["id"]:
-                    raise ValueError("The pending rules have changed; review the latest update")
-            else:
-                snapshot = rule_store.snapshot(definitions) if definitions else None
-            args.rules_directory = rule_store.directory(snapshot) if snapshot else None
+        if args.action in {"initialize", "reconcile", "reconcile-runtime", "lockdown"}:
+            with policy_state.locked(lock_path):
+                if args.action == "initialize":
+                    ipv6.initialize(args.root)
+                elif args.action == "reconcile":
+                    ipv6.reconcile(args.root)
+                else:
+                    reconcile_runtime(args.root, mode=args.mode)
+            return 0
+
+        for attempt in range(2):
+            phase = "candidate validation"
             args.ipv4_only = args.mode == "off" if args.action == "ipv6" else ipv6.ipv4_only(args.root)
             stage = Path(tempfile.mkdtemp(prefix="generation-", dir=args.root))
-            phase = "candidate validation"
-            validate_candidate(args, stage)
-            if args.action == "update-rules":
-                pending = snapshot if snapshot != rule_store.state.get("active") else None
-                rule_store.state.update(pending=pending, checked=rule_updates.timestamp(),
-                                        lastSuccess=time.time(), result="pending" if pending else "unchanged")
-                rule_store.save()
-                print("Rule update ready for confirmation" if pending else "Rules are current")
-                return 0
-            phase = "policy activation"
-            commit_policy(args, stage, rule_store, snapshot, definitions, consumers)
-            if args.action == "ipv6":
-                return show_ipv6_status()
-            show_policy(args, stage)
+            try:
+                validate_candidate(args, stage)
+                if args.action == "check":
+                    show_policy(args, stage)
+                    return 0
+                with policy_state.locked(lock_path):
+                    if args.action != "ipv6" and args.ipv4_only != ipv6.ipv4_only(args.root):
+                        if attempt:
+                            raise ValueError("address family changed again during validation; retry the operation")
+                        continue
+                    phase = "policy activation"
+                    if args.action == "bootstrap":
+                        current = args.root / "current"
+                        previous = current.resolve(strict=True) if current.is_symlink() else None
+                        publish(args.root, stage)
+                        try:
+                            reconcile_runtime(args.root, bootstrap=True)
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                            if previous is None:
+                                current.unlink()
+                            else:
+                                publish(args.root, previous)
+                            raise
+                    else:
+                        previous = activate(args, stage, consumers)
+                    applied, stage = stage, None
+                    if previous is not None:
+                        shutil.rmtree(previous)
+                    if args.action == "ipv6":
+                        return show_ipv6_status()
+                    show_policy(args, applied)
+                    return 0
+            finally:
+                if stage is not None and (args.root / "current").resolve() != stage:
+                    shutil.rmtree(stage)
     except (OSError, ValueError, RuntimeError, KeyError, TypeError, subprocess.SubprocessError) as error:
         ipv6.record_failure(args.root, phase, error)
         print(f"{phase}: {ipv6.error_summary(error)}; details: {args.root / 'last-error.log'}", file=sys.stderr)
         return 1
-    finally:
-        if stage is not None and (args.root / "current").resolve() != stage:
-            try:
-                shutil.rmtree(stage)
-            except OSError as error:
-                print(f"Could not remove inactive policy generation: {error}", file=sys.stderr)
-    return 0
 
 
 if __name__ == "__main__":

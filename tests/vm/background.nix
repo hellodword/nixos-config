@@ -6,8 +6,7 @@
 }:
 let
   backup = config.site.backup.enable or false;
-  network =
-    (config.site.network.dns.enable or false) || (config.site.network.singBox.enable or false);
+  network = config.site.network.enable or false;
   desktop = config.site.desktop.enable or false;
   wallpaper = desktop && config.site.desktop.sway.enable;
   deferred =
@@ -36,10 +35,7 @@ in
           builtins.attrNames (lib.filterAttrs (_: target: target.automatic.enable) config.site.backup.targets)
         )
       )
-      ++ lib.optional (scenario == "network" && network) "site-network-rules-schedule"
-      ++ lib.optional (
-        scenario == "network" && (config.site.network.lockdown.enable or false)
-      ) "site-network-logrotate"
+      ++ lib.optional (scenario == "network" && network) "site-network-logrotate"
       ++ lib.optional (
         scenario == "vps" && config.systemd.services ? site-vps-certificate
       ) "site-vps-certificate"

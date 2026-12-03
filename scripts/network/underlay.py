@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Follow physical default routes without ever selecting a VPN interface.
-
-On an address/interface change, stop the excluded proxy before replacing its
-binding. Mullvad Lockdown remains independent of this watcher and the proxy.
-"""
+"""Publish physical default-route bindings for the network policy coordinator."""
 import argparse
 import ipaddress
 import json
@@ -13,39 +9,57 @@ import selectors
 import signal
 import socket
 import subprocess
-import tempfile
 import time
-import ipv6
+import policy_state
 
 
-def select(routes, links, addresses, physical):
-    usable = {link["ifname"] for link in links if "UP" in link.get("flags", [])
-              and link["ifname"] in physical and link.get("operstate") in ("UP", "UNKNOWN")}
-    eligible = [route for route in routes if route.get("dst") == "default"
-                and route.get("dev") in usable and route.get("type", "unicast") == "unicast"]
+STATE = Path("/run/site-network-underlay/underlay.json")
+LOCK = Path("/run/site-network-policy/.lock")
+
+
+def select(routes, links, addresses, physical, family=None):
+    usable = {link["ifname"] for link in links if link["ifname"] in physical
+              and "UP" in link.get("flags", []) and link.get("operstate") in ("UP", "UNKNOWN")}
+    bindings = {device: {} for device in usable}
+    for entry in addresses:
+        device = entry["ifname"]
+        if device not in usable:
+            continue
+        for address in entry.get("addr_info", []):
+            flags = address.get("flags", [])
+            if address.get("scope") != "global" or any(address.get(f) or f in flags
+                                                      for f in ("tentative", "deprecated", "dadfailed")):
+                continue
+            value = ipaddress.ip_address(address["local"])
+            if value.is_loopback or value.is_link_local or value.is_unspecified or value.is_multicast:
+                continue
+            candidate = (bool(address.get("temporary") or "temporary" in flags), value)
+            previous = bindings[device].get(value.version)
+            if previous is None or candidate < previous:
+                bindings[device][value.version] = candidate
+
+    eligible = []
+    for route in routes:
+        device = route.get("dev")
+        if route.get("dst") != "default" or route.get("type", "unicast") != "unicast" or not bindings.get(device):
+            continue
+        version = family
+        if version is None and route.get("gateway"):
+            version = ipaddress.ip_address(route["gateway"]).version
+        if version is None or version in bindings[device]:
+            eligible.append(route)
     if not eligible:
         return None
     route = min(eligible, key=lambda r: (r.get("metric", 0), r["dev"]))
-    iface = route["dev"]
-    selected = {"interface": iface, "gateway": route.get("gateway")}
-    for entry in addresses:
-        if entry["ifname"] != iface:
-            continue
-        for address in entry.get("addr_info", []):
-            if address.get("scope") != "global" or address.get("tentative") or address.get("deprecated"):
-                continue
-            value = ipaddress.ip_address(address["local"])
-            if value.is_loopback or value.is_link_local:
-                continue
-            field = "ipv4" if value.version == 4 else "ipv6"
-            # Prefer a stable address to avoid restarting for each privacy address.
-            if field not in selected or not address.get("temporary"):
-                selected[field] = str(value)
-    return selected if "ipv4" in selected or "ipv6" in selected else None
+    device = route["dev"]
+    return {"interface": device, "gateway": route.get("gateway"),
+            **{f"ipv{v}": str(value) for v, (_, value) in bindings[device].items()}}
 
 
 def observe(ipv4_only=None, timeout=10):
-    ipv4_only = ipv6.ipv4_only() if ipv4_only is None else ipv4_only
+    if ipv4_only is None:
+        import ipv6
+        ipv4_only = ipv6.ipv4_only()
     deadline = time.monotonic() + timeout
     def ip(*args):
         return json.loads(subprocess.run(["ip", "-j", *args], check=True, capture_output=True,
@@ -54,28 +68,15 @@ def observe(ipv4_only=None, timeout=10):
     physical = {link["ifname"] for link in links if (Path("/sys/class/net") / link["ifname"] / "device").exists()}
     # Mullvad policy tables are deliberately not candidates. Prefer an IPv4
     # default when present, otherwise use the IPv6 physical default.
-    routes4, routes6 = ip("-4", "route", "show", "table", "main"), ip("-6", "route", "show", "table", "main")
     addresses = ip("address", "show")
-    selected = select(routes4, links, addresses, physical)
-    if ipv4_only:
-        if selected:
+    selected = select(ip("-4", "route", "show", "table", "main"), links, addresses, physical, 4)
+    if selected is not None:
+        if ipv4_only:
             selected.pop("ipv6", None)
-        return selected if selected and "ipv4" in selected else None
-    return selected or select(routes6, links, addresses, physical)
-
-
-def save(path, state):
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".underlay-")
-    try:
-        with os.fdopen(fd, "w") as handle:
-            json.dump(state, handle)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temporary, path)
-    finally:
-        if os.path.exists(temporary):
-            os.unlink(temporary)
+        return selected
+    if not ipv4_only:
+        return select(ip("-6", "route", "show", "table", "main"), links, addresses, physical, 6)
+    return None
 
 
 def notify_ready():
@@ -85,24 +86,6 @@ def notify_ready():
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
         channel.connect("\0" + address[1:] if address.startswith("@") else address)
         channel.sendall(b"READY=1")
-
-
-def safe_observe(ipv4_only=None):
-    try:
-        return observe(ipv4_only=ipv4_only)
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
-
-
-def stop_proxy():
-    stopped = subprocess.run(["systemctl", "stop", "sing-box.service"], timeout=40, check=False)
-    if stopped.returncode:
-        raise SystemExit("cannot stop proxy for an underlay change")
-    subprocess.run(["systemctl", "reset-failed", "sing-box.service"], timeout=10, check=False)
-
-
-def start_proxy():
-    subprocess.run(["systemctl", "--no-block", "start", "sing-box.service"], check=True, timeout=10)
 
 
 def drain_events(selector, stream, debounce=0.15, max_wait=0.5):
@@ -122,7 +105,7 @@ def drain_events(selector, stream, debounce=0.15, max_wait=0.5):
         quiet_until = min(time.monotonic() + debounce, max_deadline)
 
 
-def watch(output_path, spawn_monitor=None):
+def watch(output_path, reconcile_command="network-policy", spawn_monitor=None, lock_path=LOCK):
     if spawn_monitor is None:
         def spawn_monitor():
             return subprocess.Popen(
@@ -131,35 +114,22 @@ def watch(output_path, spawn_monitor=None):
                 stderr=subprocess.DEVNULL,
             )
 
-    had_output = output_path.exists()
-    try:
-        previous = json.loads(output_path.read_text())
-    except (OSError, ValueError):
-        previous = object()
-
-    current = safe_observe()
-    if current != previous:
-        if had_output:
-            stop_proxy()
-        save(output_path, current)
-        notify_ready()
-        if current is not None:
-            start_proxy()
-        previous = current
-    else:
-        notify_ready()
-        if current is not None:
-            start_proxy()
-
-    def apply_current():
-        nonlocal previous
-        latest = safe_observe()
-        if latest != previous:
-            stop_proxy()
-            save(output_path, latest)
-            if latest is not None:
-                start_proxy()
-            previous = latest
+    initial = True
+    def refresh():
+        nonlocal initial
+        with policy_state.locked(lock_path):
+            try:
+                current = observe()
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return False
+            if not initial and current == policy_state.read(output_path):
+                return True
+            policy_state.save(output_path, current)
+        if initial:
+            notify_ready()
+            initial = False
+        subprocess.run([reconcile_command, "reconcile-runtime"], check=True)
+        return True
 
     running = True
 
@@ -173,21 +143,21 @@ def watch(output_path, spawn_monitor=None):
     while running:
         monitor = spawn_monitor()
         try:
-            apply_current()
             with selectors.DefaultSelector() as selector:
                 selector.register(monitor.stdout, selectors.EVENT_READ)
+                retry_at = None if refresh() else time.monotonic() + 1.0
                 while running:
-                    if not selector.select(timeout=1.0):
-                        if monitor.poll() is not None:
+                    timeout = 1.0 if retry_at is None else max(0, retry_at - time.monotonic())
+                    if selector.select(timeout=timeout):
+                        if not os.read(monitor.stdout.fileno(), 65536) or not drain_events(selector, monitor.stdout):
                             break
+                        if retry_at is not None and time.monotonic() < retry_at:
+                            continue
+                    elif monitor.poll() is not None:
+                        break
+                    elif retry_at is None:
                         continue
-                    chunk = os.read(monitor.stdout.fileno(), 65536)
-                    if not chunk:
-                        break
-                    alive = drain_events(selector, monitor.stdout)
-                    apply_current()
-                    if not alive:
-                        break
+                    retry_at = None if refresh() else time.monotonic() + 1.0
         finally:
             if monitor.poll() is None:
                 monitor.terminate()
@@ -204,9 +174,11 @@ def watch(output_path, spawn_monitor=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=Path("/run/site-network-underlay/underlay.json"))
+    parser.add_argument("--output", type=Path, default=STATE)
+    parser.add_argument("--lock", type=Path, default=LOCK)
+    parser.add_argument("--reconcile-command", default="network-policy")
     args = parser.parse_args()
-    watch(args.output)
+    watch(args.output, args.reconcile_command, lock_path=args.lock)
 
 
 if __name__ == "__main__":

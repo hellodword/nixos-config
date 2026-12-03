@@ -6,7 +6,6 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import rules as rule_updates
 
 
 DOMAIN_FIELDS = {"domain", "domain_suffix", "domain_keyword", "domain_regex"}
@@ -92,31 +91,25 @@ def condition(rule, location, sets, headless=False):
     return result
 
 
-def remote_rule_sets(config, directory=None):
-    shared, _ = fragments(config, "routeFragments", directory)
-    definitions = {definition["tag"]: definition for name in sorted(shared)
-                   for definition in shared[name].get("rule_set", [])}
-    return [definition for definition in definitions.values() if definition.get("type") == "remote"]
-
-
-def rule_set_document(definition, location, config, rule_paths=None):
+def rule_set(definition, location, config, *, native_binary=False):
     kind = definition.get("type", "inline")
-    if kind == "remote":
-        key = rule_updates.remote_source(definition)
-        definition = {"type": "local", "tag": definition["tag"], "format": definition["format"],
-                      "path": str((rule_paths or {}).get(key, definition["initial_path"]))}
-        kind = "local"
     if kind == "inline" and set(definition) <= {"type", "tag", "rules"}:
         document = {"rules": definition.get("rules")}
     elif kind == "local" and set(definition) <= {"type", "tag", "format", "path"}:
+        if not isinstance(definition.get("path"), str):
+            raise ValueError(f"{location}: expected a rule_set path")
         path = Path(definition["path"])
         if not path.is_absolute():
             raise ValueError(f"{location}: use an absolute rule_set path")
         format_ = definition.get("format", "binary" if path.suffix == ".srs" else "source")
-        if format_ == "binary":
+        if format_ == "binary" or path.suffix == ".srs":
+            decompile = [config.get("ruleSetTool", "sing-box"), "rule-set", "decompile", str(path), "--output"]
+            if native_binary:
+                subprocess.run([*decompile, "/dev/null"], check=True, capture_output=True, timeout=120)
+                return {"type": "local", "tag": definition["tag"], "format": "binary", "path": str(path)}
             with tempfile.TemporaryDirectory(prefix="route-ruleset-") as temporary:
                 output = Path(temporary) / "rules.json"
-                subprocess.run([config.get("ruleSetTool", "sing-box"), "rule-set", "decompile", str(path), "--output", str(output)],
+                subprocess.run([*decompile, str(output)],
                                check=True, capture_output=True, timeout=120)
                 document = json.loads(output.read_text())
         elif format_ == "source":
@@ -126,13 +119,13 @@ def rule_set_document(definition, location, config, rule_paths=None):
         if document.get("version") not in {1, 2, 3, 4}:
             raise ValueError(f"{location}: unsupported source rule_set version")
     else:
-        raise ValueError(f"{location}: use an inline, local or shared remote rule_set")
+        raise ValueError(f"{location}: expected an inline or local rule_set")
     if not isinstance(document.get("rules"), list):
         raise ValueError(f"{location}: rule_set requires a rules array")
-    return document
+    return {"type": "inline", "tag": definition["tag"], "rules": document["rules"]}
 
 
-def compile_policy(config, directory=None, connection_directory=None, include_connections=True, rule_paths=None):
+def compile_policy(config, directory=None, connection_directory=None, include_connections=True):
     outbounds = OUTBOUNDS | set(config.get("purposeGroups", []))
     shared, sources = fragments(config, "routeFragments", directory)
     files, rules, definitions = [], [], {}
@@ -152,7 +145,7 @@ def compile_policy(config, directory=None, connection_directory=None, include_co
         raise ValueError(f"{final_source}: expected a bound outbound: {', '.join(sorted(outbounds))}")
     sets, set_sources = {}, {}
     for tag, (definition, location) in definitions.items():
-        document = rule_set_document(definition, location, config, rule_paths)
+        document = rule_set(definition, location, config)
         sets[tag] = [condition(rule, f"{location}/rules/{i}", {}, headless=True)
                      for i, rule in enumerate(document["rules"])]
         set_sources[tag] = location
@@ -208,8 +201,7 @@ def compile_policy(config, directory=None, connection_directory=None, include_co
             elif definition.get("type") == "remote":
                 connection_sets[tag] = copy.deepcopy(definition)
             else:
-                document = rule_set_document(definition, f"{name}/rule_set/{tag}", config)
-                connection_sets[tag] = {"type": "inline", "tag": tag, "rules": document["rules"]}
+                connection_sets[tag] = rule_set(definition, f"{name}/rule_set/{tag}", config, native_binary=True)
         if "final" in value:
             connection_final, connection_final_source = value["final"], f"{name}/final"
     connection_route = {"rules": connection_rules, "rule_set": list(connection_sets.values()), "final": connection_final}

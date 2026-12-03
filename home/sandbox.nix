@@ -256,7 +256,7 @@ in
           exec ${firefox}/bin/firefox --no-remote -P origin "$@"
         '')
       ]
-      ++ lib.optionals (apps && (nixosConfig.site.network.lockdown.enable or false)) [
+      ++ lib.optionals (apps && (nixosConfig.site.network.enable or false)) [
         (directBrowser "firefox-direct" "${firefox}/bin/firefox --no-remote -P direct")
         (directBrowser "google-chrome-direct" ''${chrome}/bin/google-chrome --user-data-dir="$HOME/.config/google-chrome-direct" --disk-cache-dir="$HOME/.cache/google-chrome-direct"'')
       ]

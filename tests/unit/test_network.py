@@ -1,19 +1,41 @@
 """Network input ownership, physical egress and configuration transitions."""
 import copy
+from contextlib import contextmanager
+import errno
+import fcntl
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
 import tempfile
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 from tests.support import load_script
 
 renderer = load_script("network/render.py")
+runtime = load_script("network/runtime_policy.py")
 underlay = load_script("network/underlay.py")
 compiler = load_script("network/domain_policy.py")
 lockdown = load_script("network/lockdown.py")
 run_excluded = load_script("network/run_excluded.py")
 ipv6_mod = load_script("network/ipv6.py")
+
+
+@contextmanager
+def fifo_timeout():
+    def timed_out(_signum, _frame):
+        raise TimeoutError("blocked opening a policy FIFO")
+
+    previous_handler = signal.signal(signal.SIGALRM, timed_out)
+    try:
+        signal.alarm(5)
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous_handler)
 
 
 class NetworkConfiguration(unittest.TestCase):
@@ -53,6 +75,377 @@ class NetworkConfiguration(unittest.TestCase):
         for selected in (None, {"interface": "wlan0"}):
             with self.assertRaises(ValueError):
                 renderer.bind_underlay({"outbounds": []}, selected)
+
+    def test_physical_default_requires_a_usable_address_of_its_family(self):
+        links = [{"ifname": n, "flags": ["UP"], "operstate": "UNKNOWN"} for n in ("eth0", "eth1")]
+        routes = [{"dst": "default", "metric": i, "dev": link["ifname"]} for i, link in enumerate(links)]
+        stable = {"scope": "global", "local": "192.0.2.20"}
+        addresses = [{"ifname": "eth0", "addr_info": []},
+                     {"ifname": "eth1", "addr_info": [stable, stable | {"local": "192.0.2.1", "temporary": True}]}]
+        physical = {"eth0", "eth1"}
+        for info in ([], [stable | {"tentative": True}], [stable | {"deprecated": True}],
+                     [stable | {"local": "169.254.1.2"}], [stable | {"local": "127.0.0.1"}],
+                     [stable | {"local": "2001:db8::1"}]):
+            with self.subTest(info=info):
+                addresses[0]["addr_info"] = info
+                selected = underlay.select(routes, links, addresses, physical, family=4)
+                self.assertEqual((selected["interface"], selected["ipv4"]), ("eth1", "192.0.2.20"))
+        self.assertEqual(underlay.select(routes, links, addresses, physical, family=6)["interface"], "eth0")
+        addresses[0]["addr_info"] = [stable | {"local": "192.0.2.10"}]
+        self.assertEqual(underlay.select(routes, links, addresses, physical, family=4)["interface"], "eth0")
+        links[0]["operstate"] = "DOWN"
+        self.assertEqual(underlay.select(routes, links, addresses, physical, family=4)["interface"], "eth1")
+
+    def test_underlay_retries_probe_failures_without_publishing_offline(self):
+        observed = {"interface": "eth1", "ipv4": "192.0.2.2"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "underlay.json"
+            runtime.policy_state.save(path, observed)
+            original = path.stat()
+            reconciled = []
+            monitor = mock.Mock()
+            selector = mock.MagicMock()
+            monitor.poll.return_value = None
+
+            def wait(timeout):
+                # First probe fails on startup, second fails decoding ip -j.
+                if not reconciled:
+                    self.assertEqual(path.stat().st_ino, original.st_ino)
+                    self.assertEqual(json.loads(path.read_text()), observed)
+                    self.assertAlmostEqual(timeout, 1.0)
+                    return []
+                raise StopIteration
+
+            selector.select.side_effect = wait
+            def reconcile(cmd, **kwargs):
+                self.assertEqual(cmd, ["policy-command", "reconcile-runtime"])
+                reconciled.append(json.loads(path.read_text()))
+
+            with mock.patch.object(underlay, "observe", side_effect=[
+                    subprocess.CalledProcessError(1, "ip"), ValueError("bad JSON"), None]), \
+                 mock.patch.object(underlay.selectors, "DefaultSelector") as selectors_, \
+                 mock.patch.object(underlay.signal, "signal"), mock.patch.object(underlay, "notify_ready") as notify, \
+                 mock.patch.object(underlay.time, "monotonic", return_value=0), \
+                 mock.patch.object(underlay.subprocess, "run", side_effect=reconcile):
+                selectors_.return_value.__enter__.return_value = selector
+                with self.assertRaises(StopIteration):
+                    underlay.watch(path, "policy-command", lambda: monitor, lock_path=path.parent / ".lock")
+                self.assertEqual(selector.select.call_count, 3)
+                notify.assert_called_once()
+            self.assertEqual(reconciled, [None])
+            self.assertIsNone(json.loads(path.read_text()))
+
+    def test_policy_lock_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / "policy" / ".lock"
+            previous_umask = os.umask(0o022)
+            try:
+                with runtime.policy_state.locked(lock_path):
+                    self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
+                    self.assertEqual(lock_path.parent.stat().st_mode & 0o777, 0o700)
+            finally:
+                os.umask(previous_umask)
+
+            lock_path.parent.chmod(0o750)
+            lock_path.chmod(0o644)
+            with runtime.policy_state.locked(lock_path):
+                self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(lock_path.parent.stat().st_mode & 0o777, 0o750)
+
+    def test_policy_lock_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_path = Path(directory) / ".lock"
+            target = lock_path.with_name("target")
+            lock_path.symlink_to(target)
+            with self.assertRaises(OSError) as error, runtime.policy_state.locked(lock_path):
+                pass
+            self.assertEqual(error.exception.errno, errno.ELOOP)
+            self.assertFalse(target.exists())
+
+    def test_policy_lock_rejects_fifo(self):
+        with tempfile.TemporaryDirectory() as directory, fifo_timeout():
+            lock_path = Path(directory) / ".lock"
+            os.mkfifo(lock_path)
+            with self.assertRaises(ValueError), runtime.policy_state.locked(lock_path):
+                pass
+            with os.fdopen(os.open(lock_path, os.O_RDONLY | os.O_NONBLOCK), "rb"):
+                with self.assertRaises(ValueError), runtime.policy_state.locked(lock_path):
+                    pass
+
+    def test_policy_read_missing_returns_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intent.json"
+            default = object()
+            self.assertIsNone(runtime.policy_state.read(path))
+            self.assertIs(runtime.policy_state.read(path, default), default)
+
+    def test_policy_read_follows_only_intermediate_symlinks(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            generation = root / "generation-1"
+            generation.mkdir()
+            manifest = {"sing-box.service": {"network.json": True}}
+            (generation / "activation.json").write_text(json.dumps(manifest))
+            current = root / "current"
+            current.symlink_to(generation, target_is_directory=True)
+            self.assertEqual(runtime.policy_state.read(current / "activation.json"), manifest)
+
+            path = root / "activation.json"
+            path.symlink_to(generation / "activation.json")
+            with self.assertRaises(OSError) as error:
+                runtime.policy_state.read(path)
+            self.assertEqual(error.exception.errno, errno.ELOOP)
+
+    def test_policy_read_rejects_fifo_without_writer(self):
+        with tempfile.TemporaryDirectory() as directory, fifo_timeout():
+            path = Path(directory) / "intent.json"
+            os.mkfifo(path)
+            with self.assertRaisesRegex(ValueError, "regular file"):
+                runtime.policy_state.read(path)
+
+    def test_policy_read_rejects_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(ValueError):
+                runtime.policy_state.read(Path(directory))
+
+    def test_policy_save_permissions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "policy" / "intent.json"
+            previous_umask = os.umask(0o000)
+            try:
+                runtime.policy_state.save(path, {"connected": True})
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
+
+                path.parent.chmod(0o750)
+                os.umask(0o777)
+                runtime.policy_state.save(path, {"connected": False})
+            finally:
+                os.umask(previous_umask)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(path.parent.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(json.loads(path.read_text()), {"connected": False})
+
+    def test_policy_save_rejects_symlink(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "intent.json"
+            target = path.with_name("target")
+            target.write_text("original")
+            path.symlink_to(target)
+            with self.assertRaises(ValueError):
+                runtime.policy_state.save(path, {"connected": True})
+            self.assertEqual(path.readlink(), target)
+            self.assertEqual(target.read_text(), "original")
+
+    def test_underlay_publishes_under_lock_and_reconciles_after_release(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            output = root / "underlay.json"
+            lock_path = root / ".lock"
+            observed = {"interface": "eth0", "ipv4": "192.0.2.2"}
+            observations = iter([None, observed])
+            monitor = mock.Mock()
+            events = []
+
+            def while_locked(operation):
+                def checked(*args):
+                    with lock_path.open("a") as lock, self.assertRaises(BlockingIOError):
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return operation(*args)
+                return checked
+
+            def after_publish(event):
+                with lock_path.open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    events.append((event, json.loads(output.read_text())))
+
+            with (
+                mock.patch.object(underlay, "observe", side_effect=while_locked(lambda: next(observations))),
+                mock.patch.object(
+                    underlay.policy_state, "read", side_effect=while_locked(underlay.policy_state.read)
+                ) as read,
+                mock.patch.object(underlay.policy_state, "save", side_effect=while_locked(underlay.policy_state.save)),
+                mock.patch.object(underlay.selectors, "DefaultSelector") as selectors_,
+                mock.patch.object(underlay.signal, "signal"),
+                mock.patch.object(underlay.os, "read", return_value=b"route"),
+                mock.patch.object(underlay, "notify_ready", side_effect=lambda: after_publish("ready")),
+                mock.patch.object(underlay.subprocess, "run", side_effect=lambda cmd, check: after_publish(cmd)),
+            ):
+                # One route event followed by the debounce timeout.
+                selectors_.return_value.__enter__.return_value.select.side_effect = [[True], [], StopIteration]
+                with self.assertRaises(StopIteration):
+                    underlay.watch(output, "policy-command", lambda: monitor, lock_path=lock_path)
+                read.assert_any_call(output)
+            reconcile = ["policy-command", "reconcile-runtime"]
+            self.assertEqual(events, [("ready", None), (reconcile, None), (reconcile, observed)])
+
+    def test_stage_inputs_filters_fragment_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            provider = root / "provider.json"
+            provider.write_text("{}")
+            fragments = root / "route.d"
+            connections = root / "connection.d"
+            for source in (fragments, connections):
+                source.mkdir()
+                (source / "10-valid.json").write_text("{}")
+                (source / "20-valid.jsonc").write_text("// overrides\n{}")
+                (source / "ignored.srs").write_bytes(b"binary")
+                (source / "ignored.txt").write_text("text")
+                nested = source / "nested.json"
+                nested.mkdir()
+                (nested / "child.json").write_text("{}")
+                (source / "30-link.json").symlink_to("10-valid.json")
+            args = SimpleNamespace(
+                provider=provider,
+                selections=None,
+                fakeip_exclude=None,
+                wireguard_key=None,
+                wireguard_peer=None,
+                fragments=fragments,
+                connections=connections,
+            )
+            inputs = root / "inputs"
+            runtime.stage_inputs(args, inputs)
+            for source in (fragments, connections):
+                with self.subTest(directory=source.name):
+                    staged = inputs / source.name
+                    self.assertEqual({path.name for path in staged.iterdir()},
+                                     {"10-valid.json", "20-valid.jsonc", "30-link.json"})
+                    self.assertEqual((staged / "30-link.json").readlink(), Path("10-valid.json"))
+                    for name in ("10-valid.json", "20-valid.jsonc"):
+                        self.assertEqual((staged / name).read_bytes(), (source / name).read_bytes())
+
+    def test_runtime_reconciles_binding_provider_and_disconnect_intent(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "current").mkdir()
+            observed = root / "observed.json"
+            bound = root / "active-underlay.json"
+            intent = root / "intent.json"
+            state, tunnel = "failed", "disconnected"
+            operations = []
+            def run(*cmd, **kwargs):
+                nonlocal state, tunnel
+                operations.append(cmd)
+                output = b""
+                if cmd[:2] == ("systemctl", "show"):
+                    output = state.encode()
+                elif cmd == ("systemctl", "stop", runtime.PROXY):
+                    state = "inactive"
+                elif cmd == ("systemctl", "start", runtime.PROXY):
+                    self.assertEqual(json.loads(bound.read_text()), json.loads(observed.read_text()))
+                    state = "active"
+                elif cmd == ("mullvad", "disconnect"):
+                    tunnel = "disconnected"
+                elif cmd in (("systemctl", "start", runtime.CONNECT),
+                             ("systemctl", "restart", runtime.CONNECT)):
+                    tunnel = "connected"
+                return subprocess.CompletedProcess(cmd, 0, output, b"")
+
+            with mock.patch.object(runtime, "command", side_effect=run), \
+                 mock.patch.object(runtime.underlay, "STATE", observed), \
+                 mock.patch.object(runtime.ipv6, "tunnel_state", side_effect=lambda: tunnel):
+                runtime.reconcile_runtime(root)
+                self.assertEqual(json.loads(intent.read_text()), {"connected": True})
+                self.assertEqual(intent.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(state, "inactive")
+                self.assertIn(("systemctl", "start", runtime.CONNECT), operations)
+                self.assertNotIn(("systemctl", "restart", runtime.CONNECT), operations)
+                self.assertIn(("systemctl", "reset-failed", runtime.PROXY), operations)
+                first = {"interface": "eth0", "ipv4": "192.0.2.2", "gateway": "192.0.2.1"}
+                runtime.policy_state.save(observed, first)
+                runtime.reconcile_runtime(root)
+                self.assertEqual(state, "inactive")
+                provider = root / "current/provider.json"
+                provider.write_text("{}")
+                runtime.reconcile_runtime(root)
+                self.assertEqual(state, "active")
+                operations.clear()
+                runtime.reconcile_runtime(root)
+                self.assertNotIn(("systemctl", "start", runtime.PROXY), operations)
+                runtime.policy_state.save(observed, first | {"gateway": "192.0.2.3"})
+                runtime.reconcile_runtime(root)
+                self.assertLess(operations.index(("systemctl", "stop", runtime.PROXY)),
+                                operations.index(("systemctl", "start", runtime.PROXY)))
+                runtime.policy_state.save(observed, None)
+                runtime.reconcile_runtime(root)
+                self.assertEqual(state, "inactive")
+                runtime.reconcile_runtime(root, mode="disconnect")
+                operations.clear()
+                for link in (first, None, first | {"interface": "wlan0"}):
+                    runtime.policy_state.save(observed, link)
+                    runtime.reconcile_runtime(root)
+                    self.assertEqual(json.loads(intent.read_text()), {"connected": False})
+                    self.assertEqual((state, tunnel, bound.exists()), ("inactive", "disconnected", False))
+                self.assertNotIn(("systemctl", "start", runtime.PROXY), operations)
+                self.assertNotIn(("systemctl", "start", runtime.CONNECT), operations)
+                self.assertNotIn(("systemctl", "restart", runtime.CONNECT), operations)
+                self.assertIn(("mullvad", "lockdown-mode", "set", "on"), operations)
+                runtime.reconcile_runtime(root, mode="connect")
+                self.assertEqual(json.loads(intent.read_text()), {"connected": True})
+                self.assertEqual((state, tunnel), ("active", "connected"))
+                self.assertIn(("systemctl", "restart", runtime.CONNECT), operations)
+                operations.clear()
+                runtime.reconcile_runtime(root, reconnect=True)
+                self.assertIn(("systemctl", "restart", runtime.CONNECT), operations)
+                provider.unlink()
+                runtime.reconcile_runtime(root)
+                self.assertEqual((state, bound.exists()), ("inactive", False))
+
+    def test_check_and_family_retry_prepare_without_the_activation_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            policy = root / "policy.json"
+            policy.write_text("{}")
+            args = SimpleNamespace(root=root, policy=policy, action="check", mode=None)
+            modes = []
+            def validate(args, stage):
+                modes.append(args.ipv4_only)
+                if args.action == "check":
+                    self.assertFalse((root / ".lock").exists())
+                else:
+                    with (root / ".lock").open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        runtime.policy_state.save(root / "ipv6-state.json", {"ipv4_only": True})
+
+            def activate(args, stage, consumers):
+                self.assertTrue(args.ipv4_only)
+                with (root / ".lock").open("a") as lock, self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                runtime.publish(root, stage)
+
+            with mock.patch.object(runtime, "parse_arguments", return_value=args), \
+                 mock.patch.object(runtime, "validate_candidate", side_effect=validate), \
+                 mock.patch.object(runtime, "activate", side_effect=activate) as activate_, \
+                 mock.patch.object(runtime, "show_policy"):
+                self.assertEqual(runtime.main(), 0)
+                args.action = "apply"
+                self.assertEqual(runtime.main(), 0)
+                activate_.assert_called_once()
+            self.assertEqual(modes, [False, False, True])
+            self.assertEqual(list(root.glob("generation-*")), [(root / "current").resolve()])
+
+    def test_native_binary_connection_rules_and_jsonc_sources(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, binary = root / "ips.jsonc", root / "ips.srs"
+            rule = {"ip_cidr": ["192.0.2.0/24"]}
+            document = {"version": 3, "rules": [rule]}
+            source.write_text(json.dumps(document))
+            subprocess.run(["sing-box", "rule-set", "compile", str(source), "-o", str(binary)], check=True)
+            source.write_text('// local overrides\n{"version":3, "rules": [' + json.dumps(rule) + ',],}')
+            local = {"type": "local", "tag": "geo", "path": str(binary)}
+            policy = {"connectionFragments": {"40-ip.json": {"rule_set": [
+                local, {"type": "local", "tag": "source", "format": "source", "path": str(source)}]}}}
+            self.assertEqual(compiler.compile_policy(policy)["connection_route"]["rule_set"], [
+                local | {"format": "binary"}, {"type": "inline", "tag": "source", "rules": [rule]}])
+            binary.write_bytes(b"invalid SRS")
+            with self.assertRaises(subprocess.CalledProcessError):
+                compiler.compile_policy(policy)
+            with self.assertRaisesRegex(ValueError, "inline or local"):
+                compiler.compile_policy({"routeFragments": {"10-domain.json": {"rule_set": [
+                    {"type": "remote", "tag": "example"}]}}})
 
     def test_route_directory_replacement_and_ruleset_snapshot(self):
         with tempfile.TemporaryDirectory() as directory:

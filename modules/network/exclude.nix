@@ -50,7 +50,7 @@ in
       description = "IP-addressed DNS upstreams used to resolve excluded DNS server hostnames.";
     };
   };
-  config = lib.mkIf cfg.lockdown.enable {
+  config = lib.mkIf (cfg.enable or false) {
     environment.systemPackages = [
       (pkgs.writeShellScriptBin "network-exclude" ''
         exec ${command} "$@"

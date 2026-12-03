@@ -6,15 +6,14 @@
 }:
 let
   cfg = config.site.network;
-  journalUnits =
-    lib.optionals cfg.dns.enable [
-      "site-dns"
-      "site-dns-events"
-      "site-dns-race-cn"
-      "site-dns-race-global"
-    ]
-    ++ lib.optionals cfg.dns.enable (map (name: "site-dns-race-${name}") cfg.purposeGroups)
-    ++ lib.optional cfg.singBox.enable "sing-box";
+  journalUnits = [
+    "sing-box"
+    "site-dns"
+    "site-dns-events"
+    "site-dns-race-cn"
+    "site-dns-race-global"
+  ]
+  ++ map (name: "site-dns-race-${name}") cfg.purposeGroups;
   journalConfig = pkgs.writeText "journald-network.conf" ''
     [Journal]
     Storage=persistent
@@ -40,7 +39,7 @@ let
   '';
 in
 {
-  config = lib.mkIf (cfg.dns.enable || cfg.singBox.enable || cfg.lockdown.enable) {
+  config = lib.mkIf (cfg.enable or false) {
     environment.etc."systemd/journald@network.conf".source = journalConfig;
     systemd.services =
       lib.genAttrs journalUnits (_: {
@@ -57,7 +56,7 @@ in
           restartTriggers = [ journalConfig ];
           stopIfChanged = false;
         };
-        site-network-logrotate = lib.mkIf cfg.lockdown.enable {
+        site-network-logrotate = {
           description = "Rotate Mullvad diagnostic logs";
           serviceConfig = {
             Type = "oneshot";
@@ -66,7 +65,7 @@ in
           };
         };
       };
-    systemd.timers.site-network-logrotate = lib.mkIf cfg.lockdown.enable {
+    systemd.timers.site-network-logrotate = {
       wantedBy = [ "timers.target" ];
       timerConfig = {
         OnCalendar = "*:0/5";

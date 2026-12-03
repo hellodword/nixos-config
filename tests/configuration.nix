@@ -42,7 +42,9 @@ let
     ];
   };
   cases = {
-    full = { };
+    full = {
+      module.site.network.policyReadOnlyPaths = [ "/etc/ssl/certs/ca-bundle.crt" ];
+    };
     laptop2 = {
       config = inputs.self.nixosConfigurations.laptop2.config;
       expected.storage = {
@@ -65,26 +67,19 @@ let
       };
     };
     network-off = {
-      module.site.network = {
-        dns.enable = lib.mkForce false;
-        singBox.enable = lib.mkForce false;
-        lockdown.enable = lib.mkForce false;
-      };
+      module.site.network.enable = lib.mkForce false;
       expected = {
         dns = false;
         mullvad = false;
         proxy = false;
       };
     };
-    dns-and-sing-box = {
-      module.site.network.lockdown.enable = lib.mkForce false;
-      expected.mullvad = false;
-    };
   };
   evaluate =
     name: spec:
     let
       config = spec.config or (laptop.extendModules { modules = [ (spec.module or { }) ]; }).config;
+      inherit (config.site.network) policyReadOnlyPaths;
       actual = {
         dns = config.systemd.services ? site-dns;
         tailscale = config.systemd.services ? tailscaled;
@@ -123,6 +118,16 @@ let
     assert lib.assertMsg (
       config.site.desktop.enable -> builtins.elem pkgs.kdePackages.kwallet-pam config.systemd.packages
     ) "${name}: the desktop session requires plasma-kwallet-pam.service";
+    assert lib.assertMsg (
+      config.site.network.enable
+      ->
+        (config.systemd.services.sing-box.serviceConfig.BindReadOnlyPaths or null)
+        == (if policyReadOnlyPaths == [ ] then null else policyReadOnlyPaths)
+    ) "${name}: policyReadOnlyPaths must reach sing-box.service";
+    assert lib.assertMsg (
+      config.site.network.enable
+      -> builtins.elem "site-network-address-family.service" config.systemd.services.site-network-connect.after
+    ) "${name}: the address family must be initialized before site-network-connect.service";
     assert lib.assertMsg (
       name != "headless" || !minimalHeadless.config.site.home.enable
     ) "minimal headless system should leave site.home.enable disabled";

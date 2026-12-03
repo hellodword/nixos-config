@@ -1,8 +1,7 @@
 { lib }:
 {
-  lockdown ? false,
-  dns ? true,
-  fakeIP ? false,
+  lockdown ? true,
+  fakeIP ? lockdown,
   dnsPort ? 5300,
   bootstrapPort ? 5301,
   mixedPort ? 10800,
@@ -10,6 +9,7 @@
   blockedNetworks ? [ ],
   ipRuleSets ? [ ],
   tailscale ? false,
+  tailscaleInterface ? "tailscale0",
 }:
 let
   lockdownContract = import ./lockdown.nix;
@@ -20,37 +20,28 @@ in
     timestamp = true;
   };
   dns = {
-    servers =
-      if !dns then
-        [
-          {
-            type = "local";
-            tag = "dns-policy";
-          }
-        ]
-      else
-        [
-          {
-            type = "tcp";
-            tag = "dns-policy";
-            server = "127.0.0.1";
-            server_port = dnsPort;
-            detour = "local";
-          }
-          {
-            type = "tcp";
-            tag = "dns-bootstrap";
-            server = "127.0.0.1";
-            server_port = bootstrapPort;
-            detour = "local";
-          }
-        ]
-        ++ lib.optional fakeIP {
-          type = "fakeip";
-          tag = "dns-fakeip";
-          inet4_range = "198.18.0.0/15";
-          inet6_range = "2001:2::/48";
-        };
+    servers = [
+      {
+        type = "tcp";
+        tag = "dns-policy";
+        server = "127.0.0.1";
+        server_port = dnsPort;
+        detour = "local";
+      }
+      {
+        type = "tcp";
+        tag = "dns-bootstrap";
+        server = "127.0.0.1";
+        server_port = bootstrapPort;
+        detour = "local";
+      }
+    ]
+    ++ lib.optional fakeIP {
+      type = "fakeip";
+      tag = "dns-fakeip";
+      inet4_range = "198.18.0.0/15";
+      inet6_range = "2001:2::/48";
+    };
     final = "dns-policy";
     # The selected resolver owns caching. Keep only domain/IP associations.
     disable_cache = true;
@@ -131,7 +122,7 @@ in
   ++ lib.optional tailscale {
     type = "direct";
     tag = "tailnet";
-    bind_interface = "tailscale0";
+    bind_interface = tailscaleInterface;
     domain_resolver = {
       server = "dns-policy";
       strategy = "prefer_ipv4";
@@ -142,7 +133,7 @@ in
     # Lockdown is enabled. Detecting the Mullvad tunnel here would create a loop.
     auto_detect_interface = !lockdown;
     default_domain_resolver = {
-      server = if dns && !fakeIP then "dns-bootstrap" else "dns-policy";
+      server = if !fakeIP then "dns-bootstrap" else "dns-policy";
       strategy = "prefer_ipv4";
     };
     rule_set = [ ];

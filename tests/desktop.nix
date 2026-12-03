@@ -12,8 +12,6 @@ let
       ./support.py
       ./integration/__init__.py
       ./integration/desktop.py
-      ./integration/rule_notifications.py
-      ../scripts/desktop/network_rules.py
     ];
   };
   dbusSessionConf = pkgs.runCommandLocal "desktop-test-dbus-session.conf" { } ''
@@ -23,8 +21,7 @@ in
 pkgs.runCommand "desktop-configuration-and-fonts"
   {
     nativeBuildInputs = with pkgs; [
-      (python3.withPackages (p: [ p.dbus-next ]))
-      libnotify
+      python3
       fontconfig
       pango.bin
       dbus
@@ -41,8 +38,6 @@ pkgs.runCommand "desktop-configuration-and-fonts"
   ''
     cp -r ${source}/. .
     mkdir -p $out
-    dbus-run-session --config-file ${dbusSessionConf} -- \
-      python3 -m tests.integration.rule_notifications
     dbus-run-session --config-file ${dbusSessionConf} -- \
       python3 -m tests.integration.desktop --sway-config ${
         home.xdg.configFile."sway/config".source

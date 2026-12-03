@@ -18,7 +18,6 @@ let
     {
       name = "vm-network-backup";
       names = [
-        "vm-network-dns"
         "vm-network"
         "vm-backup"
         "vm-files"

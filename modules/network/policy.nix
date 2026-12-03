@@ -7,7 +7,6 @@
 }:
 let
   cfg = config.site.network;
-  enabled = cfg.dns.enable || cfg.singBox.enable;
   json = pkgs.formats.json { };
   scripts = ../../scripts/network;
   effective = lib.recursiveUpdate options.site.network.dnsPolicy.default cfg.dnsPolicy;
@@ -26,7 +25,7 @@ let
           name:
           (effective.groups.${name} or effective.groups.global)
           // {
-            outbound = if cfg.singBox.enable then name else "direct";
+            outbound = name;
           }
         );
       routeFragments = cfg.routeFragments;
@@ -43,20 +42,14 @@ let
         else
           null;
       caStore = effective.caStore or "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      tunnelGroups =
-        if cfg.lockdown.enable then
-          raceGroups
-        else
-          lib.optionals cfg.singBox.enable ([ "global" ] ++ cfg.purposeGroups);
+      tunnelGroups = raceGroups;
     }
   );
   base = json.generate "network-transport.json" (
     lib.recursiveUpdate
       (import ../../lib/network-policy.nix { inherit lib; } {
         inherit (cfg) directNetworks blockedNetworks ipRuleSets;
-        dns = cfg.dns.enable;
-        fakeIP = cfg.dns.fakeIP.enable;
-        lockdown = cfg.lockdown.enable;
+        tailscaleInterface = config.services.tailscale.interfaceName;
         tailscale = config.services.tailscale.enable;
         dnsPort = effective.frontPort or 5300;
         bootstrapPort = effective.bootstrapPort or 5301;
@@ -77,76 +70,57 @@ let
     ${pkgs.coreutils}/bin/mkdir -p -m 0700 ${reconcileDirectory}
     exec ${pkgs.coreutils}/bin/touch ${reconcilePending}
   '';
-  rulesState = "/var/lib/site-network-rules";
-  consumers =
-    lib.optionals cfg.dns.enable (
-      [ "site-dns.service" ] ++ map (name: "site-dns-race-${name}.service") raceGroups
-    )
-    ++ lib.optional cfg.singBox.enable "sing-box.service";
-  flags = ''
-    --policy ${policy} --root ${runtimeRoot} --group site-network-policy \
-    ${
-      lib.optionalString (
-        cfg.runtimeRouteDirectory != null
-      ) "--fragments ${lib.escapeShellArg cfg.runtimeRouteDirectory}"
-    } \
-    ${
-      lib.optionalString (
-        cfg.runtimeConnectionDirectory != null
-      ) "--connections ${lib.escapeShellArg cfg.runtimeConnectionDirectory}"
-    } \
-    ${lib.optionalString cfg.dns.enable "--dnsdist ${pkgs.dnsdist}/bin/dnsdist"} \
-    ${
-      lib.optionalString (
-        cfg.dns.fakeIP.enable && cfg.dns.fakeIP.excludeFile != null
-      ) "--fakeip-exclude ${lib.escapeShellArg cfg.dns.fakeIP.excludeFile}"
-    } \
-    ${lib.optionalString cfg.singBox.enable "--base ${base} --provider ${lib.escapeShellArg cfg.providerFile} --selections ${lib.escapeShellArg cfg.selectionsFile} --sing-box ${pkgs.sing-box}/bin/sing-box"} \
-    ${lib.optionalString config.services.tailscale.enable "--tailscale"} \
-    ${lib.optionalString cfg.lockdown.enable "--watch-underlay --wireguard-key /var/lib/site-network/gateway.key --wireguard-peer /var/lib/site-network/client.pub"} \
-    --curl ${pkgs.curl}/bin/curl ${lib.optionalString cfg.singBox.enable "--download-proxy socks5h://127.0.0.1:10800"}
-  '';
+  consumers = [
+    "site-dns.service"
+    "sing-box.service"
+  ]
+  ++ map (name: "site-dns-race-${name}.service") raceGroups;
+  runtimeConfig = json.generate "runtime-config.json" {
+    inherit policy base;
+    root = runtimeRoot;
+    group = "site-network-policy";
+    prepare_command = prepareCommand;
+    dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
+    sing_box = lib.getExe pkgs.sing-box;
+    provider = cfg.providerFile;
+    selections = cfg.selectionsFile;
+    fragments = cfg.runtimeRouteDirectory;
+    connections = cfg.runtimeConnectionDirectory;
+    fakeip_exclude = cfg.dns.fakeIP.excludeFile;
+    wireguard_key = "/var/lib/site-network/gateway.key";
+    wireguard_peer = "/var/lib/site-network/client.pub";
+    tailscale = config.services.tailscale.enable;
+  };
   prepareCommand = pkgs.writeShellScript "prepare-network-policy" ''
     set -eu
-    stage="$1"
-    bootstrap=()
-    family=()
-    rules=()
-    if [ "$3" = ipv4 ]; then family=(--ipv4-only); fi
-    if [ "$2" = bootstrap ]; then bootstrap=(--bootstrap); fi
-    if [ -n "$4" ]; then rules=(--rules-directory "$4"); fi
+    private="$1"
+    shift
     exec ${pkgs.systemd}/bin/systemd-run --quiet --wait --pipe --collect \
-      --service-type=exec \
+      --service-type=exec --property=DynamicUser=yes \
       --property=RootDirectory=${runtimeRoot}/sandbox \
       --property=MountAPIVFS=yes \
       --property=BindReadOnlyPaths=${
         lib.escapeShellArg (
-          lib.concatStringsSep " " (
+          lib.concatMapStringsSep " " builtins.toJSON (
             [
               "/nix/store"
               "/etc/passwd"
               "/etc/group"
-              "-${rulesState}"
             ]
             ++ cfg.policyReadOnlyPaths
-            ++ lib.optional (cfg.runtimeRouteDirectory != null) "-${cfg.runtimeRouteDirectory}"
-            ++ lib.optional (cfg.runtimeConnectionDirectory != null) "-${cfg.runtimeConnectionDirectory}"
-            ++ lib.optionals cfg.singBox.enable [
-              "-${cfg.providerFile}"
-              "-${builtins.dirOf cfg.providerFile}/chain.json"
-              "-${cfg.selectionsFile}"
-            ]
-            ++ lib.optional (
-              cfg.dns.fakeIP.enable && cfg.dns.fakeIP.excludeFile != null
-            ) "-${cfg.dns.fakeIP.excludeFile}"
-            ++ lib.optionals cfg.lockdown.enable [
-              "/var/lib/site-network/gateway.key"
-              "/var/lib/site-network/client.pub"
-            ]
           )
         )
       } \
-      --property="BindPaths=$stage" --property="ReadWritePaths=$stage" \
+      --property="BindReadOnlyPaths=$private/inputs:/inputs" \
+      ${
+        lib.optionalString (cfg.runtimeRouteDirectory != null)
+          ''--property="BindReadOnlyPaths=$private/inputs/route.d:"${lib.escapeShellArg (builtins.toJSON cfg.runtimeRouteDirectory)}''
+      } \
+      ${
+        lib.optionalString (cfg.runtimeConnectionDirectory != null)
+          ''--property="BindReadOnlyPaths=$private/inputs/connection.d:"${lib.escapeShellArg (builtins.toJSON cfg.runtimeConnectionDirectory)}''
+      } \
+      --property="BindPaths=$private/output:/output" \
       --property=ProtectSystem=strict --property=ProtectHome=yes \
       --property=PrivateTmp=yes --property=PrivateDevices=yes --property=PrivateNetwork=yes \
       --property=NoNewPrivileges=yes --property=CapabilityBoundingSet= \
@@ -155,50 +129,31 @@ let
       --property=ProtectControlGroups=yes --property=LockPersonality=yes \
       --property=SystemCallArchitectures=native --property=TimeoutStartSec=5min \
       --setenv=PATH=${lib.makeBinPath [ pkgs.hujsonfmt ]} \
-      ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py prepare --stage "$stage" "''${bootstrap[@]}" "''${family[@]}" "''${rules[@]}" ${flags}
+      ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py prepare --stage /output "$@"
   '';
   runtimeCommand = pkgs.writeShellScript "network-policy-command" ''
     set -eu
     export LC_ALL=C
     export PATH=${
-      lib.makeBinPath (
-        [
-          pkgs.systemd
-          pkgs.iproute2
-          pkgs.nftables
-          pkgs.networkmanager
-        ]
-        ++ lib.optional cfg.lockdown.enable config.services.mullvad-vpn.package
-      )
+      lib.makeBinPath [
+        pkgs.systemd
+        pkgs.iproute2
+        pkgs.nftables
+        pkgs.networkmanager
+        config.services.mullvad-vpn.package
+      ]
     }:$PATH
-    ${lib.optionalString cfg.lockdown.enable "export MULLVAD_RPC_SOCKET_PATH=/run/site-network-control/mullvad.sock"}
-    if [ "''${1:-}" != rules-status ] && [ "''${1:-}" != status ]; then
-      ${pkgs.coreutils}/bin/install -d -m 0750 -g site-network-policy ${runtimeRoot}
-      ${pkgs.coreutils}/bin/install -d -m 0755 ${runtimeRoot}/sandbox
-    fi
-    exec ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py "$@" --prepare-command ${prepareCommand} ${flags}
+    export MULLVAD_RPC_SOCKET_PATH=/run/site-network-control/mullvad.sock
+    if [ "$EUID" -ne 0 ]; then echo 'network-policy requires root' >&2; exit 1; fi
+    ${pkgs.coreutils}/bin/install -d -m 0750 -g site-network-policy ${runtimeRoot}
+    ${pkgs.coreutils}/bin/install -d -m 0755 ${runtimeRoot}/sandbox
+    exec ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py "$@" --config ${runtimeConfig}
   '';
-  ruleUpdater = arguments: {
-    description = "Download and validate shared domain rules";
-    after = consumers ++ [
-      "site-network-policy.service"
-      "network-online.target"
-    ];
-    requires = [ "site-network-policy.service" ];
-    wants = [ "network-online.target" ];
-    serviceConfig = {
-      Type = "oneshot";
-      ExecStart = "${runtimeCommand} update-rules${arguments}";
-      StateDirectory = "site-network-rules";
-      StateDirectoryMode = "0700";
-      UMask = "0077";
-      TimeoutStartSec = "20min";
-    };
-  };
 
 in
 {
   options.site.network = {
+    enable = lib.mkEnableOption "integrated transparent DNS, proxy and Lockdown stack";
     purposeGroups = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[a-z][a-z0-9-]*");
       default = [ ];
@@ -256,7 +211,7 @@ in
     policyReadOnlyPaths = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = [ ];
-      description = "Additional absolute paths visible read-only during sandboxed policy validation, such as local rule sets or TLS CA files.";
+      description = "Additional absolute paths available read-only to the sandboxed policy validator and sing-box.service, such as local rule sets or TLS CA files.";
     };
     runtimeRouteDirectory = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
@@ -269,7 +224,7 @@ in
       readOnly = true;
     };
   };
-  config = lib.mkIf enabled {
+  config = lib.mkIf cfg.enable {
     assertions = [
       {
         assertion =
@@ -367,26 +322,28 @@ in
     site.network.activePolicy = "${runtimeRoot}/current";
     environment.etc."site-network/ipv6.json".source = json.generate "network-ipv6.json" {
       inherit (cfg.ipv6) enable;
-      dnsIngress = if cfg.dns.enable then cfg.dns.ingressIPv6 else null;
+      dnsIngress = cfg.dns.ingressIPv6;
     };
     users.groups.site-network-policy = { };
     networking.nftables.enable = true;
     networking.nftables.flushRuleset = false;
     systemd.services.site-network-policy = {
-      description = "Prepare enabled network policy consumers";
+      description = "Validate and publish the initial network policy";
       before = consumers;
       requires = [
         "site-network-address-family.service"
-      ]
-      ++ lib.optional cfg.lockdown.enable "site-network-prepare.service";
+        "site-network-prepare.service"
+      ];
+      wants = [ "mullvad-daemon.service" ];
       after = [
         "site-network-address-family.service"
-      ]
-      ++ lib.optional cfg.lockdown.enable "site-network-prepare.service";
+        "site-network-prepare.service"
+        "mullvad-daemon.service"
+      ];
       unitConfig.RequiresMountsFor =
         lib.optional (cfg.runtimeRouteDirectory != null) cfg.runtimeRouteDirectory
         ++ lib.optional (cfg.runtimeConnectionDirectory != null) cfg.runtimeConnectionDirectory
-        ++ lib.optional cfg.singBox.enable (builtins.dirOf cfg.providerFile);
+        ++ [ (builtins.dirOf cfg.providerFile) ];
       path = [ pkgs.systemd ];
       serviceConfig = {
         Type = "oneshot";
@@ -397,25 +354,6 @@ in
         RuntimeDirectoryPreserve = "yes";
         Group = "site-network-policy";
         UMask = "0027";
-      };
-    };
-    systemd.services.site-network-rules-update = ruleUpdater "";
-    systemd.services.site-network-rules-schedule = ruleUpdater " --if-due";
-    systemd.timers.site-network-rules-schedule = {
-      wantedBy = [ "timers.target" ];
-      timerConfig = {
-        OnBootSec = "5min";
-        OnUnitInactiveSec = "1h";
-      };
-    };
-    systemd.services."site-network-rules-apply@" = {
-      description = "Apply confirmed shared domain rules";
-      requires = [ "site-network-policy.service" ];
-      after = [ "site-network-policy.service" ];
-      serviceConfig = {
-        Type = "oneshot";
-        ExecStart = "${runtimeCommand} apply-rules --generation %i";
-        TimeoutStartSec = "10min";
       };
     };
     environment.systemPackages = [

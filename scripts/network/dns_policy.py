@@ -266,14 +266,13 @@ def compile_policy(config, destination, model=None, ipv4_only=False):
     plan = plan_resolvers(config, ipv4_only)
     dnsdist = render_dnsdist(config, model, plan, ipv4_only)
     destination.mkdir(parents=True, exist_ok=True)
-    files = {"dns-groups.json": plan["aliases"], "transports.json": plan["transports"],
-             "summary.json": model["summary"]}
+    files = {"dns-groups.json": plan["aliases"], "summary.json": model["summary"]}
     files.update({f"race-{group['name']}.json": group["config"] for group in plan["groups"]})
     for name, value in files.items():
-        indent = None if name in {"dns-groups.json", "transports.json"} else 2
+        indent = None if name == "dns-groups.json" else 2
         (destination / name).write_text(json.dumps(value, indent=indent) + "\n")
     (destination / "dnsdist.conf").write_text(dnsdist)
-    return plan["listeners"]
+    return plan["listeners"], plan["transports"]
 
 
 def bind_groups(config, provider):

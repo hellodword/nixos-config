@@ -5,7 +5,6 @@
   ...
 }:
 let
-  cfg = config.site.network;
   lockdown = import ../../lib/lockdown.nix;
   mullvad = import ../../nix/mullvad.nix { inherit pkgs; };
   command = "${pkgs.python3}/bin/python3 ${../../scripts/network}/lockdown.py";
@@ -25,14 +24,12 @@ let
     name = "network-lockdown";
     runtimeInputs = [
       mullvad
-      pkgs.systemd
     ];
     text = ''
       export MULLVAD_RPC_SOCKET_PATH=${controlEnvironment.MULLVAD_RPC_SOCKET_PATH}
       case "''${1:-status}" in
         status) mullvad status; mullvad lockdown-mode get ;;
-        disconnect) mullvad lockdown-mode set on; systemctl stop sing-box.service; mullvad disconnect ;;
-        connect) mullvad lockdown-mode set on; systemctl restart site-network-connect.service ;;
+        disconnect|connect) exec /run/current-system/sw/bin/network-policy lockdown "$1" ;;
         *) echo 'Usage: sudo network-lockdown [status|disconnect|connect]' >&2; exit 2 ;;
       esac
     '';
@@ -40,8 +37,7 @@ let
 in
 {
   imports = [ ../core/reserved-ports.nix ];
-  options.site.network.lockdown.enable = lib.mkEnableOption "protected transparent networking";
-  config = lib.mkIf cfg.lockdown.enable {
+  config = lib.mkIf (config.site.network.enable or false) {
     site.reservedPorts = [ lockdown.peer.port ];
     networking.firewall = {
       enable = true;
@@ -51,12 +47,6 @@ in
       enable = true;
       flushRuleset = false;
     };
-    assertions = [
-      {
-        assertion = cfg.dns.enable && cfg.singBox.enable;
-        message = "Lockdown requires DNS and sing-box.";
-      }
-    ];
     services.mullvad-vpn = {
       enable = true;
       package = mullvad;
@@ -145,11 +135,10 @@ in
         wantedBy = [ "multi-user.target" ];
         # Configure the peer even while proxy credentials are being supplied.
         # Mullvad retries the protected tunnel until the receiver is ready.
-        wants = [ "sing-box.service" ];
         requires = [ "mullvad-daemon.service" ];
         after = [
           "mullvad-daemon.service"
-          "sing-box.service"
+          "site-network-address-family.service"
         ];
         environment = controlEnvironment;
         path = tools;
@@ -164,25 +153,21 @@ in
       site-network-underlay = {
         description = "Refresh excluded proxy bindings on physical route/address changes";
         wantedBy = [ "multi-user.target" ];
+        requires = [ "site-network-policy.service" ];
         after = [
           "network.target"
+          "site-network-policy.service"
+          "site-network-routing.service"
           "mullvad-daemon.service"
         ];
         environment = controlEnvironment;
-        path = [
-          pkgs.iproute2
-          pkgs.systemd
-          mullvad
-        ];
+        path = [ pkgs.iproute2 ];
         serviceConfig = {
           Type = "notify";
           NotifyAccess = "main";
-          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/network}/underlay.py";
+          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/network}/underlay.py --reconcile-command /run/current-system/sw/bin/network-policy";
           RuntimeDirectory = "site-network-underlay";
           RuntimeDirectoryMode = "0700";
-          # A coordinated policy update pauses this observer before restarting
-          # the proxy. Keep its last binding available during that short pause.
-          # /run is still cleared at boot; the observer refreshes it on start.
           RuntimeDirectoryPreserve = "yes";
           Restart = "on-failure";
           RestartSec = "2s";
