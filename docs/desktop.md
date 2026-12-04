@@ -188,7 +188,7 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 `nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
 
-`devc` 以当前目录名加随机后缀作为容器名和主机名启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--dry-run`，不补全镜像与位置参数）。`devc` 根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`。`~/.codex`、`~/.gemini` 及 `opencode` 的配置/数据/状态目录映射至默认路径。
+`devc` 以当前目录名加随机后缀作为容器名和主机名启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--dry-run`，不补全镜像与位置参数）。`devc` 根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`。`~/.codex`、`~/.gemini`、`~/.paseo` 及 `opencode` 的配置/数据/状态目录映射至默认路径。
 
 重复传入 `--add-dir <名称|路径>[:ro]` 可将 `~/dev/workspace/<名称>` 或指定宿主目录挂载至容器 `/workspaces/<目录名>`。附加目录默认可读写，带 `:ro` 后缀时整仓只读。主工作区和可写附加目录中已有的 `.devcontainer` 均以 `:ro` 挂载。补全器提示 `~/dev/workspace/` 下未挂载的同级仓库名与本地目录，进入容器后可按需向 `agy` / `codex` 显式传入 `--add-dir`。
 

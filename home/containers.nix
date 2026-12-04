@@ -190,6 +190,7 @@ let
       state_root="''${XDG_STATE_HOME:-$HOME/.local/state}/devcontainers"
       codex_dir="$HOME/.codex"
       gemini_dir="$HOME/.gemini"
+      paseo_dir="$HOME/.paseo"
       opencode_config_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
       opencode_data_dir="''${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
       opencode_state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
@@ -397,6 +398,7 @@ let
         "''${ro_mounts[@]}"
         -v "$codex_dir:/home/vscode/.codex"
         -v "$gemini_dir:/home/vscode/.gemini"
+        -v "$paseo_dir:/home/vscode/.paseo"
         -v "$opencode_config_dir:/home/vscode/.config/opencode"
         -v "$opencode_data_dir:/home/vscode/.local/share/opencode"
         -v "$opencode_state_dir:/home/vscode/.local/state/opencode"
@@ -419,6 +421,7 @@ let
       for dir in \
         "$codex_dir" \
         "$gemini_dir" \
+        "$paseo_dir" \
         "$opencode_config_dir" \
         "$opencode_data_dir" \
         "$opencode_state_dir" \

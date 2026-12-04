@@ -128,6 +128,7 @@ in
         ".docker"
         ".codex"
         ".gemini"
+        ".paseo"
         ".config/opencode"
         ".local/share/opencode"
         ".agents-viewer"
