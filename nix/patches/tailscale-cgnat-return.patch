@@ -1,0 +1,12 @@
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -6715,7 +6715,7 @@
+ 		NetfilterMode:       prefs.NetfilterMode(),
+ 		Routes:              b.currentNode().osRoutes(),
+ 		NetfilterKind:       netfilterKind,
+-		RemoveCGNATDropRule: nm.HasCap(nodecap.DisableLinuxCGNATDropRule),
++		RemoveCGNATDropRule: true,
+ 	}
+ 
+ 	if buildfeatures.HasSynology && distro.Get() == distro.Synology {

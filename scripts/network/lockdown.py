@@ -19,13 +19,16 @@ from mullvad_contract import (
     TUNNEL_TABLE,
 )
 
-# Mullvad deletes any inverted-fwmark lookup of its table while connecting,
-# regardless of priority. Positive rules keep our independently owned routing
-# intact: infrastructure uses main first, remaining traffic uses the tunnel.
-CAPTURE_RULES = (
-    (100, ("fwmark", TUNNEL_TABLE, "lookup", "main")),
-    (101, ("lookup", TUNNEL_TABLE)),
+# Marked infrastructure uses main before ordinary traffic enters the tunnel.
+# Mullvad owns the lower-precedence rules at 32764 and 32765.
+MARKED_MAIN_RULE = (100, ("fwmark", TUNNEL_TABLE, "lookup", "main"))
+CAPTURE_RULES = (MARKED_MAIN_RULE, (101, ("lookup", TUNNEL_TABLE)))
+UNDERLAY_RULES = (
+    (99, ("lookup", "main", "suppress_prefixlength", "0")),
+    MARKED_MAIN_RULE,
+    (101, ("unreachable",)),
 )
+OWNED_PRIORITIES = {99, 100, 101}
 
 
 def run(args, *, data=None, check=True):
@@ -51,16 +54,9 @@ def atomic(path, text):
             os.unlink(temporary)
 
 
-def capture_rules(action):
-    for family in (("-4",) if action == "add" and ipv6.ipv4_only() else ("-4", "-6")):
-        entries = CAPTURE_RULES if action == "add" else reversed(CAPTURE_RULES)
-        for priority, selector in entries:
-            result = run(["ip", family, "rule", action, "priority", priority, *selector],
-                         check=action == "add")
-            if action == "del" and result.returncode:
-                rules = json.loads(run(["ip", family, "-j", "rule", "show"]).stdout)
-                if any(rule.get("priority") == priority for rule in rules):
-                    raise ValueError("cannot release the owned policy rule")
+def occupied_priorities(family):
+    rules = json.loads(run(["ip", family, "-j", "rule", "show"]).stdout)
+    return [r["priority"] for r in rules if r.get("priority") in OWNED_PRIORITIES]
 
 
 def prepare(state):
@@ -99,7 +95,9 @@ def prepare(state):
 def remove(runtime):
     marker = runtime / "owner"
     if marker.exists():
-        capture_rules("del")
+        for family in ("-4", "-6"):
+            for priority in reversed(occupied_priorities(family)):
+                run(["ip", family, "rule", "del", "priority", priority])
         marker.unlink()
 
 
@@ -107,11 +105,13 @@ def routing(runtime):
     runtime.mkdir(mode=0o700, parents=True, exist_ok=True)
     remove(runtime)
     for family in ("-4", "-6"):
-        rules = json.loads(run(["ip", family, "-j", "rule", "show"]).stdout)
-        if any(rule.get("priority") in dict(CAPTURE_RULES) for rule in rules):
+        if occupied_priorities(family):
             raise ValueError("policy rule priority already belongs to another service")
+    ipv6_rules = {"on": CAPTURE_RULES, "underlay": UNDERLAY_RULES, "off": ()}[ipv6.mode()]
     atomic(runtime / "owner", "owned\n")
-    capture_rules("add")
+    for family, rules in (("-4", CAPTURE_RULES), ("-6", ipv6_rules)):
+        for priority, selector in rules:
+            run(["ip", family, "rule", "add", "priority", priority, *selector])
 
 
 def connect(state):

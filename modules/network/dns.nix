@@ -94,7 +94,7 @@ in
         }
         chain output {
           type nat hook output priority -105; policy accept;
-          meta mark ${lockdown.mark} return
+          meta mark { ${lockdown.mark}, 0x80000 } return
           meta l4proto { tcp, udp } th dport 53 jump dns_dnat
         }
         chain prerouting {

@@ -138,7 +138,13 @@ let
       ]
       (
         if name != "full" then
-          pkgs.writeText "configuration-${name}.json" (builtins.toJSON { inherit name actual; })
+          pkgs.writeTextFile {
+            name = "configuration-${name}.json";
+            text = builtins.toJSON { inherit name actual; };
+            checkPhase = lib.optionalString (name == "laptop2") ''
+              test -s ${config.systemd.units."nftables.service".unit}/nftables.service
+            '';
+          }
         else
           pkgs.runCommand "configuration-${name}.json"
             {

@@ -217,6 +217,10 @@ in
         1
         3
       ];
+      networking.firewall.interfaces.eth2 = {
+        allowedTCPPorts = [ 18080 ];
+        allowedUDPPorts = [ 18081 ];
+      };
       networking.interfaces.eth2 = {
         ipv4.addresses = lib.mkForce [ ];
         ipv6.addresses = lib.mkForce [ ];
@@ -247,6 +251,7 @@ in
       };
       services.tailscale = {
         enable = true;
+        relayServerPort = 41642;
         useRoutingFeatures = "both";
         extraSetFlags = [
           "--shields-up=false"
@@ -311,7 +316,7 @@ in
         };
       };
       site.network = {
-        ipv6.enable = false;
+        ipv6.mode = "underlay";
         enable = true;
         dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
         purposeRouting.enable = true;
@@ -396,8 +401,17 @@ in
           prefixLength = 24;
         }
       ];
-      networking.interfaces.eth1.ipv6.addresses = lib.mkForce [ ];
+      networking.interfaces.eth1.ipv6.addresses = lib.mkForce [
+        {
+          address = "2001:db8:20::50";
+          prefixLength = 64;
+        }
+      ];
       networking.defaultGateway = "192.168.2.20";
+      networking.defaultGateway6 = {
+        address = "2001:db8:20::20";
+        interface = "eth1";
+      };
       services.tailscale = {
         enable = true;
         openFirewall = true;
@@ -413,15 +427,35 @@ in
       virtualisation.vlans = [
         1
         2
+        3
       ];
       networking.firewall.enable = false;
+      # The proxy's WireGuard endpoint follows the default physical interface.
+      networking.defaultGateway = {
+        address = "192.168.1.30";
+        interface = "eth1";
+      };
       boot.kernel.sysctl."net.ipv4.ip_local_reserved_ports" = "51830";
       boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
-      # The peer underlay is an IPv4 NAT segment. Tailnet carries both families.
+      boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = 1;
       networking.interfaces.eth2 = {
         ipv4.addresses = lib.mkForce [
           {
             address = "192.168.2.20";
+            prefixLength = 24;
+          }
+        ];
+        ipv6.addresses = lib.mkForce [
+          {
+            address = "2001:db8:20::20";
+            prefixLength = 64;
+          }
+        ];
+      };
+      networking.interfaces.eth3 = {
+        ipv4.addresses = lib.mkForce [
+          {
+            address = "100.110.23.2";
             prefixLength = 24;
           }
         ];
@@ -439,7 +473,17 @@ in
             }
             chain postrouting {
               type nat hook postrouting priority srcnat; policy accept;
-              ip saddr 192.168.2.0/24 oifname "eth1" masquerade
+              ip saddr 192.168.2.0/24 oifname "eth1" snat to 203.0.113.20
+            }
+          '';
+        };
+        tables.peer-ipv6 = {
+          family = "ip6";
+          content = ''
+            chain forward {
+              type filter hook forward priority 0; policy accept;
+              ct state established,related accept
+              iifname "eth1" oifname "eth2" drop
             }
           '';
         };
@@ -449,6 +493,10 @@ in
           {
             address = "192.168.1.20";
             prefixLength = 24;
+          }
+          {
+            address = "203.0.113.20";
+            prefixLength = 32;
           }
         ];
         ipv4.routes =
@@ -547,7 +595,8 @@ in
               region_id = 999;
               region_code = "fixture";
               ipv4 = "192.168.1.30";
-              stun_listen_addr = "0.0.0.0:3478";
+              ipv6 = "2001:db8:10::30";
+              stun_listen_addr = "[::]:3478";
             };
           };
           dns = {
@@ -560,7 +609,10 @@ in
         enable = true;
         virtualHosts."headscale.test.nix" = {
           onlySSL = true;
-          listenAddresses = [ "192.168.1.30" ];
+          listenAddresses = [
+            "192.168.1.30"
+            "[2001:db8:10::30]"
+          ];
           sslCertificate = cert;
           sslCertificateKey = key;
           locations."/" = {
@@ -588,6 +640,13 @@ in
               "198.51.100.31"
             ]
         );
+        ipv4.routes = [
+          {
+            address = "203.0.113.0";
+            prefixLength = 24;
+            via = "192.168.1.20";
+          }
+        ];
         ipv6.addresses = lib.mkForce (
           map
             (address: {
@@ -600,6 +659,13 @@ in
               "2001:db8:2::30"
             ]
         );
+        ipv6.routes = [
+          {
+            address = "2001:db8:20::";
+            prefixLength = 64;
+            via = "2001:db8:10::20";
+          }
+        ];
       };
       systemd.services.observer = {
         wantedBy = [ "multi-user.target" ];
@@ -874,7 +940,8 @@ in
         client.wait_until_succeeds("test $(systemctl show site-network-connect -p Result --value) = success")
         client.succeed("test $(stat -c %a /run/sing-box/config.json) = 600")
         client.fail("su -s /bin/sh desktop -c 'network-lockdown disconnect'")
-        client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        boot_status = client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        assert "IPv6 packet guard: underlay" in boot_status, boot_status
         assert client.succeed("dig +short web.proxy.test AAAA").strip() == ""
         client.succeed("curl --noproxy '*' --cacert ${certificates.ca.cert} --max-time 10 -fsS https://proxy.test.nix:18087/boot | grep -Fx 192.168.1.20")
         intercepted_dns(client, "web.proxy.test", [""], use_fake_ip=True)
@@ -886,18 +953,22 @@ in
         def http(host, fail=False):
             return user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check", fail)
 
-        def opaque_egress(address, expected):
+        def opaque_egress(address, expected, *, tailscale_socket=False):
             # Neither protocol supplies a hostname. Only the address identifies
             # the domain, and the observer returns the actual egress source.
             code = "import socket,json; observed=[]\n"
             code += "for kind,port in ((socket.SOCK_STREAM,18082),(socket.SOCK_DGRAM,18081)):\n"
             family = "socket.AF_INET6" if ":" in address else "socket.AF_INET"
             code += f" with socket.socket({family},kind) as s:\n"
+            if tailscale_socket:
+                code += "  s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 0x80000)\n"
             code += f"  s.settimeout(5); s.connect(({address!r},port)); s.sendall(b'opaque payload\\n')\n"
             code += "  if kind == socket.SOCK_STREAM:\n   with s.makefile('rb') as reader: data=reader.readline(100)\n  else: data=s.recv(100)\n  observed.append(data.decode().strip())\n"
             code += "print(json.dumps(observed))"
             try:
-                observed = json.loads(user("python3 -c " + shlex.quote(code)))
+                command = "python3 -c " + shlex.quote(code)
+                result = client.succeed("mullvad-exclude " + command) if tailscale_socket else user(command)
+                observed = json.loads(result)
             except Exception as error:
                 runtime["collect_failure"](error, [
                     (client, "opaque-proxy", "journalctl --namespace=network -u sing-box -n 100 --no-pager"),
@@ -1190,16 +1261,18 @@ in
         peer.succeed(login)
         peer4 = peer.succeed("tailscale ip -4").strip()
         peer6 = peer.succeed("tailscale ip -6").strip()
-        direct_ping = "tailscale ping --c 10 --until-direct=true " + peer4 + " | grep -E 'via [0-9.]+:[0-9]+'"
-        def direct_ready():
+        public4 = r"203\.0\.113\.20"
+        global6 = r"\[2001:db8:20::50\]"
+        def direct_ready(endpoint=f"({public4}|{global6})"):
+            direct_ping = "tailscale ping --c 10 --until-direct=true " + peer4
             try:
-                client.wait_until_succeeds(direct_ping, timeout=90)
+                client.wait_until_succeeds(direct_ping + f" | grep -E 'via {endpoint}:[0-9]+'", timeout=90)
             except Exception as error:
                 runtime["collect_failure"](error, [
                     (machine, name, command)
                     for machine in (client, peer, upstream)
                     for name, command in (
-                        ("tailnet-status", "tailscale status --json; ip -4 rule show; ip -4 route show table all; ss -uapn"),
+                        ("tailnet-status", "tailscale status --json; ip -4 rule; ip -6 rule; ip -4 route show table all; ip -6 route show table all; ss -uapn"),
                         ("tailnet-firewall", "nft list ruleset"),
                         ("tailnet-journal", "journalctl -u tailscaled -n 200 --no-pager"),
                         ("tailnet-packets", "tcpdump -nn -r /run/tailnet.pcap -c 160"),
@@ -1249,7 +1322,7 @@ in
 
         exit_dns()
         intercepted_dns(peer, "exit.proxy.test", [""], dual=True, use_fake_ip=True)
-        def ipv4_healthy():
+        def ipv4_healthy(endpoint=f"({public4}|{global6})"):
             client.wait_until_succeeds("network-ipv6 status", timeout=60)
             for machine in (client, peer):
                 for host, source in (("192.0.2.30", "192.168.1.10"), ("198.51.100.30", "192.168.1.20")):
@@ -1259,28 +1332,22 @@ in
                 machine.wait_until_succeeds("dig +time=3 +tries=1 web.proxy.test AAAA | grep 'status: NOERROR'", timeout=60)
                 fake_address(machine, "web.proxy.test")
                 assert machine.succeed("dig +short web.proxy.test AAAA").strip() == ""
-                machine.fail("curl --noproxy '*' --max-time 4 -sSf 'http://[2001:db8:2::30]:18080/ipv4-mode'")
-            direct_ready()
+                machine.fail("curl -6 --noproxy '*' --max-time 4 -sSf 'http://[2001:db8:2::30]:18080/ipv4-mode'")
+            direct_ready(endpoint)
             assert user("curl --noproxy '*' --max-time 8 -sSf http://" + peer4 + ":18083/tailnet.txt").strip() == "tailnet peer"
             exit_dns()
             container_web(client, "192.168.1.20", lockdown_client=True)
+            client.fail(compose_exec + " curl -6 --noproxy '*' --max-time 4 -fsS 'http://[2001:db8:2::30]:18080/container'")
             intercepted_dns(peer, "exit.proxy.test", [""], use_fake_ip=True)
             traffic_checkpoint("ipv4")
 
-        traffic_checkpoint("transition")
-        client.succeed("network-ipv6 off")
-        ipv4_healthy()
-        traffic_checkpoint("transition")
-        client.succeed("network-policy apply; systemctl reload nftables; systemctl restart site-dns sing-box site-network-connect")
-        client.wait_until_succeeds("network-ipv6 status", timeout=60)
-        ipv4_healthy()
-        traffic_checkpoint("transition")
-        with subtest("IPv4-only mode covers interfaces added after a reconnect scan"):
+        def hotplug_reconnect():
             client.succeed("mkfifo /run/ipv6-hotplug-gate", "nmcli connection down underlay", "nmcli connection up underlay")
             client.wait_until_succeeds("test -p /run/ipv6-scan-finished", timeout=90)
             try:
                 for i in range(4):
-                    client.succeed(f"ip link add hotplug{i} type veth peer name hotpeer{i}")
+                    client.succeed(f"ip link add hotplug{i} type veth peer name veth-peer{i}",
+                                   f"test $(sysctl -n net.ipv6.conf.veth-peer{i}.disable_ipv6) = 1")
                 client.succeed("sysctl -qw net.ipv6.conf.hotplug3.disable_ipv6=0", "udevadm settle --timeout=30",
                                "test $(sysctl -n net.ipv6.conf.hotplug3.disable_ipv6) = 0")
             finally:
@@ -1289,6 +1356,64 @@ in
             for i in range(4):
                 client.succeed(f"ip link del hotplug{i}")
             client.succeed("rm /run/ipv6-scan-finished")
+
+        traffic_checkpoint("transition")
+        with subtest("Tailscale uses direct UDPv6 across the peer firewall with IPv4-only applications"):
+            upstream.succeed("nft add table ip peer_udp_block",
+                             "nft 'add chain ip peer_udp_block forward { type filter hook forward priority -5; policy accept; }'",
+                             "nft add rule ip peer_udp_block forward ip saddr 192.168.1.10 ip daddr 192.168.2.50 udp dport 41641 drop",
+                             "nft add rule ip peer_udp_block forward ip saddr 192.168.2.50 ip daddr 192.168.1.10 udp sport 41641 drop")
+            try:
+                client.succeed("network-ipv6 underlay")
+                hotplug_reconnect()
+                ipv4_healthy(global6)
+                client.succeed("test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
+                               "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
+                               "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 1")
+                assert user("network-exclude curl --noproxy '*' --max-time 6 -fsS http://198.51.100.30:18080/excluded").strip() == "192.168.1.10"
+                connect = ("import errno, socket; s = socket.socket(socket.AF_INET6); s.setblocking(False); "
+                           "assert s.connect_ex(('2001:db8:ffff::1', 443)) == errno.ENETUNREACH")
+                for prefix in ("", "network-exclude "):
+                    user(prefix + "python3 -c " + shlex.quote(connect))
+                    user(prefix + "curl -6 --noproxy '*' --max-time 4 -fsS 'http://[2001:db8:2::30]:18080/user'", True)
+                upstream.succeed("systemd-run --unit=underlay-observer ${fixture} host --bind 100.110.23.2 2001:db8:20::20")
+                upstream.wait_for_open_port(18082, addr="2001:db8:20::20")
+                client.succeed("ip address add 100.110.23.1/24 dev eth2")
+                try:
+                    route = json.loads(client.succeed("ip -j -4 route get 100.110.23.2"))[0]
+                    assert (route["dev"], route["prefsrc"], route.get("table", "main")) == ("eth2", "100.110.23.1", "main"), route
+                    for prefix in ("", "network-exclude "):
+                        assert user(prefix + "curl --noproxy '*' --max-time 5 -fsS http://100.110.23.2:18080/cgnat").strip() == "100.110.23.1"
+                        user(prefix + udp_probe_cmd("100.110.23.2", 18081, "100.110.23.1"))
+                    upstream.fail("curl --noproxy '*' --max-time 2 -fsS http://100.110.23.1:18080/cgnat",
+                                  udp_probe_cmd("100.110.23.1", 18081, "100.110.23.2"))
+                    client.fail("ip -4 route get 100.110.24.2")
+                finally:
+                    client.succeed("ip address del 100.110.23.1/24 dev eth2")
+            finally:
+                upstream.succeed("nft delete table ip peer_udp_block")
+
+        traffic_checkpoint("transition")
+        with subtest("Off-link TCP and UDP replies reach marked IPv6 sockets while Mullvad is disconnected"):
+            client.succeed("network-lockdown disconnect")
+            try:
+                client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
+                client.fail("ip -6 route get 2001:db8:20::20")
+                opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
+            finally:
+                client.succeed("network-lockdown connect")
+
+        traffic_checkpoint("transition")
+        with subtest("Tailscale uses direct public IPv4 through SNAT with physical IPv6 disabled"):
+            client.succeed("network-ipv6 off", "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1")
+            ipv4_healthy(public4)
+        traffic_checkpoint("transition")
+        client.succeed("network-policy apply; systemctl reload nftables; systemctl restart site-dns sing-box site-network-connect")
+        client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        ipv4_healthy(public4)
+        traffic_checkpoint("transition")
+        with subtest("IPv4-only mode covers interfaces added after a reconnect scan"):
+            hotplug_reconnect()
         client.wait_until_succeeds("network-ipv6 status", timeout=90)
         ipv4_healthy()
         traffic_checkpoint("transition")
@@ -1496,6 +1621,7 @@ in
            "address": ["10.89.0.1/24"], "users": [{"username": "synthetic", "password": "synthetic"}],
            "tls": {"certificate_path": "${cert}", "key_path": "${key}", "verify_client_certificate": "none"}}]
         upstream.succeed("printf '%s' " + shlex.quote(json.dumps(remote)) + " > /run/proxy.json; systemctl restart proxy")
+        upstream.wait_until_succeeds("ss -Hlunp 'sport = :51830' | grep -F sing-box", timeout=30)
         provider["endpoints"] = [
           {"type": "wireguard", "tag": "private-wg", "system": True, "name": "foo", "address": ["10.88.0.2/32"],
            "private_key": client_key, "peers": [{"address": "192.168.1.20", "port": 51830,
@@ -1585,7 +1711,7 @@ in
             proxy_inactive()
             blocked()  # runtime provider deliberately absent; no permissive startup.
             client.wait_for_unit("tailscaled.service")
-            client.wait_until_succeeds(direct_ping, timeout=90)
+            direct_ready()
             ready_underlay()
             client.succeed("install -m600 /dev/null /run/provider.json; echo " + provider_text + " > /run/provider.json; network-policy apply")
             ipv4_healthy()

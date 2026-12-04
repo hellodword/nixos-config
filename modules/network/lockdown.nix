@@ -60,11 +60,15 @@ in
     networking.nftables.tables.site-source-guard = {
       family = "inet";
       content = ''
+        chain prerouting {
+          type filter hook prerouting priority -148; policy accept;
+          ct direction reply ct mark ${lockdown.ctMark} meta mark set ${lockdown.mark}
+        }
         chain output {
           type filter hook output priority -1; policy accept;
           # UDP sockets can reuse a tuple whose conntrack entry outlives its
           # excluded sender. Authorize each original packet by its current mark.
-          meta l4proto udp ct direction original ct mark ${lockdown.ctMark} meta mark != ${lockdown.mark} ct mark set 0
+          meta l4proto udp ct direction original ct mark ${lockdown.ctMark} meta mark != { ${lockdown.mark}, 0x80000 } ct mark set 0
         }
         chain postrouting {
           type filter hook postrouting priority 200; policy accept;

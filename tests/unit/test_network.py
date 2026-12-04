@@ -1,8 +1,9 @@
 """Network input ownership, physical egress and configuration transitions."""
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import errno
 import fcntl
+import io
 from itertools import count
 import json
 import os
@@ -511,6 +512,42 @@ class NetworkConfiguration(unittest.TestCase):
             lockdown.prepare(state)
             self.assertEqual(json.loads(settings_path.read_text())["lockdown_mode"], True)
 
+    def test_lockdown_rules_follow_family_changes_and_release_owned_priorities(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        rules = {family: {1000: ("lookup", "local")} for family in ("-4", "-6")}
+
+        def ip(command):
+            _, family, *args = command
+            if args == ["-j", "rule", "show"]:
+                return SimpleNamespace(stdout=json.dumps([{"priority": p} for p in rules[family]]))
+            _, operation, _, priority, *selector = args
+            if operation == "add":
+                self.assertNotIn(priority, rules[family])
+                rules[family][priority] = tuple(selector)
+            else:
+                self.assertEqual(operation, "del")
+                if selector:
+                    self.assertEqual(tuple(selector), rules[family][priority])
+                del rules[family][priority]
+
+        self.enterContext(mock.patch.object(lockdown, "run", side_effect=ip))
+        family = self.enterContext(mock.patch.object(lockdown.ipv6, "mode"))
+        capture = {100: ("fwmark", lockdown.TUNNEL_TABLE, "lookup", "main"), 101: ("lookup", lockdown.TUNNEL_TABLE)}
+        underlay6 = {99: ("lookup", "main", "suppress_prefixlength", "0"), 100: capture[100], 101: ("unreachable",)}
+        external = {1000: ("lookup", "local")}
+        for target, expected in (("on", capture), ("underlay", underlay6), ("off", {}),
+                                 ("underlay", underlay6), ("on", capture)):
+            family.return_value = target
+            lockdown.routing(root)
+            self.assertEqual(rules, {"-4": external | capture, "-6": external | expected})
+        lockdown.remove(root)
+        lockdown.remove(root)
+        self.assertEqual(rules, {"-4": external, "-6": external})
+        rules["-6"][99] = ("lookup", "123")
+        with self.assertRaisesRegex(ValueError, "belongs to another service"):
+            lockdown.routing(root)
+        self.assertEqual(rules, {"-4": external, "-6": external | {99: ("lookup", "123")}})
+
     def test_run_excluded_recognizes_cgroup_v1_and_v2(self):
         self.assertTrue(run_excluded.excluded("5:net_cls:/mullvad-exclusions\n0::/user.slice\n"))
         self.assertTrue(run_excluded.excluded("0::/mullvad-exclusions\n"))
@@ -664,79 +701,196 @@ class NetworkConfiguration(unittest.TestCase):
                 server.server_close()
 
 
+@contextmanager
+def nft_kernel():
+    """Keep one isolated LKL ruleset across nftables transactions and inspections."""
+    server = """
+import json
+import sys
+from nftables import Nftables
+
+nft = Nftables()
+for line in sys.stdin:
+    as_json, command = json.loads(line)
+    nft.set_json_output(as_json)
+    print(json.dumps(nft.cmd(command)), flush=True)
+"""
+    with subprocess.Popen(["network-test-nft", "-c", server], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as process:
+        def run(*args, data=None, check=True):
+            command = data if data is not None else " ".join(arg for arg in args if arg != "-j")
+            print(json.dumps(("-j" in args, command)), file=process.stdin, flush=True)
+            code, stdout, stderr = json.loads(process.stdout.readline())
+            result = subprocess.CompletedProcess(("nft", *args), code, stdout, stderr)
+            if check:
+                result.check_returncode()
+            return result
+
+        yield run
+
+
 class IPv6Transition(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         ipv6_mod.policy_state.save(self.root / "ipv6-state.json", {"ipv4_only": True, "phase": "ready"})
         self.enterContext(mock.patch.object(ipv6_mod, "active", side_effect=lambda unit: unit == "tailscaled.service"))
-        self.guard = self.enterContext(mock.patch.object(ipv6_mod, "guard"))
-        self.enterContext(mock.patch.object(ipv6_mod, "configure_family"))
         self.wait_tunnel = self.enterContext(mock.patch.object(ipv6_mod, "wait_tunnel"))
         self.run = self.enterContext(mock.patch.object(ipv6_mod, "run"))
         self.clock = self.enterContext(mock.patch.object(ipv6_mod, "time"))
         self.clock.monotonic.side_effect = lambda: self.clock.sleep.call_count * 0.25
 
-    def enable_ipv6(self):
-        ipv6_mod.transition(self.root, False, mock.Mock(), lambda: True, tailscale=True)
-
     def test_on_waits_for_running_tailscale_and_both_route_families(self):
-        running = json.dumps({"BackendState": "Running", "TailscaleIPs": ["100.64.0.1", "fd7a:115c:a1e0::1"]})
-        route4 = "100.64.0.2 dev tailscale0"
-        route6 = "fd7a:115c:a1e0::2 dev tailscale0"
-        responses = {
-            ("tailscale", "status", "--json"): iter([running, '{"BackendState":"NoState"}', running, running, running]),
-            ("ip", "-4", "route", "show", "table", "52"): iter(["", route4, route4]),
-            ("ip", "-6", "route", "show", "table", "52"): iter(["", route6]),
-        }
+        self.enterContext(mock.patch.object(ipv6_mod, "configure_family"))
+        self.enterContext(mock.patch.object(ipv6_mod, "interfaces"))
+        self.enterContext(mock.patch.object(ipv6_mod, "guard"))
+        def transition(target, backend, addresses):
+            service = []
+            self.clock.sleep.reset_mock()
+            self.wait_tunnel.reset_mock()
 
-        def run(*command, **kwargs):
-            if command == ("systemctl", "stop", "tailscaled.service"):
-                return
-            if command == ("systemctl", "start", "tailscaled.service"):
-                self.guard.assert_called_with(False)
-                return
-            return SimpleNamespace(stdout=next(responses[command]))
+            def run(*command, **kwargs):
+                elapsed = self.clock.monotonic()
+                if command[0] == "systemctl":
+                    service.append(command[1])
+                    return
+                if command[0] == "tailscale":
+                    state = "Starting" if addresses and service and elapsed < 0.25 else backend
+                    return SimpleNamespace(stdout=json.dumps({"BackendState": state, "TailscaleIPs": addresses}))
+                self.assertEqual(command[0], "ip")
+                present = elapsed >= (0.75 if command[1] == "-6" else 0.5)
+                return SimpleNamespace(stdout="dev tailscale0" if present and addresses else "")
 
-        self.run.side_effect = run
-        self.enable_ipv6()
-        self.run.assert_any_call("systemctl", "start", "tailscaled.service")
-        self.wait_tunnel.assert_called_once_with()
-        self.assertEqual(self.clock.sleep.call_args_list, [mock.call(0.25)] * 3)
-        self.assertEqual(ipv6_mod.state(self.root)["phase"], "ready")
+            self.run.side_effect = run
+            ipv6_mod.transition(self.root, target, lambda: None, lambda: True, tailscale=True)
+            self.assertEqual(service, ["stop", "start"])
 
-    def test_on_restarts_tailscale_needing_login_without_waiting(self):
-        self.run.side_effect = [SimpleNamespace(stdout='{"BackendState":"NeedsLogin"}'), SimpleNamespace(stdout=""),
-                                None, None]
-        self.enable_ipv6()
-        self.assertEqual(self.run.call_args_list, [
-            mock.call("tailscale", "status", "--json", check=False, timeout=5),
-            mock.call("ip", "-4", "route", "show", "table", "52", check=False, timeout=5),
-            mock.call("systemctl", "stop", "tailscaled.service"),
-            mock.call("systemctl", "start", "tailscaled.service"),
-        ])
-        self.clock.sleep.assert_not_called()
-        self.assertEqual(ipv6_mod.state(self.root)["phase"], "ready")
+        ipv4 = ["100.64.0.1"]
+        dual = [*ipv4, "fd7a:115c:a1e0::1"]
+        for target, backend, addresses, ready_at in (
+            ("on", "Running", dual, 0.75), ("underlay", "Running", dual, 0.5),
+            ("on", "Running", ipv4, 0.5), ("on", "NeedsLogin", [], 0),
+        ):
+            with self.subTest(target=target, backend=backend, addresses=addresses):
+                transition(target, backend, addresses)
+                self.assertEqual(self.clock.monotonic(), ready_at)
+                self.wait_tunnel.assert_called_once_with()
+                self.assertEqual((ipv6_mod.mode(self.root), ipv6_mod.state(self.root)["phase"]), (target, "ready"))
 
-    def test_previously_routed_tailscale_timeout_restores_guard(self):
-        with mock.patch.object(ipv6_mod, "tailscale_status", return_value=None), \
+    def test_reconnection_timeout_keeps_the_rollback_family_guarded(self):
+        with mock.patch.object(ipv6_mod, "guard") as guard, mock.patch.object(ipv6_mod, "configure_family"), \
+             mock.patch.object(ipv6_mod, "tailscale_status", return_value=None), \
              mock.patch.object(ipv6_mod, "tailscale_routed", return_value=True), \
              self.assertRaisesRegex(RuntimeError, "Tailscale did not finish reconnecting"):
-            self.enable_ipv6()
+            ipv6_mod.transition(self.root, "on", lambda: None, lambda: True, tailscale=True)
         self.assertEqual(self.clock.monotonic(), 30)
-        self.guard.assert_called_with(True, allow_loopback=False)
+        guard.assert_called_with("off", allow_loopback=False)
         state = ipv6_mod.state(self.root)
         self.assertEqual((state["phase"], state["failed_step"]), ("incomplete", "waiting for Tailscale"))
 
-    def test_ipv4_only_mode_or_node_needs_only_ipv4_routes(self):
-        for only4, addresses in ((True, ["100.64.0.1", "fd7a:115c:a1e0::1"]), (False, ["100.64.0.1"])):
-            with self.subTest(only4=only4, addresses=addresses):
-                self.run.side_effect = [
-                    SimpleNamespace(stdout=json.dumps({"BackendState": "Running", "TailscaleIPs": addresses})),
-                    SimpleNamespace(stdout="100.64.0.2 dev tailscale0"),
-                ]
-                ipv6_mod.wait_tailscale(only4)
-                self.run.assert_called_with("ip", "-4", "route", "show", "table", "52", check=False, timeout=5)
-        self.clock.sleep.assert_not_called()
+    def test_boot_mode_hotplug_transitions_and_guarded_underlay_rollback(self):
+        sysctl, net = self.root / "sysctl", self.root / "net"
+        def link(name, value, *, physical=False):
+            (sysctl / name).mkdir(parents=True)
+            (sysctl / name / "disable_ipv6").write_text(value)
+            if physical:
+                (net / name / "device").mkdir(parents=True)
+
+        link("all", "1")
+        link("default", "1")
+        link("lo", "1")
+        link("eth0", "1", physical=True)
+        link("tailscale0", "0")
+        self.enterContext(mock.patch.object(ipv6_mod, "NET", net))
+        self.enterContext(mock.patch.object(ipv6_mod, "SYSCTL", sysctl))
+        connected = ["eth0", "tailscale0"]
+        self.enterContext(mock.patch.object(ipv6_mod, "devices", return_value=connected))
+        self.enterContext(mock.patch.object(ipv6_mod.underlay, "STATE", self.root / "underlay.json"))
+        observe = self.enterContext(mock.patch.object(ipv6_mod.underlay, "observe", return_value=None))
+        dad = self.enterContext(mock.patch.object(ipv6_mod, "wait_dad"))
+        config = self.enterContext(mock.patch.object(ipv6_mod, "configuration", return_value={"enable": True}))
+        nft = self.enterContext(nft_kernel())
+        reapplied = []
+
+        def run(*command, **kwargs):
+            if command[0] == "nft":
+                return nft(*command[1:], **kwargs)
+            if command[:3] == ("nmcli", "device", "reapply"):
+                reapplied.append(command[-1])
+            if command[:2] == ("systemctl", "show"):
+                return SimpleNamespace(stdout="inactive" if command[-1] == "sing-box.service" else "active")
+            if command[0] == "mullvad":
+                return SimpleNamespace(stdout='{"state":"disconnected"}')
+            return SimpleNamespace(stdout="", returncode=0)
+
+        def apply_policy():
+            ipv6_mod.policy_state.save(self.root / "current/ipv6-mode.json", {"ipv4_only": ipv6_mod.ipv4_only(self.root)})
+            return False
+
+        def status():
+            with redirect_stdout(io.StringIO()):
+                return ipv6_mod.status(self.root, ["site-dns.service", "sing-box.service"])
+
+        self.run.side_effect = run
+        ipv6_mod.policy_state.save(self.root / "intent.json", {"connected": False})
+        self.assertEqual(ipv6_mod.mode(self.root), "off")
+        (self.root / "ipv6-state.json").unlink()
+        self.assertEqual(ipv6_mod.mode(self.root), "on")
+        config.return_value = {"mode": "underlay", "enable": False, "dnsIngress": "fd53:53:53::53",
+                               "tailscaleInterface": "tailscale0", "tailscalePorts": [41641, 41642]}
+        ipv6_mod.initialize(self.root)
+        self.assertEqual(ipv6_mod.guard_status(), "underlay")
+        self.assertTrue(ipv6_mod.ipv4_only(self.root))
+        link("wlan0", "1", physical=True)
+        link("veth0", "0")
+        connected.extend(["wlan0", "veth0"])
+        reapplied.clear()
+        ipv6_mod.reconcile(self.root)
+        ipv6_mod.reconcile(self.root)
+        self.assertEqual(reapplied, ["wlan0"])
+        self.assertEqual(ipv6_mod.interface_values(), {"all": "0", "default": "1", "lo": "0", "eth0": "0",
+                                                      "wlan0": "0", "tailscale0": "1", "veth0": "1"})
+
+        for target, guard_state in (("on", "inactive"), ("off", "active"), ("underlay", "underlay")):
+            with self.subTest(target=target):
+                dad.reset_mock()
+                ipv6_mod.transition(self.root, target, lambda: None, apply_policy)
+                self.assertEqual((ipv6_mod.guard_status(), status()), (guard_state, 0))
+                self.assertEqual((ipv6_mod.mode(self.root), ipv6_mod.ipv4_only(self.root),
+                                  ipv6_mod.state(self.root)["phase"]), (target, target != "on", "ready"))
+                observe.assert_called_with(target != "on")
+                self.assertEqual(dad.called, target != "off")
+                enabled = {name for name, value in ipv6_mod.interface_values().items() if value == "0"}
+                self.assertEqual(enabled, {"on": {"all", "default", "lo", *connected}, "off": set(),
+                                           "underlay": {"all", "lo", "eth0", "wlan0"}}[target])
+        (sysctl / "veth0/disable_ipv6").write_text("0")
+        self.assertEqual(status(), 1)
+        ipv6_mod.reconcile(self.root)
+        nft("delete", "table", "bridge", ipv6_mod.TABLE)
+        self.assertEqual((ipv6_mod.guard_status(), status()), ("partial", 1))
+        ipv6_mod.reconcile(self.root)
+        self.assertEqual(status(), 0)
+        with self.assertRaisesRegex(RuntimeError, "activating DNS and proxy configuration"):
+            ipv6_mod.transition(self.root, "on", lambda: None, mock.Mock(side_effect=RuntimeError("DNS failed")))
+        ipv6_mod.reconcile(self.root)
+        self.assertEqual((ipv6_mod.guard_status(), status()), ("active", 1))
+        self.assertEqual((ipv6_mod.mode(self.root), ipv6_mod.state(self.root)["phase"]), ("underlay", "incomplete"))
+
+    def test_ipv6_cli_distinguishes_usage_from_unavailable_underlay(self):
+        policy = self.root / "policy.json"
+        policy.write_text("{}")
+        config = self.root / "runtime.json"
+        paths = dict.fromkeys(("base", "fragments", "connections", *runtime.PRIVATE_FILES))
+        config.write_text(json.dumps(paths | {"root": str(self.root), "policy": str(policy), "tailscale": False}))
+        self.enterContext(mock.patch.object(runtime.os, "geteuid", return_value=0))
+        diagnostics = self.enterContext(redirect_stderr(io.StringIO()))
+        with mock.patch("sys.argv", ["network-policy", "ipv6", "invalid", "--config", str(config)]):
+            with self.assertRaises(SystemExit) as usage:
+                runtime.main()
+            self.assertEqual(usage.exception.code, 2)
+        with mock.patch("sys.argv", ["network-policy", "ipv6", "underlay", "--config", str(config)]):
+            self.assertEqual(runtime.main(), 1)
+        self.assertIn("underlay mode requires Tailscale", diagnostics.getvalue())
+        self.assertEqual(ipv6_mod.mode(self.root), "off")
 
 
 class ProxyActivation(unittest.TestCase):

@@ -170,7 +170,16 @@ in
     ipv6.enable = lib.mkOption {
       type = lib.types.bool;
       default = true;
-      description = "Boot-time IPv6 mode; network-ipv6 can override it until reboot.";
+      description = "Default dual-stack selection when ipv6.mode is unspecified.";
+    };
+    ipv6.mode = lib.mkOption {
+      type = lib.types.enum [
+        "on"
+        "underlay"
+        "off"
+      ];
+      default = if cfg.ipv6.enable then "on" else "off";
+      description = "Boot-time IPv6 mode. Underlay enables physical IPv6 for Tailscale transport.";
     };
     dnsPolicy = lib.mkOption {
       type = json.type;
@@ -229,6 +238,10 @@ in
   };
   config = lib.mkIf cfg.enable {
     assertions = [
+      {
+        assertion = cfg.ipv6.mode != "underlay" || config.services.tailscale.enable;
+        message = "site.network.ipv6.mode = underlay requires services.tailscale.enable.";
+      }
       {
         assertion =
           cfg.purposeGroups == [ ]
@@ -324,8 +337,11 @@ in
     };
     site.network.activePolicy = "${runtimeRoot}/current";
     environment.etc."site-network/ipv6.json".source = json.generate "network-ipv6.json" {
-      inherit (cfg.ipv6) enable;
+      inherit (cfg.ipv6) mode;
+      enable = cfg.ipv6.mode == "on";
       dnsIngress = cfg.dns.ingressIPv6;
+      tailscaleInterface = config.services.tailscale.interfaceName;
+      inherit (cfg) tailscalePorts;
     };
     users.groups.site-network-policy = { };
     networking.nftables.enable = true;
@@ -369,13 +385,13 @@ in
         name = "network-ipv6";
         text = ''
           if [ "$#" -gt 1 ]; then
-            echo 'Usage: sudo network-ipv6 [on|off|status]' >&2
+            echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' >&2
             exit 2
           fi
           case "''${1:-status}" in
-            on|off|status) exec ${runtimeCommand} ipv6 "''${1:-status}" ;;
-            -h|--help) echo 'Usage: sudo network-ipv6 [on|off|status]' ;;
-            *) echo 'Usage: sudo network-ipv6 [on|off|status]' >&2; exit 2 ;;
+            on|underlay|off|status) exec ${runtimeCommand} ipv6 "''${1:-status}" ;;
+            -h|--help) echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' ;;
+            *) echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' >&2; exit 2 ;;
           esac
         '';
       })

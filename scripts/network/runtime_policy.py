@@ -319,7 +319,7 @@ def activate(args, stage, consumers):
 
     try:
         if family_change:
-            ipv6.transition(root, args.ipv4_only, lambda: disconnect_runtime(root), switch, args.tailscale)
+            ipv6.transition(root, args.mode, lambda: disconnect_runtime(root), switch, args.tailscale)
         else:
             switch()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -425,16 +425,7 @@ def show_status(args, consumers):
     generation = os.readlink(current_link) if current_link.is_symlink() else "none"
     print(f"Policy generation: {generation}")
 
-    applied = current_link / "ipv6-mode.json"
-    family_text = "unavailable"
-    if applied.is_file():
-        try:
-            info = json.loads(applied.read_text())
-            if isinstance(info, dict):
-                family_text = "IPv4 only" if info.get("ipv4_only") else "dual stack (IPv4 preferred)"
-        except (OSError, ValueError):
-            pass
-    print(f"Address family: {family_text}")
+    print("Address family: " + ipv6.MODE_TEXT[ipv6.mode(args.root)])
 
     connected = policy_state.connected(args.root)
     print("Connection intent: " + ("connected" if connected else "disconnected"))
@@ -489,8 +480,8 @@ def parse_arguments():
     args = parser.parse_args()
     if args.action == "ipv6":
         args.mode = args.mode or "status"
-        if args.mode not in {"on", "off", "status"}:
-            parser.error("ipv6 expects on, off or status")
+        if args.mode not in {*ipv6.MODE_TEXT, "status"}:
+            parser.error("ipv6 expects on, underlay, off or status")
     elif args.action == "lockdown":
         if args.mode not in {"connect", "disconnect"}:
             parser.error("lockdown expects connect or disconnect")
@@ -526,6 +517,8 @@ def main():
             return show_status(args, consumers)
         if args.action == "ipv6" and args.mode == "status":
             return show_ipv6_status()
+        if args.action == "ipv6" and args.mode == "underlay" and not args.tailscale:
+            raise ValueError("underlay mode requires Tailscale")
         if args.action in {"initialize", "reconcile", "reconcile-runtime", "lockdown"}:
             with policy_state.locked(lock_path):
                 if args.action == "initialize":
@@ -538,7 +531,7 @@ def main():
 
         for attempt in range(2):
             phase = "candidate validation"
-            args.ipv4_only = args.mode == "off" if args.action == "ipv6" else ipv6.ipv4_only(args.root)
+            args.ipv4_only = args.mode != "on" if args.action == "ipv6" else ipv6.ipv4_only(args.root)
             stage = Path(tempfile.mkdtemp(prefix="generation-", dir=args.root))
             try:
                 validate_candidate(args, stage)

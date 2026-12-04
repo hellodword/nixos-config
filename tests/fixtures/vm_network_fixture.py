@@ -88,6 +88,7 @@ def continuous(host, policy, protocol, instance, state):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["dns", "target", "host", "continuous"])
+    parser.add_argument("--bind", nargs="+", metavar="ADDRESS")
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--origin", default="local")
@@ -149,7 +150,10 @@ def main():
                 def server_bind(self):
                     self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
                     super().server_bind()
-            hosts = ("0.0.0.0", "::") if args.mode == "host" else ("192.0.2.30", "198.51.100.30", "2001:db8:1::30", "2001:db8:2::30")
+            hosts = args.bind or (
+                ("0.0.0.0", "::") if args.mode == "host"
+                else ("192.0.2.30", "198.51.100.30", "2001:db8:1::30", "2001:db8:2::30")
+            )
             for host in hosts:
                 stack.enter_context(serve((TCPServer6 if ":" in host else TCPServer)((host, 18080), HTTP)))
                 stack.enter_context(serve((UDP6 if ":" in host else UDPServer)((host, 18081), UDP)))

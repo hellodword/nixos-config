@@ -118,12 +118,9 @@ in
             ''}
           }
           ${lib.optionalString network ''
-            chain prerouting {
-              type filter hook prerouting priority -135; policy accept;
-              ct direction reply ct mark ${lockdown.ctMark} meta mark set ${lockdown.mark}
-            }
             chain output {
               type route hook output priority -90; policy accept;
+              meta mark 0x80000 return
               ip daddr ${lockdown.peer.gatewayIPv4} return
               ip daddr { ${private4}, 224.0.0.0/4, 255.255.255.255 } ct mark set ${lockdown.ctMark} meta mark set ${lockdown.mark}
               ct direction reply ct mark ${lockdown.ctMark} meta mark set ${lockdown.mark}

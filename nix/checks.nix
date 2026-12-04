@@ -330,6 +330,10 @@ rec {
         pkgs.dns-collector
         pkgs.wireguard-tools
         pkgs.openssl
+        (pkgs.writeShellScriptBin "network-test-nft" ''
+          export LD_PRELOAD=${pkgs.lklWithFirewall.lib}/lib/liblkl-hijack.so
+          exec ${pkgs.python3.withPackages (p: [ p.nftables ])}/bin/python3 "$@"
+        '')
       ]
       ''
         python3 -m unittest tests.unit.test_network -v

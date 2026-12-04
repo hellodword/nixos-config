@@ -54,7 +54,7 @@ systemctl status site-dns site-dns-race-cn site-dns-race-global sing-box site-ne
 
 `site-network-underlay.service` 使用 `underlay.py` 监听 `ip monitor link address route`。它先筛出链路可用且具有对应地址族有效 `scope global` 地址的物理网卡，排除 tentative、deprecated 和 dadfailed 地址，再从主路由表选默认路由。同一地址族按 metric、接口名排序，双栈时优先选 IPv4。探测出错保留上次结果，1 秒后重试，无需等待新链路事件。成功探测且没有可用路由时发布 JSON `null`。
 
-物理链路离线、生效代次缺少 provider，或用户手动断开时，`sing-box.service` 保持 `inactive`，服务结果为 `success`。离线时仍可用 `network-policy apply` 切换代次，用 `network-ipv6 on` 或 `off` 切换地址族。手动断开同时停止本地隧道并保持 Mullvad Lockdown 阻断，切换 Wi-Fi 或链路断开重连都保留该意图。`connect` 请求恢复隧道，协调器在物理链路与已应用的 provider 都就绪时绑定接口并启动代理。
+物理链路离线、生效代次缺少 provider，或用户手动断开时，`sing-box.service` 保持 `inactive`，服务结果为 `success`。离线时仍可用 `network-policy apply` 切换代次，用 `network-ipv6` 切换地址族。手动断开同时停止本地隧道并保持 Mullvad Lockdown 阻断，切换 Wi-Fi 或链路断开重连都保留该意图。`connect` 请求恢复隧道，协调器在物理链路与已应用的 provider 都就绪时绑定接口并启动代理。
 
 ### 按症状排障
 
@@ -130,17 +130,24 @@ systemctl status site-network-exclude-dns
 
 ## 地址族与运行时切换
 
-laptop profile 默认声明 `site.network.ipv6.enable = false`，开机在联网前阻断 IPv6；运行期可随时临时切换：
+`site.network.ipv6.mode` 决定开机地址族。laptop 启用 Tailscale 时默认为 `underlay`，其余情况默认为 `off`。运行期选择在本次开机期间生效。
 
 ```sh
 sudo network-ipv6 status
 sudo network-ipv6 on
+sudo network-ipv6 underlay
 sudo network-ipv6 off
 ```
 
-- **双栈模式（`on`）**：glibc 地址排序与 sing-box 解析均优先 IPv4；应用连接 IPv6 FakeIP 恢复域名后仍可按目标支持情况走 IPv4 或 IPv6 出口。
-- **纯 IPv4 模式（`off`）**：主机接口与回环禁用 IPv6（udev 自动忽略瞬态 `veth*`，其余热插拔与重连由 `site-network-ipv6-reconcile.service` 合并防抖并带失败自动重试），转发层丢弃 IPv6；dnsdist 对 `AAAA` 返回 `NOERROR` 空回答；sing-box 强制 `ipv4_only` 解析并拒绝字面量 IPv6；Mullvad 与 Tailscale 均切为纯 IPv4 运行。
-- 候选配置通过校验后，切换过程先阻断对外 IPv6 流量，再配置接口、激活 DNS 和代理策略。双栈模式在服务就绪后放行 IPv6。需要代理时，命令等待本地隧道连接。切换失败时，控制进程尝试恢复原地址族和策略，并阻断对外 IPv6 流量。`network-ipv6 status` 报告 `incomplete`、失败步骤与 `last-error.log` 路径。
+| 模式 | 物理网络与 Tailscale | 应用、Docker 与 Exit Node |
+| --- | --- | --- |
+| `on` | 物理接口和 Tailnet 均支持双栈 | 双栈，glibc 和 sing-box 优先 IPv4 |
+| `underlay` | 物理接口允许 IPv6 链路控制与 Tailscale 传输，回环保留 `::1`，Tailnet 接口使用 IPv4 | 仅 IPv4，包括 `network-exclude` 的外部连接 |
+| `off` | 所有接口禁用 IPv6，Tailscale 通过 IPv4 建立连接 | 仅 IPv4 |
+
+`underlay` 和 `off` 均阻断 IPv6 转发，dnsdist 对 `AAAA` 返回空的 `NOERROR` 回答，sing-box 与 Mullvad 仅使用 IPv4。新建的 `veth*` 接口继承内核的 IPv6 禁用设置。其他接口热插拔和链路重连会触发地址族检查。
+
+切换时先阻断对外 IPv6 流量，再配置接口并激活 DNS 和代理策略。失败时按原地址族回滚，继续阻断对外 IPv6。`network-ipv6 status` 显示接口、实际生效的包过滤状态、失败步骤及诊断日志路径。
 
 ## 用途出口与 Clash API
 
@@ -266,7 +273,8 @@ laptop profile 启用 `site.network.localAccess.enable`，统一作用于宿主�
 `services.tailscale.enable` 独立控制 Tailscale。同时启用 `site.network.enable` 时，Tailscale 与 Lockdown 按以下方式协作。
 
 - `tailscaled` 经 `mullvad-exclude` 与 `run_excluded.py` 启动。脚本检查进程的排除 cgroup，识别 v1 `net_cls` 或 v2 的 `mullvad-exclusions` 成员身份。控制面、STUN、DERP 与 P2P UDP 直接走物理网卡。
-- `site-tailscale-routes.service` 在透明接管之前安装策略路由：优先级 `80/81` 让带 `0x80000/0xff0000` 标记的 Tailscale 底层套接口查询 `main` 表（无路由时 `unreachable` 闭合阻断），优先级 `90/91` 让目标为 `100.64.0.0/10` 与 `fd7a:115c:a1e0::/48` 的连接查询 Tailscale 表 `52`（表空时同样 `unreachable`，不落入公网隧道）；`inet site-tailnet` 表在 `output`/`prerouting`/`input` 同步维护 Mullvad 所需的 `ct mark 0xf41`；
+- 跨网络直连使用 NAT 映射的公网 IPv4 端点，也可在 `on` 或 `underlay` 模式下使用双方可达的 IPv6 端点。Lockdown 放行发往本机固定 `services.tailscale.port` 的 UDP 包。将 `services.tailscale.relayServerPort` 设为正整数端口时，该 UDP 端口也为 Tailscale Peer Relay 保留并放行。设为 `""` 关闭 Peer Relay，`null` 表示由 Tailscale 自行管理该设置。
+- `site-tailscale-routes.service` 让带 `0x80000/0xff0000` 标记的底层套接口优先查询 `main`。Tailnet 目标优先查询表 `52`。对于 `100.64.0.0/10`，表 `52` 未选路时还可使用 `main` 中的具体路由，从而到达物理链路上的 RFC 6598 子网。仅有默认路由时返回 `unreachable`。从物理链路收到的 CGNAT 源地址流量按连接状态过滤，允许已建立连接的回复、相关 ICMP 差错、DHCPv4 客户端和 Tailscale 监听端口继续接受防火墙检查。
 - 其他设备将本机选为 Exit Node 时，其互联网流量与 PeerAPI 公共 DNS 查询进入本机透明分流、FakeIP 与 Lockdown 保护路径。
 
 ```sh
@@ -292,4 +300,4 @@ sudo nft list table inet site_containers
 
 laptop 与 VPS 均使用 `chrony` 经 [nts-servers.nix](../lib/nts-servers.nix) 执行 NTS 认证校时（状态保存在 `/var/lib/chrony`，通过 `chronyc sources` 与 `chronyc authdata` 查看）。
 
-启用 `site.network.enable` 时，`site-network-prepare.service` 先在 `/var/lib/site-network` 准备 WireGuard 密钥与 Mullvad 设置，随后启动早期阻断服务 `mullvad-early-boot-blocking.service` 和 `mullvad-daemon.service`。守护进程处理已有 `settings.json` 的 schema 迁移。`site-network-connect.service` 通过 Mullvad CLI 开启 Lockdown、阻断 LAN 并将本地隧道 MTU 设为 1280。宿主显式策略路由的优先级见 [Mullvad 路由 patch](../nix/patches/mullvad-routing-priority.patch)。
+启用 `site.network.enable` 时，`site-network-prepare.service` 先在 `/var/lib/site-network` 准备 WireGuard 密钥与 Mullvad 设置，随后启动早期阻断服务 `mullvad-early-boot-blocking.service` 和 `mullvad-daemon.service`。守护进程处理已有 `settings.json` 的 schema 迁移。`site-network-connect.service` 通过 Mullvad CLI 开启 Lockdown、阻断 LAN 并将本地隧道 MTU 设为 1280。宿主路由规则占用低数值优先级（80–101），守护进程在优先级 32764/32765 管理自身的兜底捕获规则。
