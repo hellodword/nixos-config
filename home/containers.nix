@@ -257,6 +257,8 @@ let
         fi
       }
 
+      # Read-only Docker bind mounts create empty mountpoint stubs for missing AGENTS.md or .agents in writable host checkouts.
+      # rule_placeholder_matches accepts the stubs for reuse. Each checkout can ignore them via .gitignore or .git/info/exclude.
       add_rule_mounts() {
         local ws_dir="$1" ws_name="$2" ws_ro="$3" rule rule_path target
         if [[ "$ws_dir" == "$rule_real" ]]; then
