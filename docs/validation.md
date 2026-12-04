@@ -11,7 +11,9 @@ nix develop .#laptop  # 桌面、网络与备份开发、配置求值及静态�
 nix develop .#vps     # 准备 VPS 材料、构建、Colmena 部署和 Worker 发布
 ```
 
-交互 shell、Nix、SSH、SOPS 和项目 Python 脚本以当前用户直接运行。下表中的 CLI 均由 Bubblewrap 包装，使用各工具的原生命令名和参数。两个开发环境从同一套策略选择工具，Wrangler 使用独立的包定义。[开发环境](../nix/dev-shells.nix)、[工具策略](../nix/dev-tools.nix)、[Wrangler 配置](../nix/wrangler.nix)
+在不支持嵌套 user namespace 的非特权容器中，使用 `nix develop .#laptop-container` 或 `nix develop .#vps-container` 直接运行未包装的 CLI 工具。Bubblewrap 隔离检查在宿主机或 KVM 虚拟机中执行。
+
+交互 shell、Nix、SSH、SOPS 和项目 Python 脚本以当前用户直接运行。`laptop` 和 `vps` 使用 Bubblewrap 包装下表中的 CLI，保留各工具的原生命令名和参数。两者共用工具策略，Wrangler 使用独立的包定义。[开发环境](../nix/dev-shells.nix)、[工具策略](../nix/dev-tools.nix)、[Wrangler 配置](../nix/wrangler.nix)
 
 | 命令 | 开发环境 | 可访问的资料与权限 | 网络 |
 | --- | --- | --- | --- |

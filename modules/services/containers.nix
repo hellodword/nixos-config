@@ -142,6 +142,7 @@ in
           settings = {
             bind = "${cfg.hostStoreCache.listenAddress}:${toString cfg.hostStoreCache.port}";
             priority = cfg.hostStoreCache.priority;
+            workers = 8;
           };
         };
         systemd.sockets.harmonia.socketConfig.FreeBind = true;

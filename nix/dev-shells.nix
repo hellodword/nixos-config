@@ -1,11 +1,25 @@
 { inputs, system }:
 let
   shell =
-    scope:
+    {
+      scope,
+      sandboxed ? true,
+    }:
     let
       laptop = scope == "laptop";
       pkgs = inputs.${if laptop then "nixpkgs" else "nixpkgs-remote"}.legacyPackages.${system};
-      tools = import ./dev-tools.nix { inherit inputs pkgs system; };
+      tools =
+        if sandboxed then
+          (import ./dev-tools.nix { inherit inputs pkgs system; })
+          // {
+            wrangler = inputs.self.packages.${system}.wrangler;
+          }
+        else
+          pkgs
+          // {
+            oranc = inputs.infra.packages.${system}.oranc;
+            colmena = inputs.colmena.packages.${system}.default;
+          };
       python = pkgs.python3.withPackages (
         p:
         [
@@ -28,7 +42,7 @@ let
         export PYTHONNOUSERSITE=1
         export EDITOR=vim
         mkdir -p -m 700 "$XDG_CACHE_HOME" "$TMPDIR" "$HOME/.cache/nix"
-        # Reuse the laptop's persistent Nix cache across both shells and wrappers.
+        # Share the user's persistent Nix cache across development shells and wrappers.
         if [[ ! -e "$XDG_CACHE_HOME/nix" ]]; then
           ln -s "$HOME/.cache/nix" "$XDG_CACHE_HOME/nix"
         fi
@@ -71,12 +85,20 @@ let
         ++ lib.optionals (!laptop) [
           netcat-openbsd
           tools.openvpn
-          inputs.self.packages.${system}.wrangler
+          tools.wrangler
           tools.colmena
         ];
     };
 in
 {
-  laptop = shell "laptop";
-  vps = shell "vps";
+  laptop = shell { scope = "laptop"; };
+  vps = shell { scope = "vps"; };
+  laptop-container = shell {
+    scope = "laptop";
+    sandboxed = false;
+  };
+  vps-container = shell {
+    scope = "vps";
+    sandboxed = false;
+  };
 }

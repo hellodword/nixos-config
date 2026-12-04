@@ -38,11 +38,20 @@ let
       trustedPublicKeys,
       optionalInclude ? null,
       trustedUsers ? [ "root" ],
+      sandbox ? "fallback",
     }:
+    let
+      sandboxSettings =
+        if sandbox == "fallback" then
+          "sandbox = true\nsandbox-fallback = true"
+        else if sandbox then
+          "sandbox = true\nsandbox-fallback = false"
+        else
+          "sandbox = false";
+    in
     ''
       experimental-features = nix-command flakes
-      sandbox = true
-      sandbox-fallback = true
+      ${sandboxSettings}
       require-sigs = true
       trusted-users = ${builtins.concatStringsSep " " trustedUsers}
       substituters = ${builtins.concatStringsSep " " substituters}
@@ -59,6 +68,7 @@ let
       port ? 37515,
       optionalInclude ? null,
       daemonTrustedUsers ? [ "root" ],
+      daemonSandbox ? "fallback",
       publicDefaults ? basePublic,
     }:
     let
@@ -132,6 +142,7 @@ let
           trustedPublicKeys = allTrustedKeys;
           inherit optionalInclude;
           trustedUsers = daemonTrustedUsers;
+          sandbox = daemonSandbox;
         };
       };
       local = mkProxyScope listenAddress;
