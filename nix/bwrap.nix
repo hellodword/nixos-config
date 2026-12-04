@@ -27,9 +27,14 @@ let
     pkgs.coreutils
   ]
   ++ runtime;
+  terminfo = import ./terminfo.nix { inherit pkgs; };
   closure = pkgs.closureInfo {
     rootPaths =
-      packages ++ storePaths ++ lib.optional network pkgs.cacert ++ lib.optional unsharePid pkgs.tini;
+      packages
+      ++ storePaths
+      ++ [ terminfo ]
+      ++ lib.optional network pkgs.cacert
+      ++ lib.optional unsharePid pkgs.tini;
   };
   bwrapExec = pkgs.runCommandCC "bwrap-exec" { } ''
     "$CC" -std=c11 -O2 -Wall -Wextra -Werror ${../scripts/devtools/bwrap-exec.c} -o "$out"
@@ -67,10 +72,12 @@ let
 in
 assert lib.elem mode [
   "hermetic"
+  "ro-full"
   "ro-host"
   "rw-work"
   "scoped"
 ];
+assert mode != "ro-full" || (!network && !audioSocket && !usbDevices);
 assert cacheDirEnv == null || mode == "rw-work";
 assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
   variables ++ builtins.attrNames extraEnvironment
@@ -91,7 +98,6 @@ pkgs.writeTextFile {
     shopt -s nullglob dotglob
     cwd=$(pwd -P)
     home=$(realpath -m -- "''${HOME:?}")
-    tmpdir=$(realpath -m -- "''${TMPDIR:-/tmp}")
     xdg_runtime=""
     if [[ ''${XDG_RUNTIME_DIR:-} == /* && /''${XDG_RUNTIME_DIR#/}/ != */../* ]]; then
       xdg_runtime=$(realpath -ms -- "$XDG_RUNTIME_DIR")
@@ -100,15 +106,42 @@ pkgs.writeTextFile {
     # bwrap-exec mirrors the parent-death contract from the first option.
     args=(${lib.optionalString dieWithParent "--die-with-parent"} ${lib.escapeShellArgs namespaces}
           --unshare-user --disable-userns --cap-drop ALL --clearenv --new-session
-          --tmpfs / --proc /proc --dev /dev --perms 01777 --tmpfs /tmp --dir /nix/store)
-    while IFS= read -r path; do
-      args+=(--ro-bind "$path" "$path")
-    done < ${closure}/store-paths
-    args+=(--symlink ${shell} /bin/sh --symlink ${shell} /bin/bash)
-
+          --tmpfs / --proc /proc --dev /dev --dir /nix/store)
     declare -A ro=() rw=() granted=() views=() slots=() raw_masks=() masks=() remount=()
     protected=()
-    home_work_dirs=("''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev})
+    ${
+      if mode == "ro-full" then
+        ''
+          sandbox_tmp=/run/bwrap-tmp
+          args+=(--perms 0700 --tmpfs "$sandbox_tmp")
+          for entry in /*; do
+            case $entry in /proc|/dev|/sys|/run|/bin|/nix) continue ;; esac
+            if [[ -L $entry ]]; then
+              args+=(--symlink "$(readlink -- "$entry")" "$entry")
+            elif [[ -e $entry ]]; then
+              ro["$entry"]=1
+            fi
+          done
+          for path in /nix/var/nix/profiles /run/current-system /run/booted-system /run/nixos /run/site-identity; do
+            if [[ -e $path ]]; then ro["$path"]=1; fi
+          done
+          protected=(/tmp/.X11-unix /tmp/.ICE-unix /tmp/ssh-* /tmp/tmux-* /tmp/kitty*)
+        ''
+      else
+        ''
+          sandbox_tmp=/tmp
+          args+=(--perms 01777 --tmpfs /tmp)
+        ''
+    }
+    if [[ $mode == ro-full && -d /nix/store ]]; then
+      ro[/nix/store]=1
+    else
+      while IFS= read -r path; do
+        args+=(--ro-bind "$path" "$path")
+      done < ${closure}/store-paths
+    fi
+    args+=(--symlink ${shell} /bin/sh --symlink ${shell} /bin/bash)
+
     within() { [[ $1 == "$2" || $1 == "''${2%/}/"* ]]; }
     working_root() {
       case $1 in
@@ -137,17 +170,13 @@ pkgs.writeTextFile {
       return 1
     }
 
-    ${lib.optionalString (mode != "hermetic") ''
+    ${lib.optionalString (mode != "hermetic" && mode != "ro-full") ''
+      tmpdir=$(realpath -m -- "''${TMPDIR:-/tmp}")
+      home_work_dirs=("''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev})
       protected=("$home"/{.ssh,.gnupg,.pki,.codex,.gemini,.docker,.secrets,.git-credentials,backups}
                  "$home/.config"/{sops,Bitwarden,"Bitwarden CLI",site-files}
                  "$home/.local/share/kwalletd" /etc/ssh /etc/shadow /etc/gshadow
                  /etc/NetworkManager/system-connections /run/site-identity /run/secrets /persist /tmp/ssh-*)
-      if [[ -n $xdg_runtime ]]; then protected+=("$xdg_runtime"); fi
-      ${lib.optionalString (!(lib.elem "SSH_AUTH_SOCK" variables)) ''
-        if [[ ''${SSH_AUTH_SOCK:-} == /* && /''${SSH_AUTH_SOCK#/}/ != */../* ]]; then
-          protected+=("$(realpath -ms -- "$SSH_AUTH_SOCK")")
-        fi
-      ''}
       declare -A protected_repos=()
       protect_repo() {
         local repo=$1
@@ -180,8 +209,16 @@ pkgs.writeTextFile {
         scan_dev_repos
       fi
     ''}
+    ${lib.optionalString (mode != "hermetic") ''
+      if [[ -n $xdg_runtime ]]; then protected+=("$xdg_runtime"); fi
+      ${lib.optionalString (mode == "ro-full" || !(lib.elem "SSH_AUTH_SOCK" variables)) ''
+        if [[ ''${SSH_AUTH_SOCK:-} == /* && /''${SSH_AUTH_SOCK#/}/ != */../* ]]; then
+          protected+=("$(realpath -ms -- "$SSH_AUTH_SOCK")")
+        fi
+      ''}
+    ''}
 
-    if [[ $mode == ro-host || $mode == rw-work ]]; then
+    ${lib.optionalString (mode == "ro-host" || mode == "rw-work") ''
       for path in /tmp /etc /run/current-system; do
         if [[ -d $path ]]; then ro["$path"]=1; fi
       done
@@ -202,7 +239,7 @@ pkgs.writeTextFile {
           ro["$tmpdir"]=1
         fi
       fi
-    fi
+    ''}
 
     ${lib.optionalString (cacheDirEnv != null) ''
       if [[ -z ''${${cacheDirEnv}:-} ]]; then
@@ -267,7 +304,10 @@ pkgs.writeTextFile {
         fi
         if [[ $kind == rw ]]; then rw["$path"]=1; else ro["$path"]=1; fi
       }
+      # scoped_bind resolves the literal directory variables in each policy path.
+      # shellcheck disable=SC2016
       for path in ${lib.escapeShellArgs roBinds}; do scoped_bind ro "$path"; done
+      # shellcheck disable=SC2016
       for path in ${lib.escapeShellArgs rwBinds}; do scoped_bind rw "$path"; done
       if [[ -d "$home/dev" ]]; then
         for path in "''${!ro[@]}" "''${!rw[@]}"; do
@@ -329,6 +369,9 @@ pkgs.writeTextFile {
                   ${lib.optionalString network "/etc/hosts /etc/resolv.conf /etc/ssl/certs/ca-certificates.crt"})
     for path in "''${system_files[@]}" "''${!ro[@]}" "''${!rw[@]}" "''${!masks[@]}"; do
       prepare_slot "$path"
+    done
+    for path in "$home" "$cwd"; do
+      if [[ ! -d $path ]]; then prepare_slot "$path"; fi
     done
 
     # Parent mounts precede descendants, including a HOME located under /tmp.
@@ -402,7 +445,6 @@ pkgs.writeTextFile {
       args+=(--ro-bind ${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt /etc/ssl/certs/ca-certificates.crt
              --setenv SSL_CERT_FILE /etc/ssl/certs/ca-certificates.crt)
     ''}
-    sandbox_tmp=/tmp
     ${lib.optionalString (mode == "scoped" || mode == "rw-work") ''
       if [[ -d $tmpdir ]] && mounted "$tmpdir" rw; then
         sandbox_tmp=$tmpdir
@@ -413,7 +455,9 @@ pkgs.writeTextFile {
         done
       fi
     ''}
-    args+=(--setenv TMPDIR "$sandbox_tmp")
+    args+=(--setenv TMPDIR "$sandbox_tmp" --setenv TERMINFO_DIRS ${terminfo}/share/terminfo)
+    # extraEnvironment values enter the sandbox verbatim.
+    # shellcheck disable=SC2016
     args+=("''${forwarded[@]}" ${lib.escapeShellArgs environmentArgs})
     for ((i=''${#paths[@]}-1; i>=0; i--)); do
       path=''${paths[i]}

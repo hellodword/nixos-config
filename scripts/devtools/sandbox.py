@@ -196,6 +196,7 @@ def main():
             "HOME": str(home), "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_CACHE_HOME": str(cache), "XDG_STATE_HOME": "/tmp/state", "TMPDIR": "/tmp",
             "PATH": policy["path"], "LANG": "C.UTF-8", "PWD": str(cwd),
+            "TERMINFO_DIRS": policy["terminfo"],
             "SSL_CERT_FILE": "/etc/ssl/certs/ca-certificates.crt",
         }
         if policy["nix"]:

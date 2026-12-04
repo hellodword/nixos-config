@@ -328,7 +328,7 @@ in
       enable = true;
       package = bwrap {
         package = pkgs.bat;
-        mode = "ro-host";
+        mode = "ro-full";
         storePaths = [ batConfig ];
         extraEnvironment.BAT_CONFIG_PATH = "${batConfig}";
       };

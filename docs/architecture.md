@@ -58,7 +58,19 @@ laptop profile 的持久清单独立于功能开关。禁用应用后数据仍�
 
 ## 权限边界
 
-宿主机持有 GPG/SSH 身份、SOPS 解密材料与长期桌面会话。下载器和抓包器按工具配置在 Docker 或 `runsc`（gVisor）容器中运行。CLI 的 Bubblewrap 包装由 `nix/bwrap.nix` 声明可见的宿主路径和 namespace，由 `nix/tool-sandbox.nix` 为项目工具分配缓存、临时目录与所需的凭据访问。[容器入口](../home/containers.nix)、[Bubblewrap 模式](../nix/bwrap.nix)、[项目工具沙箱](../nix/tool-sandbox.nix)
+宿主机持有 GPG/SSH 身份、SOPS 解密材料与长期桌面会话。下载器和抓包器按工具配置在 Docker 或 `runsc`（gVisor）容器中运行。CLI 的 Bubblewrap 包装器清空继承的环境，按声明传入变量。通用 CLI 和项目工具共用只读 terminfo 数据库，保留 `TERM` 并设置默认 `TERMINFO_DIRS`。项目工具按策略挂载工作区、缓存、临时目录与所需凭据。[容器入口](../home/containers.nix)、[项目工具沙箱](../nix/tool-sandbox.nix)
+
+`nix/bwrap.nix` 提供五种文件访问模式。除 `ro-full` 外，各模式按工具闭包挂载 Nix store 路径。[Bubblewrap 配置](../nix/bwrap.nix)
+
+| 模式 | 宿主文件与运行时边界 |
+| --- | --- |
+| `hermetic` | 提供工具闭包、最小系统视图和私有 `/tmp`，通过参数与标准输入输出处理数据。 |
+| `ro-host` | 只读挂载 home、`/etc`、`/tmp` 和符合条件的工作目录，遮蔽 SSH/GPG 身份、备份和项目凭据。用于 `rg`、`fd` 等搜索工具。 |
+| `rw-work` | 在 `ro-host` 的读取范围内开放 `~/dev`、`~/Documents` 等工作子目录、`/tmp` 及符合条件的外部工作目录供写入，保留凭据遮蔽。 |
+| `scoped` | 按工具逐项声明只读和可写路径，可显式授予所需的状态目录、文件或套接字。 |
+| `ro-full` | `bat` 按宿主用户权限只读访问普通文件，包括凭据、备份、`/persist` 和完整 Nix store。使用独立网络 namespace、私有 `/dev` 和 `0700` 的 `TMPDIR=/run/bwrap-tmp`。 |
+
+`ro-full` 只读挂载 `/nix/store` 和存在的 `/nix/var/nix/profiles`。在 `/run` 下，只读挂载存在的 `current-system`、`booted-system`、`nixos` 与 `site-identity`。沙箱自行提供 `/proc`、`/dev`、`/bin/sh`、`/bin/bash` 和最小用户与组信息，宿主 sysfs 保持隔离。宿主 `/tmp` 中的普通文件可读，X11、ICE、SSH、tmux 和 Kitty 的约定套接字路径、用户运行目录与 SSH agent 套接字受到隔离。其他可见的路径型 Unix 套接字按宿主权限接受连接。该模式禁止共享宿主网络、音频套接字和 USB 设备。
 
 处理外部内容的桌面程序使用 Firejail 和各自的上游 profile，浏览器同时启用原生沙箱。VS Code Dev Containers 和 Kitty 通过常规桌面入口访问开发环境。文件访问范围见[桌面指南](desktop.md#应用隔离)和[Firejail 配置](../home/sandbox.nix)。
 

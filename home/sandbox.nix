@@ -341,7 +341,6 @@ in
             + ''
 
               dbus-user.own org.remmina.Remmina
-              dbus-user.own org.kde.StatusNotifierItem-*
               dbus-user.talk org.kde.StatusNotifierWatcher
               mkdir ''${HOME}/.config/remmina
               mkdir ''${HOME}/.local/share/remmina

@@ -37,11 +37,13 @@ def invoke(command, **kwargs):
     return result.stdout
 
 
-def invoke_pty(command, *, input_text, cwd, env, timeout=20):
+def invoke_pty(command, *, input_text, cwd, env, input_after=None, timeout=20):
     master, slave = pty.openpty()
     pending = input_text.encode()
+    ready = input_after is None
     chunks = []
     try:
+        termios.tcsetwinsize(slave, (24, 80))
         with subprocess.Popen(
             command,
             stdin=slave,
@@ -63,7 +65,7 @@ def invoke_pty(command, *, input_text, cwd, env, timeout=20):
                     proc.wait(timeout=5)
                     output = b"".join(chunks).decode(errors="replace")
                     raise AssertionError(f"command {command!r} timed out after {timeout}s:\n{output}")
-                write_fds = [master] if pending else []
+                write_fds = [master] if pending and ready else []
                 readable, writable, _ = select.select([master], write_fds, [], min(remaining, 0.2))
                 if writable and pending:
                     try:
@@ -81,6 +83,8 @@ def invoke_pty(command, *, input_text, cwd, env, timeout=20):
                     if not data:
                         break
                     chunks.append(data)
+                    if not ready and input_after in b"".join(chunks):
+                        ready = True
                 elif not pending and proc.poll() is not None:
                     break
             remaining = max(0.1, deadline - time.monotonic())
@@ -99,6 +103,17 @@ def invoke_pty(command, *, input_text, cwd, env, timeout=20):
     if returncode != 0:
         raise AssertionError(f"command {command!r} exited {returncode}:\n{output}")
     return output
+
+
+def check_bat_pager(command, *, cwd, env):
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", dir=cwd) as sample:
+        sample.writelines(f"kitty pager line {n:03d}\n" for n in range(1, 101))
+        sample.flush()
+        output = invoke_pty([*command, "--paging=always", "--style=plain", "--color=never", sample.name],
+                            input_text="q", input_after=b"kitty pager line 001", cwd=cwd, env=env)
+    assert "\x1b[?1049h" in output and "\x1b[?1049l" in output, output
+    assert "kitty pager line 001" in output and "kitty pager line 100" not in output, output
+    assert "terminal is not fully functional" not in output.lower(), output
 
 
 class Arguments:
@@ -151,6 +166,7 @@ class Sandbox(unittest.TestCase):
             "HOME": str(self.home), "TMPDIR": str(self.tmp), "XDG_RUNTIME_DIR": str(self.runtime),
             "SSH_AUTH_SOCK": str(self.agent), "BW_SESSION": "synthetic-session",
             "TERM": "xterm", "COLORTERM": "truecolor", "NO_COLOR": "",
+            "TERMINFO": str(self.home / "host-database"), "TERMINFO_DIRS": str(self.home / "host-search-path"),
             "PATH": os.environ["PATH"],
         }
 
@@ -167,7 +183,8 @@ class Sandbox(unittest.TestCase):
         pid, parent, argv = self.record(config["recorded"][mode], "-c", "echo two words", "", cwd=cwd)
         self.assertEqual(pid, parent)
         passwd, group = argv[-2:]
-        self.assertEqual(passwd.split(":")[2:], [str(os.getuid()), str(os.getgid()), "", str(self.home), "/bin/sh"])
+        home = str(Path(self.env["HOME"]).resolve())
+        self.assertEqual(passwd.split(":")[2:], [str(os.getuid()), str(os.getgid()), "", home, "/bin/sh"])
         self.assertEqual(group.split(":")[2:], [str(os.getgid()), ""])
         args = Arguments(argv[:-2])
         private_pid = not mode.startswith("host-pid")
@@ -176,7 +193,6 @@ class Sandbox(unittest.TestCase):
                                         "--noprofile", "--norc", "-c", "echo two words", ""])
         self.assertEqual(("--as-pid-1",) in args.options, private_pid)
         tini_package = str(Path(config["tini"]).parents[1])
-        self.assertEqual(("--ro-bind", tini_package, tini_package) in args.options, private_pid)
         self.assertNotIn(str(Path(config["tini"]).parent), args.env["PATH"].split(":"))
         info_fd, = [op[1] for op in args.options if op[0] == "--info-fd"]
         self.assertGreater(int(info_fd), 4)
@@ -186,12 +202,20 @@ class Sandbox(unittest.TestCase):
                        ("--proc", "/proc"), ("--dev", "/dev"),
                        ("--ro-bind-data", "3", "/etc/passwd"), ("--ro-bind-data", "4", "/etc/group")):
             self.assertIn(option, args.options)
-        for path in (config["fixture"], config["runtime"], config["storeFile"]):
-            args.index("--ro-bind", path, path)
-        self.assertNotIn(("--ro-bind", "/nix/store", "/nix/store"), args.options)
+        store_binds = [op for op in args.options if op[0] == "--ro-bind" and Path(op[2]).is_relative_to("/nix/store")]
+        if mode == "ro-full":
+            self.assertEqual(store_binds, [("--ro-bind", "/nix/store", "/nix/store")])
+        else:
+            for path in (config["fixture"], config["runtime"], config["storeFile"], config["terminfo"]):
+                self.assertIn(("--ro-bind", path, path), store_binds)
+            self.assertEqual(("--ro-bind", tini_package, tini_package) in store_binds, private_pid)
+            self.assertNotIn(("--ro-bind", "/nix/store", "/nix/store"), store_binds)
+        terminfo = {"scoped": self.env["TERMINFO_DIRS"], "host-pid-network": "/tmp/terminfo"}
         for key, value in dict(TERM="xterm", COLORTERM="truecolor", NO_COLOR="", LANG="C.UTF-8",
-                               HOME=str(self.home), PWD=str(cwd or self.repo)).items():
+                               TERMINFO_DIRS=terminfo.get(mode, f'{config["terminfo"]}/share/terminfo'),
+                               HOME=home, PWD=str(cwd or self.repo)).items():
             self.assertEqual(args.env[key], value)
+        self.assertNotIn("TERMINFO", args.env)
         self.assertEqual(args.env.get("BW_SESSION"), "synthetic-session" if mode == "host-pid-network" else None)
         self.assertEqual(args.env.get("SSH_AUTH_SOCK"), str(self.agent) if mode == "scoped" else None)
         self.assertLess(args.index("--clearenv"), min(i for i, op in enumerate(args.options) if op[0] == "--setenv"))
@@ -286,31 +310,61 @@ class Sandbox(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stderr)
                 self.assertIn("adb-server.service", result.stderr)
 
-        # Follow the host wrapper into its generated client and record both external calls.
-        driver = rf'''
-function {config["systemctl"]} {{ printf '%s\0' "$@"; }}
-function exec {{
-  (( $# )) || return 0
-  if [[ ${{2:-}} == {config["bwrap"]} ]]; then
-    printf '%s\0' "${{@:2}}"
-  else
-    source "$@"
-  fi
+        self.env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5038"
+        systemctl = rf'''
+function {config["systemctl"]} {{
+  [[ -d $HOME/.android && $(stat -c %a "$HOME/.android") == 700 ]] || return 1
+  printf '%s\0' "$@"
 }}
-source "$@"
 '''
         socket_spec = "tcp:127.0.0.1:5037"
-        key = str(self.home / ".android/test key")
-        for command, service_args in ((["keygen", key], []), (["devices"], ["--user", "start", "adb-server.service"])):
+        state = self.home / ".android"
+        start = ["--user", "start", "adb-server.service"]
+        for command, service_args in ((["keygen", str(state / "test key")], []), (["start-server"], start),
+                                      (["devices"], start)):
             with self.subTest(command=command):
-                data = invoke(["bash", "-c", driver, "adb-test", wrapper, *command], cwd=self.repo,
-                              env=self.env | {"ADB_SERVER_SOCKET": "tcp:127.0.0.1:5038"}, timeout=10)
-                calls = data.decode().removesuffix("\0").split("\0")
+                if state.exists():
+                    state.rmdir()
+                calls = self.intercept_bwrap(wrapper, *command, setup=systemctl)
+                if command == ["start-server"]:
+                    self.assertEqual(calls, start)
+                    continue
                 boundary = calls.index(config["bwrap"])
                 self.assertEqual(calls[:boundary], service_args)
                 args = Arguments(calls[boundary + 1:])
                 self.assertEqual(args.command, [config["tini"], "-g", "--", config["adb"], "-L", socket_spec, *command])
                 self.assertEqual(args.env["ADB_SERVER_SOCKET"], socket_spec)
+
+    def intercept_bwrap(self, wrapper, *command, setup=""):
+        driver = setup + rf'''
+function exec {{
+  (( $# )) || return 0
+  if [[ ${{2:-}} == {config["bwrap"]} ]]; then
+    printf '%s\0' "${{@:2}}"
+  else
+    local launcher=$1
+    shift
+    source "$launcher" "$@"
+  fi
+}}
+launcher=$1
+shift
+source "$launcher" "$@"
+'''
+        data = invoke(["bash", "-c", driver, "wrapper-test", wrapper, *command], cwd=self.repo, env=self.env, timeout=10)
+        return data.decode().removesuffix("\0").split("\0")
+
+    def test_bat_paging(self):
+        self.env["TERM"] = "xterm-kitty"
+        bwrap, *argv = self.intercept_bwrap(config["bat"])
+        self.assertEqual(bwrap, config["bwrap"])
+        args = Arguments(argv)
+        args.index("--ro-bind", "/nix/store", "/nix/store")
+        self.assertEqual(args.env["TERM"], self.env["TERM"])
+        self.assertNotIn("TERMINFO", args.env)
+        self.assertEqual(args.env["TERMINFO_DIRS"], f'{config["terminfo"]}/share/terminfo')
+        self.assertEqual(args.command[:3], [config["tini"], "-g", "--"])
+        check_bat_pager(args.command[3:], cwd=self.repo, env=args.env)
 
     def assert_directory_mask(self, args, path, parent):
         mask = args.index("--tmpfs", path)
@@ -318,9 +372,12 @@ source "$@"
         self.assertLess(mask, args.index("--remount-ro", path))
 
     def test_host_mounts(self):
-        for mode, cwd in (("ro-host", self.home), ("rw-work", self.home / "Downloads")):
+        for mode, cwd in (("ro-host", self.home), ("rw-work", self.home / "Downloads"), ("ro-full", self.repo)):
             with self.subTest(mode=mode, cwd=cwd):
                 args = self.wrapper(mode, cwd=cwd)
+                if mode == "ro-full":
+                    self.assert_full_read_only_view(args)
+                    continue
                 base = args.index("--ro-bind", self.home, self.home)
                 work = base
                 self.assertNotIn(("--bind", str(self.home), str(self.home)), args.options)
@@ -354,6 +411,32 @@ source "$@"
                     self.assertNotIn(("--tmpfs", str(path)), args.options)
                     self.assertNotIn(("--ro-bind", "/dev/null", str(path)), args.options)
 
+    def assert_full_read_only_view(self, args):
+        args.index("--unshare-all")
+        self.assertNotIn(("--share-net",), args.options)
+        self.assertFalse(any(op[0] in ("--bind", "--dev-bind") for op in args.options))
+        self.assertEqual(args.env["TMPDIR"], "/run/bwrap-tmp")
+        tmp = args.index("--tmpfs", args.env["TMPDIR"])
+        self.assertEqual(args.options[tmp - 1], ("--perms", "0700"))
+        for entry in Path("/").iterdir():
+            if entry.name in ("proc", "dev", "sys", "run", "bin", "nix"):
+                continue
+            if entry.is_symlink():
+                args.index("--symlink", os.readlink(entry), entry)
+            elif entry.exists():
+                args.index("--ro-bind", entry, entry)
+        selected = ("/nix/store", "/nix/var/nix/profiles", "/run/current-system", "/run/booted-system",
+                    "/run/nixos", "/run/site-identity")
+        self.assertCountEqual([op for op in args.options if op[0] == "--ro-bind"
+                               and Path(op[2]).parts[1] in ("nix", "run")],
+                              [("--ro-bind", path, path) for path in selected if Path(path).exists()])
+        self.assert_directory_mask(args, self.runtime, args.index("--ro-bind", "/tmp", "/tmp"))
+        for path in (self.home / ".ssh/config", self.home / "backups/data", self.home / ".git-credentials",
+                     self.repo / ".secrets/data", self.repo / "keys.txt", self.repo / "project.key"):
+            mount = next(op for op in reversed(args.options) if op[0] in ("--ro-bind", "--tmpfs", "--symlink")
+                         and path.is_relative_to(op[-1]))
+            self.assertEqual(mount, ("--ro-bind", mount[-1], mount[-1]), path)
+
     def test_restricted_working_directories(self):
         (self.home / ".config").mkdir()
         (self.home / ".local").mkdir()
@@ -386,6 +469,14 @@ source "$@"
                 for bind in ("--ro-bind", "--bind"):
                     self.assertNotIn((bind, str(self.runtime), str(self.runtime)), args.options)
 
+        missing = self.home / "synthetic/home"
+        self.env["HOME"] = str(missing)
+        args = self.wrapper("ro-full", cwd=external)
+        create = args.index("--dir", missing)
+        self.assertLess(args.index("--tmpfs", missing.parent), create)
+        self.assertLess(create, args.index("--remount-ro", missing.parent))
+        self.assertFalse(missing.exists())
+
     def test_rw_work_preserves_external_tmpdir_above_cwd(self):
         tmp = self.home.parent / "checkout/tmp/.cache/shell/tmp"
         source = tmp / "sub/source"
@@ -396,15 +487,32 @@ source "$@"
         self.assertLess(args.index("--bind", tmp, tmp), args.index("--bind", source, source))
         self.assertEqual(args.env["TMPDIR"], str(tmp))
 
+    def ipc_sockets(self):
+        x11 = Path("/tmp/.X11-unix")
+        try:
+            x11.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            self.addCleanup(x11.rmdir)
+        display = Path(self.enterContext(tempfile.TemporaryDirectory(dir=x11))) / "X0"
+        agent = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ssh-"))) / "agent"
+        for path in (display, agent):
+            self.enterContext(socket.socket(socket.AF_UNIX)).bind(str(path))
+        return display, agent
+
     def test_ssh_socket_masks(self):
-        ssh = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ssh-")))
+        display, agent = self.ipc_sockets()
         del self.env["XDG_RUNTIME_DIR"]
         self.env["TMPDIR"] = "/tmp"
-        for mode, flag in (("ro-host", "--ro-bind"), ("scoped", "--bind")):
+        for mode, flag in (("ro-host", "--ro-bind"), ("scoped", "--bind"), ("ro-full", "--ro-bind")):
             with self.subTest(mode=mode):
                 args = self.wrapper(mode)
-                self.assert_directory_mask(args, ssh, args.index(flag, "/tmp", "/tmp"))
-                self.assertEqual(("--ro-bind", "/dev/null", str(self.agent)) in args.options, mode == "ro-host")
+                base = args.index(flag, "/tmp", "/tmp")
+                self.assert_directory_mask(args, agent.parent, base)
+                self.assertEqual(("--ro-bind", "/dev/null", str(self.agent)) in args.options, mode != "scoped")
+                if mode == "ro-full":
+                    self.assert_directory_mask(args, display.parents[1], base)
 
     def test_audio_inside_masked_runtime(self):
         self.env["TMPDIR"] = "/tmp"
@@ -567,6 +675,9 @@ source "$@"
         _, _, argv = self.record(wrangler, "--help")
         plain = Arguments(argv)
         plain.index("--dir", self.repo)
+        plain.index("--ro-bind", config["terminfo"], config["terminfo"])
+        self.assertEqual(plain.env["TERMINFO_DIRS"], f'{config["terminfo"]}/share/terminfo')
+        self.assertNotIn("TERMINFO", plain.env)
         self.assertNotIn(("--ro-bind", str(self.repo / "ordinary"), str(self.repo / "ordinary")), plain.options)
         for marker in ("wrangler.json", "wrangler.jsonc", "wrangler.toml"):
             marker = self.repo / marker
@@ -597,6 +708,10 @@ source "$@"
         self.assertLess(args.index("--remount-ro", private), args.index("--remount-ro", self.repo))
         args.index("--ro-bind", self.agent, self.agent)
         self.assertEqual(args.env["SSH_AUTH_SOCK"], str(self.agent))
+        self.assertEqual(args.env["TERMINFO_DIRS"], self.env["TERMINFO_DIRS"])
+        _, _, argv = self.record(config["toolWithTerminfo"])
+        declared = Arguments(argv)
+        self.assertEqual(declared.env["TERMINFO_DIRS"], str(Path(declared.env["XDG_CACHE_HOME"]) / "terminfo"))
 
         for parent, cwd in ((private, private / "sub"), (self.repo / "tmp", self.repo / "tmp/vps/subscriptions/sub")):
             with self.subTest(cwd=cwd):
@@ -817,9 +932,28 @@ done
 if touch "$HOME/new" 2>/dev/null; then exit 1; fi
 test -z "${SSH_AUTH_SOCK+x}"
 '''
+        display, agent = self.ipc_sockets()
+        host_user_ns = os.readlink("/proc/self/ns/user")
+        host_net_ns = os.readlink("/proc/self/ns/net")
         scripts = {
             "hermetic": 'test ! -e ordinary && test ! -e "$HOME/input" && test -z "${SSH_AUTH_SOCK+x}"',
             "ro-host": host + 'test -s "$SSL_CERT_FILE"\nif touch new 2>/dev/null; then exit 1; fi',
+            "ro-full": '''
+for path in ordinary .secrets/data keys.txt project.key "$HOME/.ssh/config" "$HOME/backups/data" "$HOME/.git-credentials"; do
+  test "$(cat "$path")" = fixture
+done
+test -L "$HOME/.git-credentials"
+for socket in "$2" "$3" "$4"; do test ! -e "$socket"; done
+test "$(readlink /proc/self/ns/user)" != "$5"
+test "$(readlink /proc/self/ns/net)" != "$6"
+test -s "$TERMINFO_DIRS/x/xterm-kitty"
+test "$TMPDIR" = /run/bwrap-tmp
+test "$(stat -c %a "$TMPDIR")" = 700
+touch "$TMPDIR/private"
+for path in "$HOME" . .secrets /tmp; do
+  if touch "$path/ro-full-write" 2>/dev/null; then exit 1; fi
+done
+''',
             "rw-work": host + 'touch new "$HOME/Downloads/new"',
             "scoped": '''
 test "$(cat "$HOME/input")" = fixture
@@ -835,8 +969,17 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
         }
         for mode, script in scripts.items():
             with self.subTest(mode=mode):
-                invoke([config["real"][mode], "-c", common + script, "probe", config["storeFile"]],
+                extra = [display, agent, self.agent, host_user_ns, host_net_ns] if mode == "ro-full" else []
+                invoke([config["real"][mode], "-c", common + script, "probe", config["storeFile"], *extra],
                        cwd=self.repo, env=self.env, timeout=20)
+        link = self.home.parent / "linked-home"
+        link.symlink_to(self.home, target_is_directory=True)
+        missing = self.home / "synthetic/home"
+        for home, script in ((missing, 'test -d "$HOME" && test -z "$(ls -A "$HOME")"'),
+                             (link, 'test -L "$1" && test "$1" -ef "$HOME" && test "$(cat "$1/.ssh/config")" = fixture')):
+            invoke([config["real"]["ro-full"], "-c", script, "probe", home],
+                   cwd=self.repo, env=self.env | {"HOME": str(home)}, timeout=20)
+        self.assertFalse(missing.exists())
         for path in (self.repo / "new", self.home / "Downloads/new", self.tmp / "new", self.home / "state with spaces/new"):
             self.assertTrue(path.is_file())
         key = self.repo / "link.key"
@@ -1063,5 +1206,8 @@ class Devc(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    config = json.loads(Path(sys.argv.pop(1)).read_text())
-    unittest.main(verbosity=2)
+    if sys.argv[1:] == ["--bat-pager"]:
+        check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)
+    else:
+        config = json.loads(Path(sys.argv.pop(1)).read_text())
+        unittest.main(verbosity=2)

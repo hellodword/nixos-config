@@ -28,7 +28,7 @@ nix develop .#vps     # 准备 VPS 材料、构建、Colmena 部署和 Worker �
 | `colmena` | `vps` | 使用 Nix daemon、OpenSSH 和 `nc`，转发 SSH agent。只读挂载 `/etc/ssh`、`~/.ssh`、`/run/site-identity` 与 `tmp/vps/`，遮蔽其中的 `secrets/` 和 `subscriptions/` | 宿主 |
 | `wrangler` | `vps` | 只读当前 Worker 源码，Worker 目录中的 `.wrangler/` 使用本次运行的临时空间。登录状态保存在项目根 `.wrangler/` | 宿主 |
 
-`nix/bwrap.nix` 定义表中的 `rw-work`、`ro-host` 和 `scoped` 模式。`rw-work` 对 home 根只读，开放 `~/dev`、`~/Documents` 等工作子目录、`/tmp` 和符合条件的外部工作目录，并遮蔽 SSH/GPG 身份、备份和项目中的私有凭据。[Bubblewrap 模式](../nix/bwrap.nix)
+表中的 `rw-work`、`ro-host` 和 `scoped` 由 `nix/bwrap.nix` 提供。宿主 CLI 还使用 `hermetic` 处理标准输入输出，使用 `ro-full` 读取宿主文件和完整 Nix store。五种模式的挂载与隔离范围见[权限边界](architecture.md#权限边界)。
 
 `nix/tool-sandbox.nix` 管理其余命令的项目视图。在 Git 工作区内，每个工具的 `tmp/.cache/nixos-config-tools/<工具>/` 包含 `cache/`、`logs/` 和每次调用的临时目录。命令退出时清理本次临时目录。下次调用时，systemd-tmpfiles 清理超过一天的临时内容及三十天未使用的缓存和日志，文件锁保护正在使用的目录。挂载项目源码时，包装器遮蔽 `tmp/`、`.wrangler/`、`.config/`、`.secrets/`、`.codex/`、根级 `keys.txt` 和 `*.key`，再按工具策略开放所需路径。Wrangler 通过 `wrangler.json`、`wrangler.jsonc` 或 `wrangler.toml` 识别 Worker 目录。[项目工具沙箱](../nix/tool-sandbox.nix)
 
@@ -93,7 +93,7 @@ nix run ./infra#ci -- evaluate \
 | `vm-network` | `target` 节点上的 `devTools` 工作流。客户端验证多网卡按有效 IP 选路、离线或缺少 provider 时代理为 `inactive`、手动 `disconnect` 跨链路重连生效，以及 Lockdown 下的 DNS、容器与双栈流量。探测异常后的 1 秒重试由配套的 `network` 单元测试验证 |
 | `vm-backup` | 完整 `base.nix` 底座下的实际窗口触发、独立仓库、中断和有界关机、重启恢复、陈旧锁恢复、gVisor 通知与补发 |
 | `vm-desktop` | Sway 登录、锁屏、钱包、HTTPS 壁纸与显示布局。用 Qt6 测试 Fcitx5 输入并核对重启后的词库和学习记录，验证 GPG/SSH 换钥、`nmcli` 保存的 Wi-Fi 配置、`kdeglobals` 和 `kwalletrc` 的持久化软链接，以及 `vboxdrv` 和 Lanzaboote 签名 UKI 加密启动 |
-| `vm-applications` | Sway 中 `libreoffice`、KDE Connect（`kdeconnectd` 等）的 Firejail 入口与权限，真实 CLI 进程的 `bwrap` 隔离，以及 Rofi 快捷键、应用中文输入、退出提醒和离线 Dev Container 工作区 |
+| `vm-applications` | 在 Sway 中验证 `libreoffice`、KDE Connect（`kdeconnectd` 等）和 `remmina` 的 Firejail 入口与权限，检查运行中 CLI 的 `bwrap` 隔离、`bat` 的只读访问与 PTY 分页，以及 `adb-server` 用户服务的挂载与状态目录隔离。桌面交互覆盖 Rofi 快捷键、应用中文输入、退出提醒和离线 Dev Container 工作区 |
 | `vm-vps` | 调用真实 `prepare.py` 产出节点/Worker/订阅材料，验证两台 `512 MiB` RAM 来宾节点（控制节点 `2048 MiB`）的 BIOS/UEFI 镜像启动、扩容与 swap、Colmena 统一凭据下发与 test/boot/switch、Cloudflare HTTP 回源与双栈防火墙、Docker bridge、跨节点协议转发、多承载出口故障切换、系统 DoT 与 NTS、重启回滚及 Wrangler 沙箱 dry-run 打包 |
 | `vm-files` | 双节点设备证书认证与撤销、HTTPS 登录和会话、WebDAV、加密 SMB、随机访问码输入与描述文件交付、OpenSSL 3 证书导出、临时分享及请求日志 |
 | `e2e` | 上述六项独立 VM 检查结果的聚合 |
@@ -167,7 +167,7 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 动态创建的 timer 从调度服务入口控制。异步结果通过对应的操作 ID、消息或状态记录确认，完成记录以原子替换发布。DNS 竞速、备份中断和壁纸下载使用夹具的到达与释放信号：请求进入目标阶段后，再改变网络、停止服务或注销会话。
 
-`vm-applications` 通过 SDDM 登录 Sway，用快捷键操作 Rofi，用 VM 键盘和 Fcitx5 在 Firefox 页面、Kitty、VS Code 编辑器及集成终端输入中文，并在离线 Dev Container 中打开工作区。套件通过桌面、自启和 D-Bus 描述文件核对 Firejail 入口，在运行中的 `rg`、`fd`、`7z`、`sqlite3`、`qrencode` 和 `nix-locate` 进程上检查 user namespace 和可见文件。
+`vm-applications` 通过 SDDM 登录 Sway，用快捷键操作 Rofi，用 VM 键盘和 Fcitx5 在 Firefox 页面、Kitty、VS Code 编辑器及集成终端输入中文，并在离线 Dev Container 中打开工作区。套件通过桌面、自启和 D-Bus 描述文件核对 Firejail 入口，确认 Remmina 的两份 `.desktop` 文件通过包装器调用 `remmina` 和 `remmina-file-wrapper`。套件在运行中的 `rg`、`fd`、`bat`、`7z`、`sqlite3`、`qrencode` 和 `nix-locate` 进程上检查 `bwrap` 的 user namespace 和可见文件，并在 `TERM=xterm-kitty` 的 PTY 中验证 `bat --paging=always` 分页。桌面用户运行 `adb devices` 时，套件验证 `~/.android` 以 `0700` 权限重建并生成密钥，再通过 `/proc/<pid>/root` 确认 `adb-server.service` 可访问该状态目录，且与 `~/.ssh`、`~/dev`、`/persist` 和 `/run/user/1000` 隔离。
 
 每个应用使用独立的 systemd unit，结束时停止启动 unit、GUI 创建的桌面 scope 和测试容器，再执行下一个应用。单个应用失败完成清理后继续同会话其余独立场景；会话初始化或清理失败时，汇总结果注明当前会话未执行的场景及原因，并写入该套件自身的 `application-results.json`。
 

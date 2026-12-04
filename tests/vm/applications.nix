@@ -2,6 +2,7 @@
 { hostPkgs, ... }:
 let
   cliProbe = hostPkgs.writeText "check-cli-namespace.py" ''
+    import errno
     import fcntl
     import os
     import subprocess
@@ -9,7 +10,7 @@ let
     import time
     from pathlib import Path
 
-    tool, command, public, *private = sys.argv[1:]
+    tool, command, public, runtime_canary, *private = sys.argv[1:]
 
     def find_tool(child):
         deadline = time.monotonic() + 30
@@ -19,7 +20,7 @@ let
                 pid = descendants.pop()
                 proc = Path("/proc") / pid
                 try:
-                    if (proc / "exe").readlink().name == tool:
+                    if (proc / "exe").readlink().name in (tool, f".{tool}-wrapped"):
                         return proc
                     descendants.extend((proc / "task" / pid / "children").read_text().split())
                 except (FileNotFoundError, ProcessLookupError):
@@ -39,17 +40,31 @@ let
                 proc = find_tool(child)
                 assert not (proc / "ns/user").samefile("/proc/self/ns/user"), tool
                 root = proc / "root"
+                assert not (root / runtime_canary.lstrip("/")).exists(), (tool, runtime_canary)
                 for path in private:
-                    masked = root / path.lstrip("/")
-                    assert not masked.exists() or masked.samefile("/dev/null"), (tool, path)
+                    inside = root / path.lstrip("/")
+                    if tool == "bat":
+                        assert inside.read_bytes() == Path(path).read_bytes(), (tool, path)
+                    else:
+                        assert not inside.exists() or inside.samefile("/dev/null"), (tool, path)
                 visible = root / public.lstrip("/")
                 if tool in ("qrencode", "nix-locate"):
                     assert not visible.exists(), (tool, public)
                 else:
                     assert visible.read_text() == "workspace-canary", (tool, public)
+                if tool == "bat":
+                    assert not (proc / "ns/net").samefile("/proc/self/ns/net"), tool
+                    try:
+                        with visible.open("r+b"):
+                            raise AssertionError(f"{tool} has write access to {public}")
+                    except OSError as exc:
+                        assert exc.errno == errno.EROFS, exc
             finally:
                 output = reader.read()
             assert child.wait() == 0 and len(output) > capacity, tool
+            if tool == "bat":
+                for path in (public, *private):
+                    assert Path(path).read_bytes() in output[capacity:], (tool, path)
   '';
 in
 {
@@ -79,6 +94,7 @@ in
         ../../modules/desktop/apps.nix
         ../../modules/desktop/fonts.nix
         ../../modules/desktop/productivity.nix
+        ../../modules/services/android.nix
         ../../modules/services/containers.nix
       ];
       _module.args.userName = "desktop";
@@ -111,6 +127,7 @@ in
         apps.enable = true;
         productivity.enable = true;
         cli.enable = true;
+        android.adb.enable = true;
         containers.enable = true;
       };
       services.displayManager.sddm.settings.Users.MaximumUid = 1000;
@@ -433,6 +450,31 @@ in
             finally:
                 user(machine, "systemctl --user stop rofi-command-clipboard.service")
 
+    def exercise_adb(machine, hidden):
+        unit = "adb-server.service"
+        user(machine, f'cd ~ && systemctl --user start {unit} && test "$(stat -c %a .android)" = 700 && adb kill-server')
+        # The laptop persists .android with a bind mount. The underlying home supplies the missing-directory case.
+        state_mount = machine.succeed("systemd-escape --path --suffix=mount /home/desktop/.android").strip()
+        machine.succeed(f"systemctl stop {state_mount}")
+        try:
+            devices = user(machine, "cd ~ && rm -rf -- .android && test ! -e .android && adb devices")
+            assert "List of devices attached" in devices.splitlines(), devices
+            user(machine, f'systemctl --user is-active {unit} && test "$(stat -c %a ~/.android)" = 700 && '
+                 'test -s ~/.android/adbkey && test "$(stat -c %a ~/.android/adbkey)" = 600')
+            pid = int(user(machine, f"systemctl --user show {unit} --property=MainPID --value"))
+            assert pid > 1, pid
+            root = f"/proc/{pid}/root"
+            key = "/home/desktop/.android/adbkey"
+            machine.succeed(f"test {root}{key} -ef {key}")
+            for path in hidden:
+                machine.succeed(f"test ! -e {root}{path}")
+        finally:
+            try:
+                user(machine, "adb kill-server")
+            finally:
+                machine.succeed(f"systemctl start {state_mount}")
+        assert user(machine, f"systemctl --user show {unit} --property=ActiveState --value").strip() == "inactive"
+
     def exercise_firejail(machine):
         home = "/home/desktop"
         repo = home + "/dev/workspace/sandbox-fixture"
@@ -452,28 +494,33 @@ in
             user(machine, f"test -s {path} && test -r {path}")
 
         profiles = {}
+        executables = {}
         kdeconnect = ("kdeconnectd", "kdeconnect-app", "kdeconnect-cli", "kdeconnect-indicator")
-        for wrapped in ("firefox", "feh", "libreoffice", "soffice", *kdeconnect):
-            launch = user(machine, f"sed -n '/^exec /p' \"$(command -v {wrapped})\"")
+        remmina = ("remmina", "remmina-file-wrapper")
+        for wrapped in ("firefox", "feh", "libreoffice", "soffice", *remmina, *kdeconnect):
+            executables[wrapped] = user(machine, f'realpath -e -- "$(command -v {wrapped})"').strip()
+            launch = user(machine, f"sed -n '/^exec /p' {shlex.quote(executables[wrapped])}")
             argv = shlex.split(launch)
             assert argv[:2] == ["exec", "/run/wrappers/bin/firejail"], (wrapped, launch)
             profiles[wrapped], = [arg for arg in argv if arg.startswith("--profile=")]
         assert profiles["soffice"] == profiles["libreoffice"]
+        assert profiles["remmina-file-wrapper"] == profiles["remmina"]
         assert all(profiles[name] == profiles["kdeconnectd"] for name in kdeconnect), profiles
-        for entry, wrapped in (
+        for entry, *entry_binaries in (
             ("etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop", "kdeconnectd"),
             ("share/dbus-1/services/org.kde.kdeconnect.service", "kdeconnectd"),
             ("share/applications/org.kde.kdeconnect.app.desktop", "kdeconnect-app"),
             ("share/applications/org.kde.kdeconnect.nonplasma.desktop", "kdeconnect-indicator"),
             ("share/applications/startcenter.desktop", "libreoffice"),
             ("share/applications/writer.desktop", "libreoffice"),
+            ("share/applications/org.remmina.Remmina.desktop", *remmina),
+            ("share/applications/org.remmina.Remmina-file.desktop", *remmina),
         ):
             lines = user(machine, f"sed -n 's/^Exec=//p' /etc/profiles/per-user/desktop/{entry}").splitlines()
             assert lines, f"Missing Exec= in {entry}"
-            for line in lines:
-                argv = shlex.split(line)
-                assert argv, f"Empty Exec= in {entry}"
-                user(machine, f'test "$(command -v {wrapped})" -ef {shlex.quote(argv[0])}')
+            targets = {shlex.split(line)[0] for line in lines}
+            resolved = user(machine, shlex.join(["realpath", "-e", "--", *sorted(targets)])).splitlines()
+            assert set(resolved) == {executables[name] for name in entry_binaries}, (entry, targets)
 
         common = f"test ! -e {persist} && test ! -e {ssh} && test ! -e {backup} && test ! -e {gnupg}"
         host_net = user(machine, "readlink /proc/self/ns/net").strip()
@@ -484,6 +531,9 @@ in
                    "awk 'END { exit (NR != 1) }' /proc/net/route")
         for wrapped, check in (
             ("firefox", f"test ! -e {persist}"),
+            ("remmina", f'test "$(cat {ssh})" = private-canary && ! ( : >> {ssh} ) 2>/dev/null && '
+             f"test ! -e {persist} && test ! -e {backup} && "
+             "printf writable > ~/Downloads/remmina-canary && rm ~/Downloads/remmina-canary"),
             # Firejail masks a blacklisted regular file with an unreadable file.
             ("libreoffice", f"{common} && test -r {public} && test ! -e {repo}/.secrets/canary && "
              f"test ! -r {repo}/keys.txt && ! touch {repo}/ro-canary 2>/dev/null && "
@@ -497,6 +547,8 @@ in
         user(machine, "feh --version >/dev/null")
         user(machine, "libreoffice --version >/dev/null")
         user(machine, "kdeconnect-cli --version >/dev/null")
+        version = user(machine, "remmina --version")
+        assert re.search(r"(?i)remmina[^\n]*\d+\.\d+", version), version
         user(
             machine,
             "mkdir -p ~/.gemini/antigravity-cli/brain/session && "
@@ -522,11 +574,14 @@ in
 
         for tool, args in (
             ("rg", ["workspace-canary", "ordinary.txt"]), ("fd", ["ordinary.txt"]),
+            ("bat", ["--paging=never", "--style=plain", "ordinary.txt", *private]),
             ("7z", ["i"]), ("sqlite3", [":memory:", "select 1"]),
             ("qrencode", ["sandbox-fixture"]), ("nix-locate", ["--version"]),
         ):
             command = machine.session_query(f"cd {repo} && exec " + shlex.join([tool, *args]))
-            machine.succeed(shlex.join(["${hostPkgs.python3}/bin/python3", "${cliProbe}", tool, command, public, *private]), timeout=60)
+            machine.succeed(shlex.join(["${hostPkgs.python3}/bin/python3", "${cliProbe}", tool, command, public, gnupg, *private]), timeout=60)
+        user(machine, f"cd {repo} && TERM=xterm-kitty ${hostPkgs.python3}/bin/python3 ${../integration/bwrap_sandbox.py} --bat-pager")
+        exercise_adb(machine, [home + "/.ssh", home + "/dev", persist, gnupg])
 
     failures = []
     outcomes = []

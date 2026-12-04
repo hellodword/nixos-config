@@ -51,68 +51,58 @@ in
   config = lib.mkIf config.site.android.adb.enable {
     # systemd supplies the device uaccess rules.
     users.users.${userName}.extraGroups = [ "kvm" ];
+    systemd.user.tmpfiles.rules = [ "d %h/.android 0700 - - -" ];
     systemd.user.services.adb-server = {
       description = "Android Debug Bridge USB server";
-      serviceConfig = {
-        inherit (import ../../lib/service-hardening.nix)
-          NoNewPrivileges
-          CapabilityBoundingSet
-          ProtectSystem
-          PrivateTmp
-          ProtectKernelTunables
-          ProtectKernelModules
-          ProtectKernelLogs
-          ProtectControlGroups
-          RestrictNamespaces
-          RestrictRealtime
-          RestrictSUIDSGID
-          LockPersonality
-          SystemCallArchitectures
-          SystemCallFilter
-          SystemCallErrorNumber
-          UMask
-          ;
-        Type = "exec";
-        ExecStartPre = [
-          # The writable bind source must exist before systemd masks the home.
-          "+${pkgs.coreutils}/bin/install -d -m 0700 %h/.android"
-          "${prepareKey}"
-        ];
-        # adb recognizes the literal "localhost" as a loopback listen address.
-        ExecStart = "${adb} -L tcp:localhost:5037 nodaemon server";
-        ExecStartPost = "${waitForServer}";
-        TimeoutStartSec = "30s";
-        TemporaryFileSystem = "%h:ro";
-        BindPaths = [
-          "%h/.android"
-          "-/dev/bus/usb"
-        ];
-        InaccessiblePaths = [
-          "-%t"
-          "-/run/docker.sock"
-          "-/var/run/docker.sock"
-        ]
-        ++ lib.optional (config.site.storage.persistRoot != "") "-${config.site.storage.persistRoot}";
-        DeviceAllow = [
-          "char-usb_device rwm"
-          "/dev/bus/usb rwm"
-        ];
-        RestrictAddressFamilies = [
-          "AF_UNIX"
-          "AF_INET"
-          "AF_INET6"
-          "AF_NETLINK"
-        ];
-        Environment = [
-          "HOME=%h"
-          "ADB_VENDOR_KEYS=%h/.android"
-        ];
-      };
+      after = [ "systemd-tmpfiles-setup.service" ];
+      requires = [ "systemd-tmpfiles-setup.service" ];
+      serviceConfig =
+        import ../../lib/desktop-service-hardening.nix {
+          persistRoot = config.site.storage.persistRoot;
+          stateDirectory = ".android";
+        }
+        // {
+          BindReadOnlyPaths = [ ];
+          PrivateTmp = "disconnected";
+          PrivateDevices = false;
+          DevicePolicy = "closed";
+          DeviceAllow = [
+            "char-usb_device rwm"
+            "/dev/bus/usb rwm"
+          ];
+          SystemCallErrorNumber = "EPERM";
+          InaccessiblePaths = [
+            "-%t"
+            "-/run/docker.sock"
+            "-/var/run/docker.sock"
+          ]
+          ++ lib.optional (config.site.storage.persistRoot != "") "-${config.site.storage.persistRoot}";
+          RestrictAddressFamilies = [
+            "AF_UNIX"
+            "AF_INET"
+            "AF_INET6"
+            "AF_NETLINK"
+          ];
+          Type = "exec";
+          ExecStartPre = "${prepareKey}";
+          # adb recognizes the literal "localhost" as a loopback listen address.
+          ExecStart = "${adb} -L tcp:localhost:5037 nodaemon server";
+          ExecStartPost = "${waitForServer}";
+          TimeoutStartSec = "30s";
+          Environment = [
+            "HOME=%h"
+            "ADB_VENDOR_KEYS=%h/.android"
+          ];
+        };
     };
     environment.systemPackages = [
       (pkgs.writeShellScriptBin "adb" ''
         set -eu
         args=("$@")
+        start_server() {
+          ${pkgs.coreutils}/bin/install -d -m 0700 "$HOME/.android"
+          ${pkgs.systemd}/bin/systemctl --user start adb-server.service
+        }
         while (( $# )); do
           case "$1" in
             -s|-t) (( $# >= 2 )) || break; shift 2 ;;
@@ -124,11 +114,11 @@ in
           esac
         done
         case "''${1:-help}" in
-          start-server) exec ${pkgs.systemd}/bin/systemctl --user start adb-server.service ;;
+          start-server) start_server; exit 0 ;;
           kill-server) exec ${pkgs.systemd}/bin/systemctl --user stop adb-server.service ;;
           -h) args=(help) ;;
           keygen|pubkey|help|--help|version|--version) ;;
-          *) ${pkgs.systemd}/bin/systemctl --user start adb-server.service ;;
+          *) start_server ;;
         esac
         exec ${adbClient}/bin/adb "''${args[@]}"
       '')

@@ -30,7 +30,8 @@ let
     pkgs.tini
   ]
   ++ runtime;
-  closure = pkgs.closureInfo { rootPaths = runtimePackages; };
+  terminfo = import ./terminfo.nix { inherit pkgs; };
+  closure = pkgs.closureInfo { rootPaths = runtimePackages ++ [ terminfo ]; };
   policy = pkgs.writeText "${name}-sandbox.json" (
     builtins.toJSON {
       inherit
@@ -52,6 +53,7 @@ let
       command = "${package}/bin/${executable}";
       path = pkgs.lib.makeBinPath runtimePackages;
       closure = "${closure}/store-paths";
+      terminfo = "${terminfo}/share/terminfo";
       shell = "${pkgs.bash}/bin/bash";
       init = "${pkgs.tini}/bin/tini";
       ca = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";

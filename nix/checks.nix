@@ -120,6 +120,7 @@ rec {
       storeFile = pkgs.writeText "sandbox-store-input" "fixture data\n";
       modes = {
         hermetic = { };
+        ro-full = { };
         ro-host = {
           network = true;
         };
@@ -139,7 +140,10 @@ rec {
           ];
           audioSocket = true;
           usbDevices = true;
-          passEnvironment = [ "SSH_AUTH_SOCK" ];
+          passEnvironment = [
+            "SSH_AUTH_SOCK"
+            "TERMINFO_DIRS"
+          ];
           extraEnvironment.FIXED_VALUE = "declared $value";
         };
         scoped-ro-cwd = {
@@ -175,7 +179,11 @@ rec {
           unsharePid = false;
           dieWithParent = false;
           network = true;
-          passEnvironment = [ "BW_SESSION" ];
+          passEnvironment = [
+            "BW_SESSION"
+            "TERMINFO_DIRS"
+          ];
+          extraEnvironment.TERMINFO_DIRS = "/tmp/terminfo";
         };
       };
       wrappers =
@@ -200,6 +208,15 @@ rec {
           "${wrapper}/bin/${opts.name or "sandbox-probe"}"
         ) modes;
       profile = pkgs.writeText "sandbox-probe.profile" "quiet\n";
+      toolFixture =
+        opts:
+        import ./tool-sandbox.nix { pkgs = recordedPkgs; } (
+          {
+            package = fixture;
+            passEnvironment = [ "TERMINFO_DIRS" ];
+          }
+          // opts
+        );
       firejail =
         privateEtc:
         import ./firejail.nix { inherit pkgs; } {
@@ -217,6 +234,8 @@ rec {
       contract = pkgs.writeText "sandbox-contract.json" (
         builtins.toJSON {
           inherit fixture profile storeFile;
+          terminfo = import ./terminfo.nix { inherit pkgs; };
+          bat = pkgs.lib.getExe laptop.config.home-manager.users.${userName}.programs.bat.package;
           sandboxSource = ../scripts/devtools/sandbox.py;
           runtime = pkgs.hello;
           bwrap = "${pkgs.bubblewrap}/bin/bwrap";
@@ -252,8 +271,7 @@ rec {
               wrangler = fixture;
             };
           };
-          tool = import ./tool-sandbox.nix { pkgs = recordedPkgs; } {
-            package = fixture;
+          tool = toolFixture {
             extraWritablePaths = [ "$HOME/Downloads" ];
             roPaths = [ "$HOME/input" ];
             maskedRelPaths = [ "private" ];
@@ -261,6 +279,9 @@ rec {
             roCwdMarkers = [ "probe.toml" ];
             forwardSshAgent = true;
           };
+          toolWithTerminfo = pkgs.lib.getExe (toolFixture {
+            extraEnvironment.TERMINFO_DIRS = "$CACHE/terminfo";
+          });
         }
       );
     in
