@@ -190,7 +190,7 @@ let
       state_root="''${XDG_STATE_HOME:-$HOME/.local/state}/devcontainers"
       codex_dir="$HOME/.codex"
       gemini_dir="$HOME/.gemini"
-      paseo_dir="$HOME/.paseo"
+      paseo_dir="$HOME/.paseo/per-repo/$repo_name"
       opencode_config_dir="''${XDG_CONFIG_HOME:-$HOME/.config}/opencode"
       opencode_data_dir="''${XDG_DATA_HOME:-$HOME/.local/share}/opencode"
       opencode_state_dir="''${XDG_STATE_HOME:-$HOME/.local/state}/opencode"
