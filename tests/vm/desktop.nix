@@ -599,8 +599,8 @@ in
         machine.succeed(r"uname -r | grep -E '^${swayKernelPrefix}\.' && modprobe vboxdrv && test -c /dev/vboxdrv")
         now = int(machine.succeed("date +%s"))
         saved_fetch = {"lastAttempt": datetime.fromtimestamp(now, timezone.utc).isoformat(), "result": "unchanged"}
-        machine.succeed("install -d -o desktop -g users /home/desktop/Pictures/wallpaper /home/desktop/.local/state/site-wallpaper")
-        machine.succeed("install -o desktop -g users ${wallpaperImages}/personal.png /home/desktop/Pictures/wallpaper/personal.png")
+        machine.succeed("install -d -o desktop -g desktop /home/desktop/Pictures/wallpaper /home/desktop/.local/state/site-wallpaper")
+        machine.succeed("install -o desktop -g desktop ${wallpaperImages}/personal.png /home/desktop/Pictures/wallpaper/personal.png")
         machine.succeed("runuser -u desktop -- sh -c " + shlex.quote(
             "printf '%s' /home/desktop/Pictures/wallpaper/personal.png > ~/.local/state/site-wallpaper/current; "
             "printf '%s' " + shlex.quote(json.dumps(saved_fetch)) + " > ~/.local/state/site-wallpaper/fetch.json"

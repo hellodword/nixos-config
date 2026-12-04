@@ -1,6 +1,6 @@
 # laptop2
 
-这台机器使用 laptop profile，个人用户为 `ubuntu`，UID 为 `1000`。系统与 Home Manager 的 `stateVersion` 均为 `22.11`，系统时区为 `America/New_York`。
+这台机器使用 laptop profile，个人用户为 `ubuntu`（UID 与主组 GID 均为 `1000`）。系统与 Home Manager 的 `stateVersion` 均为 `22.11`，系统时区为 `America/New_York`。
 
 - 磁盘、LUKS2、Btrfs 子卷与随机加密 swap 见 [disko.nix](disko.nix) 和 [硬件配置](hardware-configuration.nix)；持久根为 `/persist`，Secure Boot 由 [secureboot.nix](secureboot.nix) 通过 Lanzaboote 管理 `/persist/etc/secureboot`。
 - `/` 为 `16 GiB` tmpfs；`/tmp` 上限为内存的 `80%`。日常空间排查与临时目录持久化见 [本机配置](../../docs/local-state.md#tmpfs-占用与临时持久化)。

@@ -23,8 +23,10 @@ in
       }
     ];
     users.mutableUsers = false;
+    users.groups.${userName}.gid = lib.mkDefault config.users.users.${userName}.uid;
     users.users.${userName} = {
       isNormalUser = true;
+      group = userName;
       extraGroups = [ "wheel" ];
     };
     sops = {

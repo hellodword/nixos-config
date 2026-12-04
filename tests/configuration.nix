@@ -47,6 +47,7 @@ let
     };
     laptop2 = {
       config = inputs.self.nixosConfigurations.laptop2.config;
+      userName = "ubuntu";
       expected.storage = {
         root = "/persist";
         backupSource = "/persist";
@@ -79,6 +80,8 @@ let
     name: spec:
     let
       config = spec.config or (laptop.extendModules { modules = [ (spec.module or { }) ]; }).config;
+      primaryUserName = spec.userName or userName;
+      primaryUser = config.users.users.${primaryUserName};
       inherit (config.site.network) policyReadOnlyPaths;
       actual = {
         dns = config.systemd.services ? site-dns;
@@ -115,6 +118,13 @@ let
       actual == expected
     ) "${name}: expected ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
     assert lib.assertMsg ownershipValid "${name}: persistence refers to an unknown user or group";
+    assert lib.assertMsg (
+      config.site.core.enable
+      -> (
+        primaryUser.group == primaryUserName
+        && (primaryUser.uid != null -> config.users.groups.${primaryUserName}.gid == primaryUser.uid)
+      )
+    ) "${name}: the primary group for ${primaryUserName} must match its name and configured UID";
     assert lib.assertMsg (
       config.site.desktop.enable -> builtins.elem pkgs.kdePackages.kwallet-pam config.systemd.packages
     ) "${name}: the desktop session requires plasma-kwallet-pam.service";

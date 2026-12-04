@@ -33,6 +33,7 @@ in
   services.thermald.enable = true;
 
   users.users.${userName}.uid = 1000;
+  users.groups.${userName}.gid = 1000;
   home-manager.users.${userName}.home.stateVersion = "22.11";
   networking.hostName = "laptop2";
   time.timeZone = "America/New_York";

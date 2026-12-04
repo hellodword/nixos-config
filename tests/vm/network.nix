@@ -1567,7 +1567,7 @@ in
                     code += f"s.bind(({source!r},19081)); s.sendto(b'excluded-port-reuse',({destination!r},18081)); "
                     code += f"assert s.recv(100).decode()=={source!r}"
                     command = "python3 -c " + shlex.quote(code)
-                    client.succeed("mullvad-exclude setpriv --reuid=desktop --regid=users --init-groups " + command)
+                    client.succeed("mullvad-exclude setpriv --reuid=desktop --regid=desktop --init-groups " + command)
                     user(command, True)
             # These requests overlap the watcher during reconnection. Readiness is
             # established by actual dual-stack egress below, not a systemd job race.
@@ -1632,7 +1632,7 @@ in
         client.succeed("printf '%s' " + shlex.quote(json.dumps(provider)) + " > /run/provider.json; network-policy apply")
         for interface in ("foo", "bar"):
             client.wait_until_succeeds(
-              "mullvad-exclude setpriv --reuid=desktop --regid=users --init-groups curl --noproxy '*' --interface "
+              "mullvad-exclude setpriv --reuid=desktop --regid=desktop --init-groups curl --noproxy '*' --interface "
               + interface + " --max-time 5 -fsS http://192.0.2.30:18080/interface | grep -Fx 192.168.1.20", timeout=60)
         healthy()
         dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
