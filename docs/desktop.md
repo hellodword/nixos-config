@@ -188,13 +188,15 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 `nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
 
-`devc` 以当前目录名加随机后缀作为容器名和主机名启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--dry-run`，不补全镜像与位置参数）。`devc` 根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`。`~/.codex`、`~/.gemini`、`~/.paseo` 及 `opencode` 的配置/数据/状态目录映射至默认路径。
+`devc` 以当前目录名加随机后缀作为容器名和主机名启动交互式 `ghcr.io/hellodword/devcontainers-dev:latest` `bash` 会话（透传附加 `docker run` 选项，Bash 补全复用 `docker run` 的选项与参数值补全并合并 `--add-dir`、`--android`、`--ios`、`--dry-run`，不补全镜像与位置参数）。`devc` 根据宿主 NixOS 配置显式注入网桥可达的 `DEVCONTAINER_LOCAL_CACHE_ADDR`（`oranc`）与 `DEVCONTAINER_HOST_STORE_CACHE_ADDR`（`harmonia`），对选定本地镜像执行单次 `docker image inspect` 固定精确 `.Id` 并经 [cache_layout.py](../scripts/containers/cache_layout.py) 解析 `devcontainers.nix.cache-layout` Label 挂载 `~/.local/state/devcontainers/cache/<id>`，以 `--pull=never` 运行该 `.Id`。`~/.codex`、`~/.gemini`、`~/.paseo` 及 `opencode` 的配置/数据/状态目录映射至默认路径。
 
 重复传入 `--add-dir <名称|路径>[:ro]` 可将 `~/dev/workspace/<名称>` 或指定宿主目录挂载至容器 `/workspaces/<目录名>`。附加目录默认可读写，带 `:ro` 后缀时整仓只读。主工作区和可写附加目录中已有的 `.devcontainer` 均以 `:ro` 挂载。补全器提示 `~/dev/workspace/` 下未挂载的同级仓库名与本地目录，进入容器后可按需向 `agy` / `codex` 显式传入 `--add-dir`。
 
 `~/dev/workspace/agents-misc` 必须包含 `AGENTS.md` 和 `.agents`。主工作区和每个 `--add-dir` 附加目录采用相同的规则检查。`agents-misc` 自身直接使用仓库内的规则，读写权限随仓库的挂载模式而定。对其他工作区，`devc` 逐项检查规则路径，只接受缺失的路径或类型匹配的空占位项（`AGENTS.md` 为空普通文件，`.agents` 为空目录），遇到冲突即报错退出。可写工作区以 `:ro` 挂载两项共享规则。只读附加目录仅在已有对应空占位项时挂载该项规则。
 
 传入 `--android` 时启用 USB 调试设备直通（`--device-cgroup-rule='c 189:* rmw'` 与 `/dev/bus/usb`）并只读挂载 `~/.android/adbkey(.pub)`（首次缺失且宿主装有 `adb` 时自动初始化密钥对）。`devc --dry-run` 输出完整 `docker run` 命令而不启动容器。
+
+`devc --ios` 将宿主的 `/run/usbmuxd` socket 挂入容器。笔记本默认运行 `usbmuxd`，iPhone 信任这台电脑后，配对记录持久保存在宿主的 `/var/lib/lockdown`。`devc --ios --android` 可同时连接两类设备，在容器内分别用 `idevice_id -l` 和 `adb devices` 查看。开启 iPhone USB 个人热点时，可用宿主的 `sudo network-policy status` 查看当前物理出口。
 
 `docker-port-forward` 提供前台临时端口转发（重复传入 `--forward <容器> <宿主端点> <容器端点>`，端点支持 `<端口>` 或 `<IPv4>:<端口>`，宿主缺省 `0.0.0.0:<端口>`、容器缺省 `127.0.0.1:<端口>`，提供运行中容器名补全）：目标容器含 `socat` 时直接经 `docker exec -i` 转发，无 `socat` 时按目标容器懒启动并复用单个与父进程 `stdin` 生命周期绑定的 `docker run --rm -i` `alpine/socat` 辅助容器，按 `Ctrl+C` 退出即自动回收。
 

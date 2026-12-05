@@ -71,6 +71,7 @@ let
       has_tz_arg=0
       add_dirs=()
       docker_args=()
+      ios_args=()
       while (($# > 0)); do
         case "$1" in
           --dry-run)
@@ -79,6 +80,10 @@ let
             ;;
           --android)
             enable_android=1
+            shift
+            ;;
+          --ios)
+            ios_args=(--mount "type=bind,src=/run/usbmuxd,dst=/run/usbmuxd,readonly")
             shift
             ;;
           --add-dir=*)
@@ -406,6 +411,7 @@ let
         -v "$opencode_state_dir:/home/vscode/.local/state/opencode"
         "''${cache_mounts[@]}"
         "''${android_args[@]}"
+        "''${ios_args[@]}"
         -w "/workspaces/$repo_name"
         "''${tz_env_args[@]}"
         "''${cache_env_args[@]}"
@@ -468,7 +474,7 @@ let
 
           words=("''${words[@]:0:$cword+1}")
 
-          local prev_args=() has_android=0 has_dry_run=0 completing_add_dir=0 i
+          local prev_args=() has_android=0 has_ios=0 has_dry_run=0 completing_add_dir=0 i
           local -A seen_peers=()
           local cur_repo=""
           cur_repo="$(basename "$(pwd -P 2>/dev/null || printf '/')" 2>/dev/null || true)"
@@ -484,6 +490,7 @@ let
           for ((i = 1; i < cword; i++)); do
             case "''${words[i]}" in
               --android) has_android=1 ;;
+              --ios) has_ios=1 ;;
               --dry-run) has_dry_run=1 ;;
               --add-dir=*)
                 _devc_record_peer "''${words[i]#--add-dir=}"
@@ -505,7 +512,7 @@ let
             suppress_files=1
           fi
 
-          if [[ "$cur" == --android=* || "$cur" == --dry-run=* ]]; then
+          if [[ "$cur" == --android=* || "$cur" == --ios=* || "$cur" == --dry-run=* ]]; then
             ((suppress_files)) && { compopt +o default 2>/dev/null || true; }
             return
           fi
@@ -608,6 +615,7 @@ let
               local extra=() extra_str
               [[ --add-dir == "$cur"* ]] && extra+=($'--add-dir\tMount additional workspace directory under /workspaces/<name>[:ro]')
               ((has_android == 0)) && [[ --android == "$cur"* ]] && extra+=($'--android\tEnable USB debugging and read-only adbkey mounts')
+              ((has_ios == 0)) && [[ --ios == "$cur"* ]] && extra+=($'--ios\tConnect to iOS devices through the host usbmuxd socket')
               ((has_dry_run == 0)) && [[ --dry-run == "$cur"* ]] && extra+=($'--dry-run\tPrint docker run command without starting container')
               if ((''${#extra[@]} > 0)); then
                 if [[ -n "$out" && "$out" != *"$nl" ]]; then

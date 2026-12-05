@@ -35,6 +35,11 @@
     "ext4"
   ];
   hardware.graphics.enable = lib.mkDefault true;
+  services.usbmuxd.enable = lib.mkDefault true;
+  # usbmuxd sets the socket mode itself. Keep newly written pairing records private.
+  systemd.services.usbmuxd = lib.mkIf config.services.usbmuxd.enable {
+    serviceConfig.UMask = "0077";
+  };
   services.tailscale = {
     enable = lib.mkDefault true;
     useRoutingFeatures = lib.mkDefault "both";

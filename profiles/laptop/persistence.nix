@@ -23,6 +23,11 @@ in
     group = "sing-box";
   };
   users.groups.sing-box = { };
+  users.users.usbmux = {
+    isSystemUser = true;
+    inherit (config.services.usbmuxd) group;
+  };
+  users.groups.usbmux = { };
   users.users.${userName}.homeMode = "0700";
   systemd.tmpfiles.rules = map (
     file:
@@ -75,6 +80,11 @@ in
       }
       "/var/lib/sddm"
       "/var/lib/docker"
+      {
+        directory = "/var/lib/lockdown";
+        inherit (config.services.usbmuxd) user group;
+        mode = "2775";
+      }
       {
         directory = "/etc/NetworkManager/system-connections";
         mode = "0700";
