@@ -445,6 +445,7 @@ class InventoryProtocol(unittest.TestCase):
             tun_network = ipaddress.ip_interface(tun["address"][0]).network
             excluded = {ipaddress.ip_network(prefix) for prefix in tun["route_exclude_address"]}
             for network in excluded:
+                self.assertFalse(network.is_loopback, f"Android VpnService cannot exclude loopback route {network}")
                 self.assertFalse(network.overlaps(tun_network), f"{network} overlaps {tun_network}")
             self.assertEqual([node for node in mobile["outbounds"] if node["tag"] in tags], decoded)
             self.assertFalse(any(
@@ -507,8 +508,11 @@ class InventoryProtocol(unittest.TestCase):
                 settings = configparser.ConfigParser(interpolation=None)
                 settings.read_string(config.partition("\n[Proxy")[0])
                 general = settings["General"]
-                self.assertEqual(excluded, set(ipaddress.collapse_addresses(
+                shadowrocket_routes = (
                     ipaddress.ip_network(prefix.strip()) for prefix in general["tun-excluded-routes"].split(",")
+                )
+                self.assertEqual(excluded, set(ipaddress.collapse_addresses(
+                    net for net in shadowrocket_routes if not net.is_loopback
                 )))
                 for setting, group, protocol, default_port, fragment in (
                     ("direct-dns-server", "direct", "https", 443, ""),
