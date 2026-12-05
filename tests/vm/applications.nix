@@ -421,10 +421,24 @@ in
             machine.send_chars("kitty", delay=key_delay)
             power_menu["ready"](machine, visible, "drun", typed="kitty", unique=True)
             machine.send_key("ret", delay=key_delay)
-        focused = "swaymsg -t get_tree | jq -e " + shlex.quote('first(.. | objects | select(.focused? == true) | (.app_id // .window_properties.class // "") | ascii_downcase | select(. == "kitty"))')
-        machine.wait_until_succeeds(machine.session_query(focused), timeout=60)
+        capture = [
+            "printf ready > ~/application-workspace/terminal-ready",
+            "IFS= read -r -n 2 value",
+            "printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt",
+        ]
+        user(machine, "printf '%s\\n' " + shlex.join(capture) + " > /tmp/kitty-capture")
+        focused_kitty = (
+            'first(.. | objects | select(.focused? == true) | '
+            'select(((.app_id // .window_properties.class // "") | ascii_downcase) == "kitty") | .pid)'
+        )
+        machine.wait_until_succeeds(machine.session_query(
+            "kitty_pid=$(swaymsg -t get_tree | jq -e " + shlex.quote(focused_kitty) + ") && "
+            'shell_pid=$(ps --ppid "$kitty_pid" -o pid=,tpgid=,state=,comm= | '
+            "awk '$1 == $2 && $3 == \"S\" && $4 == \"bash\" {print $1}') && "
+            'test -n "$shell_pid" && ! pgrep -P "$shell_pid"'
+        ), timeout=60)
         machine.screenshot(machine.name + "-kitty-prompt")
-        input_actions(machine, [{"text": "printf ready > ~/application-workspace/terminal-ready; IFS= read -r -n 2 value; printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt\n"}], "kitty")
+        input_actions(machine, [{"text": "sh /tmp/kitty-capture\n"}], "kitty")
         machine.wait_until_succeeds("test -f /home/desktop/application-workspace/terminal-ready", timeout=30)
         def terminal_received(stage):
             status, text = machine.execute("cat /home/desktop/application-workspace/terminal.txt", timeout=10)
