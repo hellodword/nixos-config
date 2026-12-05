@@ -236,8 +236,15 @@ let
                     ${release} = builtins.derivation {
                       name = "${system.name}";
                       system = "x86_64-linux";
-                      builder = builtins.storePath "${pkgs.coreutils}" + "/bin/ln";
-                      args = [ "-s" (builtins.storePath "${system}") (builtins.placeholder "out") ];
+                      builder = builtins.storePath "${pkgs.runtimeShell}";
+                      # The explicit exit keeps the shell's log descriptors open while ln exits.
+                      args = [
+                        "-c"
+                        "\"$1\" -s -- \"$2\" \"$out\"; exit $?"
+                        "ln"
+                        (builtins.storePath "${pkgs.coreutils}" + "/bin/ln")
+                        (builtins.storePath "${system}")
+                      ];
                     };
                   ''
                 )
