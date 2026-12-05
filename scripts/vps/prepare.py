@@ -53,7 +53,7 @@ def generate(vps, directory):
             folder = "" if mode == "hy2" else mode
             for name, value in {
                 "linux.json": provider,
-                "sing-box.json": mobile(provider, f"{subscription_id}/{mode}"),
+                "sing-box.json": mobile(provider, subscription_id),
                 "shadowrocket.txt": shadowrocket_nodes(provider),
                 "shadowrocket.conf": shadowrocket(provider),
                 "shadowrocket-config.conf": shadowrocket(provider, title),

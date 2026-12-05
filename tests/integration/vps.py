@@ -4,6 +4,9 @@ import base64
 import configparser
 import contextlib
 import copy
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -29,7 +32,7 @@ import dns.query
 
 from tests.support import ROOT, load_script
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port
-from tests.fixtures.network_fixture import http_server, socks_server, socks_http, proxy_process
+from tests.fixtures.network_fixture import http_server, socks_server, socks_http, proxy_process, serve
 
 model = load_script("vps/model.py")
 clients = load_script("vps/clients.py")
@@ -181,6 +184,17 @@ class InventoryProtocol(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
             root = Path(temp)
             key, cert = certificate(root)
+            published = root / "published"
+            published.mkdir()
+            binary = published / "race.srs"
+            source = root / "race.json"
+            source.write_text(json.dumps({"version": 3, "rules": [{"domain_suffix": ["race.test"]}]}))
+            subprocess.run([CLIENT_SING_BOX, "rule-set", "compile", str(source), "-o", str(binary)], check=True)
+            rule_server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=published))
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(cert, key)
+            rule_server.socket = tls.wrap_socket(rule_server.socket, server_side=True)
+            stack.enter_context(serve(rule_server))
             origin = stack.enter_context(http_server())
             resolvers, upstreams = [], []
             for branch, upstream in enumerate(clients.DNS_UPSTREAMS["direct"]):
@@ -201,17 +215,23 @@ class InventoryProtocol(unittest.TestCase):
                 "exits": {"fixture": {"paths": ["fixture-path"]}},
                 "groups": {name: {"exits": ["fixture"], "default": "fixture"} for name in ("proxy", "hideme")},
             }
-            catalog = {"rule_sets": {}, "final": "hideme", "rules": [
-                {"scope": "domain", "domain": "priority.race.test", "action": "route", "outbound": "proxy"},
-                {"scope": "domain", "domain": "blocked.race.test", "action": "reject"},
-                {"scope": "domain", "type": "logical", "mode": "or",
-                 "rules": [{"domain_suffix": "race.test"}, {"domain": "direct.test"}],
-                 "action": "route", "outbound": "direct"},
-            ]}
+            catalog = {
+                "rule_set_defaults": clients.purposes.CATALOG["rule_set_defaults"],
+                "rule_sets": {"race": {"url": f"https://resolver.test:{rule_server.server_port}/race.srs"}},
+                "final": "hideme",
+                "rules": [
+                    {"scope": "domain", "domain": "priority.race.test", "action": "route", "outbound": "proxy"},
+                    {"scope": "domain", "domain": "blocked.race.test", "action": "reject"},
+                    {"scope": "domain", "type": "logical", "mode": "or",
+                     "rules": [{"rule_set": ["race"]}, {"domain": "direct.test"}],
+                     "action": "route", "outbound": "direct"},
+                ],
+            }
             sing_box_policy = clients.purposes.sing_box
             with patch.dict(clients.DNS_UPSTREAMS, direct=upstreams), patch.object(
                     clients.purposes, "sing_box", side_effect=lambda groups: sing_box_policy(groups, catalog)):
                 config = clients.mobile(provider)
+            config["http_clients"][0]["tls"] = {"enabled": True, "certificate_path": str(cert)}
             dns_port, socks_port = free_port(), free_port()
             config["inbounds"] = [
                 {"type": "direct", "tag": "dns-test", "listen": "127.0.0.1", "listen_port": dns_port},
@@ -255,6 +275,11 @@ class InventoryProtocol(unittest.TestCase):
 
             with (root / "sing-box.log").open("w") as log, proxy_process(CLIENT_SING_BOX, root, log, socks_port):
                 try:
+                    bootstrap_resolvers = [i for i, resolver in enumerate(resolvers)
+                                           if any(call["name"] == "resolver.test." for call in resolver.calls)]
+                    self.assertEqual(bootstrap_resolvers, [0])
+                    # Client traffic must use the rule set downloaded during startup.
+                    binary.unlink()
                     for winner in range(len(resolvers)):
                         name = f"winner-{winner}.race.test"
                         reply = race(name, lambda name=name: query(name), winner, cached=True)
@@ -406,6 +431,21 @@ class InventoryProtocol(unittest.TestCase):
             self.assertEqual({node["type"] for node in decoded}, {"hysteria2" if mode == "hy2" else "trojan"})
             self.assertEqual(decoded, provider["outbounds"])
             mobile = json.loads((directory / "sing-box.json").read_text())
+            cache = mobile["experimental"]["cache_file"]
+            self.assertTrue(cache["enabled"])
+            self.assertEqual(cache["cache_id"], "primary")
+            self.assertEqual(mobile["http_clients"], [{"tag": "rule-set"}])
+            self.assertEqual(mobile["route"]["default_domain_resolver"], "dns-direct-0")
+            for rule_set in mobile["route"]["rule_set"]:
+                self.assertEqual(rule_set["http_client"], "rule-set", rule_set["tag"])
+            tun = mobile["inbounds"][0]
+            self.assertEqual(tun["type"], "tun")
+            self.assertEqual(tun["address"], ["198.18.0.1/30"])
+            self.assertEqual(tun["exclude_package"], ["org.kde.kdeconnect_tp"])
+            tun_network = ipaddress.ip_interface(tun["address"][0]).network
+            excluded = {ipaddress.ip_network(prefix) for prefix in tun["route_exclude_address"]}
+            for network in excluded:
+                self.assertFalse(network.overlaps(tun_network), f"{network} overlaps {tun_network}")
             self.assertEqual([node for node in mobile["outbounds"] if node["tag"] in tags], decoded)
             self.assertFalse(any(
                 rule.get("action") == "resolve" and (
@@ -467,6 +507,9 @@ class InventoryProtocol(unittest.TestCase):
                 settings = configparser.ConfigParser(interpolation=None)
                 settings.read_string(config.partition("\n[Proxy")[0])
                 general = settings["General"]
+                self.assertEqual(excluded, set(ipaddress.collapse_addresses(
+                    ipaddress.ip_network(prefix.strip()) for prefix in general["tun-excluded-routes"].split(",")
+                )))
                 for setting, group, protocol, default_port, fragment in (
                     ("direct-dns-server", "direct", "https", 443, ""),
                     ("dns-server", "proxy", "https", 443, "proxy"),

@@ -11,7 +11,7 @@ sing-box-geoip = "https://cdn.jsdelivr.net/gh/lyc8503/sing-box-rules@rule-set-ge
 type = "remote"
 format = "binary"
 update_interval = "24h"
-http_client.detour = "proxy"
+http_client = "rule-set"
 
 # PCDN 在国内直连及业务用途之前拒绝。
 [[rules]]
