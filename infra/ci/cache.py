@@ -4,10 +4,13 @@
 import base64
 import fcntl
 from functools import cache
+import hashlib
+import heapq
 import json
 import netrc
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -23,11 +26,11 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 try:
-    from .build import valid_paths
-    from .report import load_manifest, record
+    from .build import link_job_outputs, valid_paths
+    from .report import has_manifest, load_manifest, record
 except ImportError:
-    from build import valid_paths
-    from report import load_manifest, record
+    from build import link_job_outputs, valid_paths
+    from report import has_manifest, load_manifest, record
 
 
 UPLOAD_PARALLEL = 4
@@ -764,15 +767,362 @@ def configure_client(state, *, publish=False):
     return active_subs
 
 
+def _collect_uncovered_vm_input_paths(uncovered_vm_drvs):
+    if not uncovered_vm_drvs:
+        return []
+    vm_nodes = json.loads(output(["nix", "derivation", "show", *uncovered_vm_drvs]))["derivations"]
+    candidates = set()
+    parent_drv_paths = set()
+    for node in vm_nodes.values():
+        inputs_obj = node.get("inputs") or {}
+        for src_name in inputs_obj.get("srcs") or []:
+            candidates.add(src_name if src_name.startswith("/") else f"/nix/store/{src_name}")
+        for parent_drv in (inputs_obj.get("drvs") or {}).keys():
+            parent_drv_paths.add(
+                parent_drv if parent_drv.startswith("/") else f"/nix/store/{parent_drv}"
+            )
+    if parent_drv_paths:
+        parent_nodes = json.loads(
+            output(["nix", "derivation", "show", *sorted(parent_drv_paths)])
+        )["derivations"]
+        for node in parent_nodes.values():
+            for out_val in (node.get("outputs") or {}).values():
+                if path_suffix := out_val.get("path"):
+                    candidates.add(
+                        path_suffix if path_suffix.startswith("/") else f"/nix/store/{path_suffix}"
+                    )
+    return sorted(candidates)
+
+
+def _manifest_export_outputs(manifest):
+    export_targets = manifest.get("exportTargets")
+    if export_targets is not None:
+        raw = [
+            out
+            for item in export_targets
+            for out in (item.get("outputs") or [])
+        ]
+    else:
+        export_names = set(manifest.get("exportJobs") or [])
+        raw = [
+            out
+            for group in manifest.get("groups", [])
+            for entry in group.get("entries", [])
+            if entry.get("name") in export_names
+            for out in (entry.get("outputs") or [])
+        ]
+    return sorted(set(raw))
+
+
+def _topological_sort_delta_paths(delta_set, infos):
+    dependents = {path: [] for path in delta_set}
+    in_degree = {}
+    for path in sorted(delta_set):
+        deps = sorted((set(infos[path].get("references") or ()) & delta_set) - {path})
+        in_degree[path] = len(deps)
+        for dep in deps:
+            dependents[dep].append(path)
+
+    ready = [path for path, deg in sorted(in_degree.items()) if deg == 0]
+    heapq.heapify(ready)
+    ordered = []
+    while ready:
+        current = heapq.heappop(ready)
+        ordered.append(current)
+        for child in sorted(dependents[current]):
+            in_degree[child] -= 1
+            if in_degree[child] == 0:
+                heapq.heappush(ready, child)
+
+    if len(ordered) < len(delta_set):
+        ordered.extend(sorted(delta_set - set(ordered)))
+    return ordered
+
+
+def export_delta(state, dest, *, include_groups=None, include_exports=False):
+    """Export only excluded, unsigned, or unpublished runtime closure paths via nix-store --export | zstd."""
+    state = Path(state).resolve()
+    dest = Path(dest).resolve()
+    manifest = load_manifest(state)
+    groups = manifest.get("groups", [])
+    vm_groups_by_name = {group["name"]: group for group in groups if group.get("vm") is not None}
+
+    if include_groups is None and not include_exports:
+        selected_vm_names = list(vm_groups_by_name.keys())
+        want_exports = True
+    else:
+        selected_vm_names = list(dict.fromkeys(include_groups or []))
+        want_exports = bool(include_exports)
+
+    unknown_groups = [name for name in selected_vm_names if name not in vm_groups_by_name]
+    if unknown_groups:
+        available = ", ".join(sorted(vm_groups_by_name)) or "(none)"
+        raise RuntimeError(
+            f"Unknown VM group(s) in export-delta: {', '.join(unknown_groups)}; "
+            f"available VM groups: {available}"
+        )
+
+    vm_seed_candidates = []
+    if selected_vm_names:
+        target_vm_drvs = {
+            entry["drv"]
+            for name in selected_vm_names
+            for entry in vm_groups_by_name[name].get("entries", [])
+        }
+        target_vm_names = {
+            entry["name"]
+            for name in selected_vm_names
+            for entry in vm_groups_by_name[name].get("entries", [])
+        }
+        covered_vm_drvs = set()
+        for group in groups:
+            if group.get("vm") is not None:
+                continue
+            for entry in group.get("entries", []):
+                prep = entry.get("prepares")
+                if not prep:
+                    continue
+                if prep.get("drv") in target_vm_drvs or prep.get("name") in target_vm_names:
+                    vm_seed_candidates.extend(entry.get("outputs") or [])
+                    if prep.get("drv"):
+                        covered_vm_drvs.add(prep["drv"])
+        uncovered = sorted(target_vm_drvs - covered_vm_drvs)
+        if uncovered:
+            vm_seed_candidates.extend(_collect_uncovered_vm_input_paths(uncovered))
+
+    seed_paths = set(valid_paths(sorted(set(vm_seed_candidates))))
+
+    if want_exports:
+        unique_exports = _manifest_export_outputs(manifest)
+        missing_exports = sorted(set(unique_exports) - valid_paths(unique_exports))
+        if missing_exports:
+            raise RuntimeError(
+                f"Declared exportJobs outputs are not realized in /nix/store: {missing_exports}"
+            )
+        seed_paths.update(unique_exports)
+
+    if seed_paths:
+        closure_paths = sorted(
+            set(output(["nix", "path-info", "--recursive", *sorted(seed_paths)]).splitlines())
+        )
+        infos = path_info(closure_paths)
+    else:
+        infos = {}
+
+    cache_cfg = manifest.get("cache") or {}
+    trusted_keys = parse_trusted_public_keys(cache_cfg.get("trustedPublicKeys") or [])
+    published_file = state / "published-paths.json"
+    published = (
+        set(json.loads(published_file.read_text(encoding="utf-8")))
+        if published_file.exists()
+        else set()
+    )
+
+    delta_set = set()
+    for store_path in sorted(infos):
+        if store_path in published:
+            continue
+        sig_state, _signer = classify_path_info_signature(store_path, infos[store_path], trusted_keys)
+        if sig_state == "VALID":
+            continue
+        delta_set.add(store_path)
+
+    topo_delta_paths = _topological_sort_delta_paths(delta_set, infos)
+    prerequisite_paths = sorted({
+        ref
+        for path in topo_delta_paths
+        for ref in (infos[path].get("references") or ())
+        if ref not in delta_set
+    })
+
+    store_dir = dest / "store"
+    if store_dir.exists():
+        shutil.rmtree(store_dir)
+    manifest_file = dest / "delta-manifest.json"
+    manifest_file.unlink(missing_ok=True)
+    dest.mkdir(parents=True, exist_ok=True)
+
+    files = {}
+    if topo_delta_paths:
+        store_dir.mkdir(parents=True, exist_ok=True)
+        archive_path = store_dir / "delta.nar.zst"
+        exporter = subprocess.Popen(
+            ["nix-store", "--export", *topo_delta_paths],
+            stdout=subprocess.PIPE,
+        )
+        try:
+            compressor = subprocess.Popen(
+                ["zstd", "-q", "-3", "-o", str(archive_path)],
+                stdin=exporter.stdout,
+            )
+        except BaseException:
+            if exporter.stdout is not None:
+                exporter.stdout.close()
+            exporter.kill()
+            exporter.wait()
+            raise
+        if exporter.stdout is not None:
+            exporter.stdout.close()
+        comp_rc = compressor.wait()
+        exp_rc = exporter.wait()
+        if exp_rc != 0:
+            raise RuntimeError(f"nix-store --export failed with exit status {exp_rc}")
+        if comp_rc != 0:
+            raise RuntimeError(f"zstd compression failed with exit status {comp_rc}")
+
+        for item in sorted(store_dir.rglob("*")):
+            if item.is_symlink():
+                raise RuntimeError(f"Unexpected symlink in exported delta store: {item}")
+            if item.is_file():
+                rel = item.relative_to(store_dir).as_posix()
+                files[rel] = hashlib.sha256(item.read_bytes()).hexdigest()
+
+    payload = {
+        "paths": topo_delta_paths,
+        "prerequisitePaths": prerequisite_paths,
+        "files": files,
+    }
+    atomic_json(manifest_file, payload)
+    print(
+        f"Exported delta manifest to {manifest_file} "
+        f"({len(topo_delta_paths)} store paths, {len(prerequisite_paths)} prerequisites, {len(files)} files)",
+        flush=True,
+    )
+    return payload
+
+
+def import_delta(src, *, state=None):
+    """Verify SHA-256 integrity, substitute prerequisites, stream-import delta NARs, and link exportJobs."""
+    src = Path(src).resolve()
+    manifest_file = src / "delta-manifest.json"
+    if not manifest_file.exists():
+        raise RuntimeError(f"Delta manifest not found: {manifest_file}")
+    payload = json.loads(manifest_file.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise RuntimeError("Delta manifest must decode to a JSON object")
+
+    paths = payload.get("paths")
+    prerequisite_paths = payload.get("prerequisitePaths", [])
+    expected_files = payload.get("files")
+    if not isinstance(paths, list) or not all(
+        isinstance(p, str) and p.startswith("/nix/store/") for p in paths
+    ):
+        raise RuntimeError("Delta manifest 'paths' must be a list of /nix/store/... strings")
+    if not isinstance(prerequisite_paths, list) or not all(
+        isinstance(p, str) and p.startswith("/nix/store/") for p in prerequisite_paths
+    ):
+        raise RuntimeError("Delta manifest 'prerequisitePaths' must be a list of /nix/store/... strings")
+    if not isinstance(expected_files, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and len(v) == 64
+        for k, v in expected_files.items()
+    ):
+        raise RuntimeError("Delta manifest 'files' must map relative paths to 64-hex SHA-256 digests")
+    for rel_key in expected_files:
+        rel_parts = Path(rel_key).parts
+        if not rel_parts or Path(rel_key).is_absolute() or ".." in rel_parts:
+            raise RuntimeError(f"Invalid relative file path in delta manifest: {rel_key!r}")
+
+    store_dir = src / "store"
+    actual_files = {}
+    if store_dir.is_symlink():
+        raise RuntimeError(f"Unexpected symlink for delta store directory: {store_dir}")
+    if store_dir.exists():
+        for entry in sorted(store_dir.rglob("*")):
+            if entry.is_symlink():
+                raise RuntimeError(f"Unexpected symlink in delta store: {entry}")
+            if entry.is_file():
+                actual_files[entry.relative_to(store_dir).as_posix()] = entry
+
+    missing = sorted(set(expected_files) - set(actual_files))
+    if missing:
+        raise RuntimeError(f"Missing files in delta store {store_dir}: {missing}")
+    unexpected = sorted(set(actual_files) - set(expected_files))
+    if unexpected:
+        raise RuntimeError(f"Unexpected files in delta store {store_dir}: {unexpected}")
+
+    for rel, expected_sha in sorted(expected_files.items()):
+        actual_sha = hashlib.sha256(actual_files[rel].read_bytes()).hexdigest()
+        if actual_sha != expected_sha.lower():
+            raise RuntimeError(
+                f"SHA-256 checksum mismatch for delta file '{rel}': "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
+
+    if paths:
+        if "delta.nar.zst" not in actual_files:
+            raise RuntimeError("Delta manifest lists paths to import, but delta.nar.zst is missing")
+        missing_prereqs = sorted(set(prerequisite_paths) - valid_paths(prerequisite_paths))
+        if missing_prereqs:
+            subprocess.run(
+                ["nix", "build", "--no-link", "--max-jobs", "0", *missing_prereqs],
+                check=True,
+            )
+        archive_path = actual_files["delta.nar.zst"]
+        decomp = subprocess.Popen(
+            ["zstd", "-d", "-c", str(archive_path)],
+            stdout=subprocess.PIPE,
+        )
+        try:
+            importer = subprocess.Popen(
+                ["nix-store", "--import"],
+                stdin=decomp.stdout,
+                stdout=subprocess.DEVNULL,
+            )
+        except BaseException:
+            if decomp.stdout is not None:
+                decomp.stdout.close()
+            decomp.kill()
+            decomp.wait()
+            raise
+        if decomp.stdout is not None:
+            decomp.stdout.close()
+        import_rc = importer.wait()
+        decomp_rc = decomp.wait()
+        if decomp_rc != 0:
+            raise RuntimeError(f"zstd decompression failed with exit status {decomp_rc}")
+        if import_rc != 0:
+            raise RuntimeError(f"nix-store --import failed with exit status {import_rc}")
+        missing_imported = sorted(set(paths) - valid_paths(paths))
+        if missing_imported:
+            raise RuntimeError(f"Delta archive failed to realize declared paths: {missing_imported}")
+
+    if state is not None:
+        state_path = Path(state).resolve()
+        if has_manifest(state_path):
+            manifest = load_manifest(state_path)
+            export_outputs = _manifest_export_outputs(manifest)
+            missing_exports = sorted(set(export_outputs) - valid_paths(export_outputs))
+            if missing_exports:
+                subprocess.run(
+                    ["nix", "build", "--no-link", "--max-jobs", "0", *missing_exports],
+                    check=True,
+                )
+            link_job_outputs(state_path, manifest)
+
+    print(f"Imported {len(paths)} verified delta store paths from {src}", flush=True)
+    return payload
+
+
 def run_cache_command(
     *,
     operation,
-    state,
+    state=None,
     phase="publication",
     finish=False,
     no_ssl=False,
     publish=False,
+    dest=None,
+    src=None,
+    include_groups=None,
+    include_exports=False,
 ):
+    if operation == "import-delta":
+        if src is None:
+            raise ValueError("cache import-delta requires src")
+        return import_delta(src, state=state)
+
+    if state is None:
+        raise ValueError(f"cache {operation} requires state")
     state = Path(state).resolve()
     if operation == "configure-client":
         configure_client(state, publish=publish)
@@ -799,5 +1149,14 @@ def run_cache_command(
         checkpoint(state, phase, finish=finish)
     elif operation == "stop":
         stop_publisher(state)
+    elif operation == "export-delta":
+        if dest is None:
+            raise ValueError("cache export-delta requires dest")
+        return export_delta(
+            state,
+            dest,
+            include_groups=include_groups,
+            include_exports=include_exports,
+        )
     else:
         raise ValueError(f"Unsupported cache operation: {operation}")

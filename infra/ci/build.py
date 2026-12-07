@@ -14,9 +14,9 @@ import time
 import uuid
 
 try:
-    from .report import load_manifest, record, utc_now, verify_results
+    from .report import load_manifest, read_records, record, utc_now, verify_results
 except ImportError:
-    from report import load_manifest, record, utc_now, verify_results
+    from report import load_manifest, read_records, record, utc_now, verify_results
 
 
 # Nix internal-json activity types (src/libutil/include/nix/util/logging.hh).
@@ -36,18 +36,14 @@ def valid_paths(paths):
     return set(paths) - set(result.stdout.splitlines())
 
 
-def resolve_prepared_entries(entries):
-    """Partition entries into active build entries and bypassed entries whose prepared targets are cached."""
-    prepared_candidates = [entry for entry in entries if entry.get("prepares")]
-    if not prepared_candidates:
-        return list(entries), {}, 0.0
-
+def probe_available_outputs(target_outputs):
+    """Return (available_paths_set, elapsed_seconds) across local store and configured substituters."""
+    unique_outputs = sorted(set(target_outputs))
+    if not unique_outputs:
+        return set(), 0.0
     check_start = time.monotonic()
-    target_outputs = [
-        path for entry in prepared_candidates for path in entry["prepares"]["outputs"]
-    ]
-    already_valid = valid_paths(target_outputs)
-    pending_outputs = sorted(set(target_outputs) - already_valid)
+    already_valid = valid_paths(unique_outputs)
+    pending_outputs = sorted(set(unique_outputs) - already_valid)
     fetchable = set()
     if pending_outputs:
         probe = subprocess.run(
@@ -65,15 +61,25 @@ def resolve_prepared_entries(entries):
                     in_fetch_block = "will be fetched" in stripped
                 elif in_fetch_block and stripped.startswith("/nix/store/"):
                     fetchable.add(stripped)
+    return already_valid | fetchable, time.monotonic() - check_start
 
-    available = already_valid | fetchable
+
+def resolve_prepared_entries(entries):
+    """Partition entries into active build entries and bypassed entries whose prepared targets are cached."""
+    prepared_candidates = [entry for entry in entries if entry.get("prepares")]
+    if not prepared_candidates:
+        return list(entries), {}, 0.0
+
+    target_outputs = [
+        path for entry in prepared_candidates for path in entry["prepares"]["outputs"]
+    ]
+    available, elapsed = probe_available_outputs(target_outputs)
     cached_drvs = {
         entry["prepares"]["drv"]
         for entry in prepared_candidates
         if set(entry["prepares"]["outputs"]) <= available
     }
 
-    elapsed = time.monotonic() - check_start
     active = []
     bypassed = {}
     for entry in entries:
@@ -83,6 +89,160 @@ def resolve_prepared_entries(entries):
         else:
             active.append(entry)
     return active, bypassed, elapsed
+
+
+def plan_vms(*, state, pass_name="candidate", output_json=None):
+    """Classify VM groups into cached (verified signature + NAR) vs uncached for dynamic matrices."""
+    state = Path(state).resolve()
+    manifest = load_manifest(state)
+    all_groups = manifest.get("groups", [])
+    vm_groups = [group for group in all_groups if group.get("vm") is not None]
+    all_vm_outputs = [
+        out
+        for group in vm_groups
+        for entry in group.get("entries", [])
+        for out in (entry.get("outputs") or [])
+    ]
+    available, dry_elapsed = probe_available_outputs(all_vm_outputs)
+    already_valid = valid_paths(all_vm_outputs)
+
+    uncached_groups = []
+    cached_groups = []
+    uncached_vm_drvs = set()
+    uncached_vm_names = set()
+
+    for group in vm_groups:
+        group_name = group["name"]
+        entries = group.get("entries", [])
+        group_outputs = [
+            out
+            for entry in entries
+            for out in (entry.get("outputs") or [])
+        ]
+        can_substitute = (
+            bool(entries)
+            and all(bool(entry.get("outputs")) for entry in entries)
+            and set(group_outputs) <= available
+        )
+        restore_seconds = dry_elapsed
+        is_cached = False
+        if can_substitute:
+            pending_group_outputs = sorted(set(group_outputs) - already_valid)
+            if pending_group_outputs:
+                sub_start = time.monotonic()
+                sub_res = subprocess.run(
+                    ["nix", "build", "--no-link", "--max-jobs", "0", *pending_group_outputs],
+                    capture_output=True,
+                    text=True,
+                )
+                restore_seconds = time.monotonic() - sub_start
+                if sub_res.returncode == 0 and set(group_outputs) <= valid_paths(group_outputs):
+                    already_valid.update(group_outputs)
+                    is_cached = True
+            elif set(group_outputs) <= valid_paths(group_outputs):
+                is_cached = True
+
+        if is_cached:
+            cached_groups.append(group_name)
+            started = utc_now()
+            context = {"pass": pass_name, "phase": group_name, "attempt": uuid.uuid4().hex}
+            record(state, {**context, "kind": "build-start", "started": started, "log": ""})
+            try:
+                collect_vm_evidence(
+                    [{**entry, "vm": True} for entry in entries],
+                    state,
+                    context,
+                )
+            except Exception as error:
+                record(state, {**context, "kind": "evidence-error", "error": str(error)})
+            for entry in entries:
+                record(
+                    state,
+                    {
+                        **context,
+                        "kind": "target",
+                        **entry,
+                        "vm": True,
+                        "source": "cache restored",
+                        "success": True,
+                        "buildSeconds": None,
+                        "restoreSeconds": restore_seconds,
+                    },
+                )
+            record(
+                state,
+                {
+                    **context,
+                    "kind": "build",
+                    "started": started,
+                    "seconds": restore_seconds,
+                    "returncode": 0,
+                    "command": ["nix-ci", "plan-vms"],
+                    "log": "",
+                },
+            )
+            link_job_outputs(state, manifest)
+        else:
+            uncached_groups.append(group_name)
+            for entry in entries:
+                if entry.get("drv"):
+                    uncached_vm_drvs.add(entry["drv"])
+                if entry.get("name"):
+                    uncached_vm_names.add(entry["name"])
+
+    # If a non-VM group already ran (e.g. `run-groups --mode non-vm`) and bypassed a `prepares` driver
+    # because `--dry-run` saw an untrusted/corrupted narinfo that `--max-jobs 0` just rejected,
+    # realize those uncached drivers now so `export-delta` and Stage 2 have them ready.
+    if uncached_groups:
+        existing_events = read_records(state / "timings.jsonl")
+        executed_non_vm_phases = {
+            event.get("phase")
+            for event in existing_events
+            if event.get("pass") == pass_name and event.get("kind") == "build"
+        }
+        for non_vm_group in all_groups:
+            if non_vm_group.get("vm") is not None or non_vm_group["name"] not in executed_non_vm_phases:
+                continue
+            group_entries = non_vm_group.get("entries", [])
+            needs_driver_build = False
+            adjusted_entries = []
+            for entry in group_entries:
+                prep = entry.get("prepares")
+                if prep and (
+                    prep.get("drv") in uncached_vm_drvs or prep.get("name") in uncached_vm_names
+                ):
+                    outputs = entry.get("outputs") or []
+                    if not outputs or not (set(outputs) <= valid_paths(outputs)):
+                        needs_driver_build = True
+                        stripped = {k: v for k, v in entry.items() if k != "prepares"}
+                        adjusted_entries.append(stripped)
+                        continue
+                adjusted_entries.append(entry)
+            if needs_driver_build:
+                run_build(
+                    adjusted_entries,
+                    state=state,
+                    phase=non_vm_group["name"],
+                    pass_name=pass_name,
+                    jobs=non_vm_group.get("maxJobs"),
+                    kvm=bool(non_vm_group.get("kvm", False)),
+                )
+                link_job_outputs(state, manifest)
+
+    payload = {
+        "uncachedGroups": uncached_groups,
+        "cachedGroups": cached_groups,
+    }
+    if output_json is not None:
+        out_path = Path(output_json)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if gh_output := os.environ.get("GITHUB_OUTPUT"):
+        with Path(gh_output).open("a", encoding="utf-8") as stream:
+            stream.write(f"vm-groups={json.dumps(uncached_groups)}\n")
+            stream.write(f"has-vms={'true' if uncached_groups else 'false'}\n")
+    print(json.dumps(payload), flush=True)
+    return payload
 
 
 def collect_vm_evidence(entries, state, context):
@@ -460,8 +620,11 @@ def run_all_groups(
     publish=False,
     build_tmp=None,
     github_actions=False,
+    mode="all",
 ):
-    """Execute all manifest groups in order, expose /ci/jobs symlinks, verify targets, and drain cache."""
+    """Execute manifest groups (all or non-vm), expose /ci/jobs symlinks, verify targets, and drain cache."""
+    if mode not in ("all", "non-vm"):
+        raise ValueError(f"Unsupported run-groups mode: {mode!r}")
     state = Path(state).resolve()
     manifest = load_manifest(state)
     cache_mode = (manifest.get("cache") or {}).get("mode") or "none"
@@ -472,6 +635,23 @@ def run_all_groups(
             from .cache import checkpoint as checkpoint_fn
         except ImportError:
             from cache import checkpoint as checkpoint_fn
+
+    if mode == "non-vm":
+        non_vm_groups = [group for group in manifest.get("groups", []) if group.get("vm") is None]
+        for group in non_vm_groups:
+            build_group(
+                state=state,
+                group_name=group["name"],
+                pass_name=pass_name,
+                github_actions=github_actions,
+            )
+            link_job_outputs(state, manifest)
+        link_job_outputs(state, manifest)
+        if any(group.get("entries") for group in non_vm_groups):
+            verify_results(state, pass_name, include_vms=False)
+        if incremental_publish:
+            checkpoint_fn(state, "publish-dependencies", finish=True)
+        return
 
     checkpointed_deps = False
     for group in manifest.get("groups", []):

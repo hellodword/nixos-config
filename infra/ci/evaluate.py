@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Evaluate independent CI jobs via nix-eval-jobs and assemble manifest.json."""
+"""Evaluate outputs.lib.ci contracts via pure flake installables, explain policies, and verify scopes."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -11,11 +11,12 @@ import signal
 import subprocess
 import tempfile
 import time
+import urllib.parse
 
 try:
-    from .report import record, utc_now
+    from .report import record, render, utc_now, verify_results
 except ImportError:
-    from report import record, utc_now
+    from report import record, render, utc_now, verify_results
 
 SANITIZED_NIXPKGS_VARS = (
     "NIXPKGS_ALLOW_BROKEN",
@@ -27,7 +28,7 @@ SANITIZED_NIXPKGS_VARS = (
 
 @contextmanager
 def sanitized_nixpkgs_env(base_env=None):
-    """Isolate --impure flake/manifest evaluation from ambient host nixpkgs user settings."""
+    """Isolate flake evaluation from ambient host nixpkgs user settings."""
     with tempfile.TemporaryDirectory(prefix="nix-ci-nixpkgs-cfg-") as cfg_dir:
         empty_cfg = Path(cfg_dir) / "config.nix"
         empty_cfg.write_text("{}\n", encoding="utf-8")
@@ -46,25 +47,234 @@ def default_system():
     }.get(platform.machine(), "x86_64-linux")
 
 
-def nix_string_literal(value):
-    return json.dumps(value, ensure_ascii=False).replace("${", r"\${")
-
-
-def manifest_expression(project_dir, manifest_rel, select_obj, system):
+def flake_ref_for(project_dir):
     resolved = Path(project_dir).resolve()
-    scheme = "git+file://" if (resolved / ".git").exists() else "path:"
-    project_str = nix_string_literal(str(resolved))
-    scheme_str = nix_string_literal(scheme)
-    manifest_str = nix_string_literal(str(manifest_rel))
-    select_str = nix_string_literal(json.dumps(select_obj, ensure_ascii=False))
-    system_str = nix_string_literal(system)
-    return (
-        f"(import ({project_str} + \"/\" + {manifest_str}) {{"
-        f" flake = builtins.getFlake ({scheme_str} + {project_str});"
-        f" system = {system_str};"
-        f" select = builtins.fromJSON {select_str};"
-        f" }})."
+    if (resolved / ".git").exists():
+        return f"git+file://{resolved}"
+    if (resolved / "flake.nix").is_file():
+        tracked = subprocess.run(
+            ["git", "-C", str(resolved), "ls-files", "--error-unmatch", "flake.nix"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if tracked.returncode == 0:
+            top = subprocess.run(
+                ["git", "-C", str(resolved), "rev-parse", "--show-toplevel"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+            )
+            if top.returncode == 0 and top.stdout.strip():
+                toplevel = Path(top.stdout.strip()).resolve()
+                if toplevel == resolved:
+                    return f"git+file://{toplevel}"
+                rel_subpath = resolved.relative_to(toplevel).as_posix()
+                quoted = urllib.parse.quote(rel_subpath, safe="/")
+                return f"git+file://{toplevel}?dir={quoted}"
+    return f"path:{resolved}"
+
+
+def normalize_override_inputs(override_inputs=None):
+    normalized = []
+    for pair in override_inputs or ():
+        if len(pair) != 2 or not pair[0] or not pair[1]:
+            raise ValueError(f"Invalid --override-input pair: {pair!r}")
+        normalized.append((str(pair[0]), str(pair[1])))
+    return normalized
+
+
+def nix_lock_and_override_flags(override_inputs=None, *, for_eval_jobs=False):
+    overrides = normalize_override_inputs(override_inputs)
+    flags = []
+    if not for_eval_jobs:
+        flags.append("--no-write-lock-file" if overrides else "--no-update-lock-file")
+    for input_name, target_ref in overrides:
+        flags.extend(["--override-input", input_name, target_ref])
+    return flags
+
+
+def eval_flake_json(project_dir, attribute, *, override_inputs=None, apply_expr=None, eval_env=None):
+    project_dir = Path(project_dir).resolve()
+    flake_ref = flake_ref_for(project_dir)
+    installable = f"{flake_ref}#{attribute}"
+    command = [
+        "nix",
+        "eval",
+        "--json",
+        *nix_lock_and_override_flags(override_inputs),
+        installable,
+    ]
+    if apply_expr:
+        command.extend(["--apply", apply_expr])
+
+    env_ctx = nullcontext(eval_env) if eval_env is not None else sanitized_nixpkgs_env()
+    with env_ctx as active_env:
+        result = subprocess.run(
+            command,
+            cwd=project_dir,
+            env=active_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    if result.returncode != 0:
+        detail = (result.stderr or "").strip()
+        raise RuntimeError(f"Failed to evaluate {installable} (exit {result.returncode}):\n{detail}")
+    return json.loads(result.stdout)
+
+
+def load_ci_metadata(project_dir, *, override_inputs=None, eval_env=None):
+    metadata = eval_flake_json(
+        project_dir,
+        "lib.ci.metadata",
+        override_inputs=override_inputs,
+        eval_env=eval_env,
     )
+    schema_version = metadata.get("schemaVersion")
+    if schema_version != 1:
+        raise RuntimeError(f"Unsupported lib.ci.schemaVersion: {schema_version!r}")
+    return metadata
+
+
+def resolve_scope(metadata, scope=None):
+    scopes = metadata.get("scopes") or {}
+    available = sorted(scopes.keys())
+    if not available:
+        raise RuntimeError("lib.ci defines no scopes")
+    selected = scope or metadata.get("defaultScope")
+    if not selected or selected not in scopes:
+        raise RuntimeError(f"Unknown CI scope '{selected}'; available scopes: {', '.join(available)}")
+    return selected
+
+
+def format_explain(metadata, *, project_dir=None):
+    lines = []
+    header = "Nix CI Contract Overview (lib.ci schema v1)"
+    if project_dir is not None:
+        header += f" — {Path(project_dir).resolve()}"
+    lines.append(header)
+    lines.append("=" * len(header))
+
+    default_scope = metadata.get("defaultScope")
+    scopes = metadata.get("scopes") or {}
+    lines.append("")
+    lines.append(f"Scopes (default: {default_scope}):")
+    for scope_name in sorted(scopes):
+        scope = scopes[scope_name]
+        marker = " [default]" if scope_name == default_scope else ""
+        lines.append(f"  - {scope_name}{marker} ({scope.get('system', 'x86_64-linux')})")
+        if desc := scope.get("description"):
+            lines.append(f"      Description: {desc}")
+        build_groups = scope.get("buildGroups") or []
+        lines.append(f"      Build groups: {', '.join(build_groups) if build_groups else 'none'}")
+        vm_groups = scope.get("vmGroups") or []
+        vm_checks = scope.get("vmGroupChecks") or {}
+        if vm_groups:
+            rendered_vms = []
+            for vm_group in vm_groups:
+                checks = vm_checks.get(vm_group) or []
+                if checks and checks != [vm_group]:
+                    rendered_vms.append(f"{vm_group} [{', '.join(checks)}]")
+                else:
+                    rendered_vms.append(vm_group)
+            lines.append(f"      VM groups: {', '.join(rendered_vms)}")
+        else:
+            lines.append("      VM groups: none")
+        exports = scope.get("exportJobs") or []
+        lines.append(f"      Exported jobs: {', '.join(exports) if exports else 'none'}")
+        cache = scope.get("cache")
+        if cache:
+            lines.append(
+                f"      Cache target: {cache.get('registry', 'ghcr.io')}/{cache['repository']} "
+                f"({cache['publicKey']})"
+            )
+            subs = cache.get("readSubstituters") or []
+            lines.append(f"      Substituters: {', '.join(subs) if subs else 'none'}")
+        else:
+            lines.append("      Cache target: disabled")
+
+    update = metadata.get("update") or {}
+    lanes_list = update.get("lanesList") or []
+    lines.append("")
+    lines.append("Update Lanes (in execution order):")
+    if not lanes_list:
+        lines.append("  (none — all direct inputs are classified as manual)")
+    else:
+        for index, lane in enumerate(lanes_list, start=1):
+            lines.append(f"  {index}. {lane['name']} (verification scope: {lane['scope']})")
+            if desc := lane.get("description"):
+                lines.append(f"      Description: {desc}")
+            lines.append("      Update commands:")
+            for target in lane.get("targets") or []:
+                flake_rel = target.get("flake") or "."
+                inputs = list(target.get("inputs") or [])
+                cmd = ["nix", "flake", "update", "--refresh", *inputs]
+                if flake_rel != ".":
+                    cmd.extend(["--flake", flake_rel])
+                lines.append(f"        $ {' '.join(cmd)}")
+            lockfiles = lane.get("allowedLockfiles") or []
+            lines.append(f"      Lockfiles touched: {', '.join(lockfiles)}")
+            ignore_only = lane.get("ignoreOnlyInputs") or []
+            lines.append(
+                f"      ignoreOnlyInputs: {', '.join(ignore_only) if ignore_only else 'none'}"
+            )
+            lines.append(f"      Commit title: {lane['commitTitle']}")
+            lines.append(f"      Branch prefix: {lane['branchPrefix']}")
+
+    lines.append("")
+    lines.append("Followed Inputs (updated automatically with target):")
+    followed = list(update.get("followedInputs") or [])
+    sub_followed = update.get("subflakeFollowedInputs") or {}
+    any_followed = False
+    for item in followed:
+        any_followed = True
+        lines.append(f"  - {item['name']} -> {item['follows']}")
+    for sub_key in sorted(sub_followed):
+        for item in sub_followed[sub_key] or []:
+            any_followed = True
+            lines.append(f"  - {sub_key}: {item['name']} -> {item['follows']}")
+    if not any_followed:
+        lines.append("  (none)")
+
+    lines.append("")
+    lines.append("Manual Inputs (excluded from automated lanes):")
+    manual_root = list(update.get("manualInputs") or [])
+    sub_manual = update.get("subflakeManualInputs") or {}
+    lines.append(f"  - root (.): {', '.join(manual_root) if manual_root else 'none'}")
+    for sub_key in sorted(sub_manual):
+        entries = sub_manual[sub_key] or []
+        lines.append(f"  - {sub_key}: {', '.join(entries) if entries else 'none'}")
+
+    lines.append("")
+    lines.append("Update Decision Rules:")
+    lines.append(
+        "  - Ignored (no candidate commit, exit 0, changed=false): "
+        "no tracked files changed, or only ignoreOnlyInputs snapshot revisions "
+        "(rev / narHash / lastModified / revCount) changed in flake.lock."
+    )
+    lines.append(
+        "  - Error (non-zero exit): "
+        "modified/untracked files outside allowedLockfiles; flake check, manifest eval, lint, "
+        "build group, VM suite, or cache drain failure; or remote target branch advanced past "
+        "candidate base during verification."
+    )
+    lines.append(
+        "  - Commit & Merge (changed=true, merged=true): "
+        "substantive lockfile updates create a candidate commit, pass full target scope verification, "
+        "open a pull request from <branchPrefix>-<run>-<attempt>, and atomically fast-forward the "
+        "target default branch (force=false)."
+    )
+    return "\n".join(lines) + "\n"
+
+
+def explain_project(*, project_dir, override_inputs=None, as_json=False):
+    project_dir = Path(project_dir).resolve()
+    metadata = load_ci_metadata(project_dir, override_inputs=override_inputs)
+    if as_json:
+        print(json.dumps(metadata, indent=2))
+    else:
+        print(format_explain(metadata, project_dir=project_dir), end="")
+    return metadata
 
 
 def progress(state, started, completed, total):
@@ -182,35 +392,44 @@ def evaluate_jobs(command, expected, state, cwd=None, env=None):
     return results
 
 
-def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None, state, system=None):
+def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
-    select_obj = select_obj or {}
-    system = system or default_system()
+    overrides = normalize_override_inputs(override_inputs)
+    flake_ref = flake_ref_for(project_dir)
     state.mkdir(parents=True, exist_ok=True)
     destination = state / "manifest.json"
     destination.unlink(missing_ok=True)
-
-    expr = manifest_expression(project_dir, manifest_rel, select_obj, system)
-    eval_flags = ["--no-update-lock-file", "--impure"]
-
-    def query(attribute, eval_env, *, wrapper=None, optional=False):
-        target = expr + attribute + (" or null" if optional else "")
-        full_expr = f"{wrapper} ({target})" if wrapper else target
-        return json.loads(
-            subprocess.check_output(
-                ["nix", "eval", "--json", *eval_flags, "--expr", full_expr],
-                cwd=project_dir,
-                env=eval_env,
-            )
-        )
 
     started, start = utc_now(), time.monotonic()
     status = 1
     try:
         with sanitized_nixpkgs_env() as eval_env:
-            job_names = set(query("jobs", eval_env, wrapper="builtins.attrNames"))
-            raw_groups = query("groups", eval_env)
+            metadata = load_ci_metadata(
+                project_dir,
+                override_inputs=overrides,
+                eval_env=eval_env,
+            )
+            selected_scope = resolve_scope(metadata, scope)
+            scope_meta = metadata["scopes"][selected_scope]
+            system = scope_meta.get("system") or default_system()
+            scope_attr = f"lib.ci.scopes.{selected_scope}"
+
+            job_names = set(
+                eval_flake_json(
+                    project_dir,
+                    f"{scope_attr}.jobs",
+                    override_inputs=overrides,
+                    apply_expr="builtins.attrNames",
+                    eval_env=eval_env,
+                )
+            )
+            raw_groups = eval_flake_json(
+                project_dir,
+                f"{scope_attr}.groups",
+                override_inputs=overrides,
+                eval_env=eval_env,
+            )
             results = evaluate_jobs(
                 [
                     "nix-eval-jobs",
@@ -218,17 +437,35 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                     "2",
                     "--max-memory-size",
                     "5120",
-                    "--impure",
-                    "--expr",
-                    expr + "jobs",
+                    *nix_lock_and_override_flags(overrides, for_eval_jobs=True),
+                    "--flake",
+                    f"{flake_ref}#{scope_attr}.jobs",
                 ],
                 job_names,
                 state,
                 cwd=project_dir,
                 env=eval_env,
             )
-            cache_config = query("cache", eval_env, optional=True)
-            update_config = query("update", eval_env, optional=True)
+            cache_config = eval_flake_json(
+                project_dir,
+                f"{scope_attr}.cache",
+                override_inputs=overrides,
+                eval_env=eval_env,
+            )
+
+        export_jobs = list(scope_meta.get("exportJobs") or [])
+        export_targets = []
+        for export_name in export_jobs:
+            if export_name not in results:
+                raise RuntimeError(
+                    f"Scope '{selected_scope}' exportJobs references unknown job '{export_name}'"
+                )
+            evaluated_export = results[export_name]
+            export_targets.append({
+                "name": export_name,
+                "drv": evaluated_export["drvPath"],
+                "outputs": list(evaluated_export["outputs"].values()),
+            })
 
         private_builds = []
         if cache_config is not None:
@@ -313,27 +550,36 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                 "entries": entries,
             })
 
-        roots = sorted({
-            entry["drv"]
-            for group in resolved_groups
-            for entry in group["entries"]
-        })
+        roots = sorted(
+            {
+                entry["drv"]
+                for group in resolved_groups
+                for entry in group["entries"]
+            }
+            | {item["drv"] for item in export_targets}
+        )
 
         manifest_payload = {
             "projectDir": str(project_dir),
-            "manifest": str(manifest_rel),
+            "flakeRef": flake_ref,
+            "overrideInputs": [[name, ref] for name, ref in overrides],
+            "scope": selected_scope,
             "system": system,
-            "select": select_obj,
+            "exportJobs": export_jobs,
+            "exportTargets": export_targets,
             "groups": resolved_groups,
             "roots": roots,
             "cache": cache_config,
-            "update": update_config,
+            "update": metadata.get("update"),
         }
         temporary = destination.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(manifest_payload, indent=2) + "\n")
         temporary.replace(destination)
         status = 0
-        print(f"Manifest written: {destination} ({len(results)} evaluated jobs)", flush=True)
+        print(
+            f"Manifest written: {destination} (scope '{selected_scope}', {len(results)} evaluated jobs)",
+            flush=True,
+        )
         return manifest_payload
     finally:
         record(
@@ -346,3 +592,134 @@ def evaluate_manifest(*, project_dir, manifest_rel="nix/ci.nix", select_obj=None
                 "returncode": status,
             },
         )
+
+
+def kvm_available():
+    kvm_path = Path("/dev/kvm")
+    return kvm_path.exists() and os.access(kvm_path, os.R_OK | os.W_OK)
+
+
+def require_kvm_access():
+    if not kvm_available():
+        raise RuntimeError(
+            "Local VM execution requires read/write access to /dev/kvm, which is unavailable; "
+            "enable KVM or pass --skip-vms to verify non-VM targets only."
+        )
+
+
+def verify_project(
+    *,
+    project_dir,
+    scope=None,
+    state=None,
+    override_inputs=None,
+    skip_vms=False,
+    jobs=None,
+):
+    """Run single-track local verification: flake check, manifest evaluation, build groups, and summary."""
+    try:
+        from .build import build_group, link_job_outputs, resolve_prepared_entries
+    except ImportError:
+        from build import build_group, link_job_outputs, resolve_prepared_entries
+
+    project_dir = Path(project_dir).resolve()
+    overrides = normalize_override_inputs(override_inputs)
+    flake_ref = flake_ref_for(project_dir)
+
+    state_ctx = (
+        nullcontext(Path(state).resolve())
+        if state is not None
+        else tempfile.TemporaryDirectory(prefix="nix-ci-verify-")
+    )
+    with state_ctx as raw_state:
+        state_dir = Path(raw_state).resolve()
+        state_dir.mkdir(parents=True, exist_ok=True)
+
+        check_started, check_start = utc_now(), time.monotonic()
+        check_rc = 1
+        try:
+            with sanitized_nixpkgs_env() as eval_env:
+                check_cmd = [
+                    "nix",
+                    "flake",
+                    "check",
+                    "--no-build",
+                    *nix_lock_and_override_flags(overrides),
+                    flake_ref,
+                ]
+                result = subprocess.run(check_cmd, cwd=project_dir, env=eval_env)
+                check_rc = result.returncode
+                if check_rc != 0:
+                    raise RuntimeError(f"nix flake check --no-build failed (exit {check_rc})")
+        finally:
+            record(
+                state_dir,
+                {
+                    "kind": "phase",
+                    "phase": "flake-check",
+                    "started": check_started,
+                    "seconds": time.monotonic() - check_start,
+                    "returncode": check_rc,
+                },
+            )
+
+        manifest = evaluate_manifest(
+            project_dir=project_dir,
+            state=state_dir,
+            scope=scope,
+            override_inputs=overrides,
+        )
+
+        groups = manifest.get("groups", [])
+        vm_groups = [group for group in groups if group.get("vm") is not None]
+        if not skip_vms and vm_groups:
+            require_kvm_access()
+
+        skipped_kvm_drivers = False
+        for group in groups:
+            is_vm = group.get("vm") is not None
+            if is_vm and skip_vms:
+                continue
+            entries = group.get("entries", [])
+            is_driver_only = bool(entries) and all(entry.get("prepares") for entry in entries)
+            if skip_vms and group.get("kvm") and is_driver_only and not kvm_available():
+                skipped_kvm_drivers = True
+                continue
+            if group.get("kvm"):
+                active_entries, _, _ = resolve_prepared_entries(entries)
+                if active_entries:
+                    require_kvm_access()
+            build_group(
+                state=state_dir,
+                group_name=group["name"],
+                jobs=jobs,
+            )
+            link_job_outputs(state_dir, manifest)
+
+        if skipped_kvm_drivers:
+            reduced = {
+                **manifest,
+                "groups": [
+                    g
+                    for g in groups
+                    if not (
+                        g.get("vm") is None
+                        and g.get("kvm")
+                        and g.get("entries")
+                        and all(e.get("prepares") for e in g["entries"])
+                    )
+                ],
+            }
+            temp_manifest = state_dir / "manifest.json"
+            original_text = temp_manifest.read_text(encoding="utf-8")
+            try:
+                temp_manifest.write_text(json.dumps(reduced, indent=2) + "\n", encoding="utf-8")
+                verify_results(state_dir, include_vms=False)
+            finally:
+                temp_manifest.write_text(original_text, encoding="utf-8")
+        else:
+            verify_results(state_dir, include_vms=not skip_vms)
+
+        summary = render(state_dir)
+        print(summary, end="", flush=True)
+        return manifest

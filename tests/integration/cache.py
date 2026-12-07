@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import socket
 import subprocess
 import sys
@@ -335,6 +336,14 @@ def _run_suite(args):
     )
     assert "https://cache.nixos.org" in production_caches["publicSettings"]["substituters"]
     assert production_caches["ciUri"].startswith("http://127.0.0.2:37515/")
+
+    local_fragment = run(["bash", str(ROOT / "scripts/nix-cache.sh"), "print"]).decode()
+    public_fragment = run(
+        ["bash", str(ROOT / "scripts/nix-cache.sh"), "print", "--public-only"]
+    ).decode()
+    assert "http://172.17.0.1:37515/ghcr.io/hellodword/nixos-config-cache" in local_fragment
+    assert "http://172.17.0.1:37515/" not in public_fragment
+    assert "https://cache.nixos.org" in public_fragment
 
     # Verify mkPolicy excludes outer wrappers around license-restricted, extraRestricted, and extraExcluded payloads.
     wrapper_policy = json.loads(
@@ -1236,11 +1245,11 @@ def _run_suite(args):
 
                 client = work / "client"
                 (client / "nix").mkdir(parents=True)
-                custom_cache_nix = client / "nix/cache-config.nix"
-                custom_cache_nix.write_text(
-                    f"""
+                shutil.copytree(ROOT / "infra/nix", client / "infra/nix")
+                shutil.copytree(ROOT / "infra/scripts", client / "infra/scripts")
+                custom_cache_expr = f"""
                     let
-                      cacheLib = import {json.dumps(str(ROOT / "infra/nix/cache.nix"))};
+                      cacheLib = import ./infra/nix/cache.nix;
                     in
                     cacheLib.mkCacheConfig {{
                       target = {{
@@ -1262,7 +1271,24 @@ def _run_suite(args):
                         trusted-public-keys = [ {json.dumps(upstream_public)} ];
                       }};
                     }}
-                    """
+                """
+                custom_cache_nix = client / "nix/cache-config.nix"
+                custom_cache_nix.write_text(
+                    custom_cache_expr.replace("./infra/nix/cache.nix", "../infra/nix/cache.nix")
+                )
+                (client / "flake.nix").write_text(
+                    "{\n"
+                    "  outputs = inputs@{ self }: {\n"
+                    "    lib.ci = (import ./infra/nix/ci.nix).mkProject {\n"
+                    "      flake = self;\n"
+                    "      inherit inputs;\n"
+                    "      lockFile = null;\n"
+                    f"      cacheConfig = ({custom_cache_expr});\n"
+                    "      scopes.default.build = {};\n"
+                    "      update.lanes = [];\n"
+                    "    };\n"
+                    "  };\n"
+                    "}\n"
                 )
                 config_home = work / "config"
                 nix_conf = config_home / "nix/nix.conf"
@@ -1280,8 +1306,8 @@ def _run_suite(args):
                         "bash",
                         str(ROOT / "infra/scripts/nix-cache.sh"),
                         "install",
-                        "--config-file",
-                        str(custom_cache_nix),
+                        "--project-dir",
+                        str(client),
                         "--fragment-name",
                         "nixos-config-cache.conf",
                     ])
@@ -1361,57 +1387,491 @@ def _run_suite(args):
                     assert priority_pub.published == {fixture["mediumRegular"]["path"]}
                     assert set(priority_pub.pending) == {fixture["tinyRegular"]["path"]}
 
+                nixpkgs_out = (
+                    run(
+                        [
+                            "nix",
+                            "eval",
+                            "--no-update-lock-file",
+                            "--impure",
+                            "--raw",
+                            "--expr",
+                            f'(builtins.getFlake ("git+file://" + toString ./. )).inputs.{args.nixpkgs_input}.outPath',
+                        ],
+                        cwd=ROOT,
+                    )
+                    .decode()
+                    .strip()
+                )
+
+                def init_ci_flake(target_dir, flake_body):
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copytree(ROOT / "infra/nix", target_dir / "infra/nix", dirs_exist_ok=True)
+                    shutil.copytree(ROOT / "infra/scripts", target_dir / "infra/scripts", dirs_exist_ok=True)
+                    (target_dir / "flake.nix").write_text(flake_body, encoding="utf-8")
+                    run(["nix", "flake", "lock"], cwd=target_dir)
+
                 run(["nix-store", "--delete", fixture["root"]["path"], fixture["driver"]["path"]])
                 prepares_project = work / "prepares-project"
-                (prepares_project / "nix").mkdir(parents=True, exist_ok=True)
-                (prepares_project / "flake.nix").write_text(
-                    "{\n"
-                    "  outputs = { self }: {\n"
-                    '    outPath = builtins.storePath "' + fixture["endPhaseItem"]["path"] + '";\n'
-                    "  };\n"
-                    "}\n"
+                init_ci_flake(
+                    prepares_project,
+                    f"""
+                    {{
+                      inputs.nixpkgs.url = {json.dumps("path:" + nixpkgs_out)};
+                      outputs = inputs@{{ self, nixpkgs }}:
+                        let
+                          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+                          ciLib = import ./infra/nix/ci.nix;
+                          cacheLib = import ./infra/nix/cache.nix;
+                          prefix = {json.dumps(work.name)};
+                          mkItem = suffix: content:
+                            pkgs.runCommand "${{prefix}}-${{suffix}}" {{}} ''
+                              printf '%s' ${{pkgs.lib.escapeShellArg content}} > $out
+                            '';
+                          child = mkItem "child" "synthetic project content";
+                          large = mkItem "large" (builtins.concatStringsSep "" (builtins.genList (_: "data") 2048));
+                          largePeer = mkItem "large-peer" (builtins.concatStringsSep "" (builtins.genList (_: "peer") 1536));
+                          publicLocal = mkItem "public-local" "known public file cache signature";
+                          sharedOci = mkItem "shared-oci" "secondary OCI upstream cache hit";
+                          forgedSigned = mkItem "forged-signed" "locally signed with forged and rotated keys";
+                          buildInput = builtins.toFile "${{prefix}}-build-input" "build input";
+                          runtimeInput = mkItem "runtime-input" "runtime input";
+                          referencedLocal = pkgs.writeText "${{prefix}}-referenced-local" "runtime-referenced local config";
+                          source = mkItem "source" "synthetic restricted content";
+                          restricted = pkgs.runCommand "${{prefix}}-restricted" {{}} "cp ${{source}} $out";
+                          bundle = pkgs.runCommand "${{prefix}}-bundle" {{}} "cp ${{restricted}} $out";
+                          deltaBundle = pkgs.runCommand "${{prefix}}-delta-bundle" {{}} ''
+                            printf '%s' "delta-bundle-refs:${{restricted}}:${{publicLocal}}" > $out
+                          '';
+                          driver = pkgs.runCommand "${{prefix}}-driver" {{}} ''
+                            test -s ${{child}}
+                            ${{pkgs.curl}}/bin/curl --fail --max-time 240 {json.dumps(gate_url)}
+                            printf ready > $out
+                          '';
+                          cachedVm = (pkgs.runCommand "${{prefix}}-result" {{}} ''
+                            test "$(cat ${{driver}})" = ready
+                            test "$(cat ${{buildInput}})" = 'build input'
+                            printf '%s' '${{child}}; ${{large}}; ${{largePeer}}; ${{publicLocal}}; ${{sharedOci}}; ${{forgedSigned}}; ${{runtimeInput}}; ${{referencedLocal}}; prepared: ${{bundle}}' > $out
+                          '') // {{ inherit driver; }};
+                          uncachedDriver = pkgs.runCommand "${{prefix}}-uncached-driver" {{}} ''
+                            printf '%s' "driver-refs:${{publicLocal}}:${{sharedOci}}:${{child}}:${{deltaBundle}}:${{restricted}}" > $out
+                          '';
+                          uncachedVm = (pkgs.runCommand "${{prefix}}-uncached-vm-suite" {{}} ''
+                            grep -q "driver-refs:" ${{uncachedDriver}}
+                            test -s ${{deltaBundle}}
+                            printf 'uncached-vm-pass' > $out
+                          '') // {{ driver = uncachedDriver; }};
+                          untrustedDriver = pkgs.runCommand "${{prefix}}-untrusted-driver" {{}} ''
+                            printf 'untrusted-driver-ready' > $out
+                          '';
+                          untrustedVm = (pkgs.runCommand "${{prefix}}-untrusted-vm-suite" {{}} ''
+                            test "$(cat ${{untrustedDriver}})" = 'untrusted-driver-ready'
+                            printf 'untrusted-vm-pass' > $out
+                          '') // {{ driver = untrustedDriver; }};
+                          exportArtifact = pkgs.runCommand "${{prefix}}-export-oci" {{}} ''
+                            printf '%s' "unsigned-oci-bundle-payload:${{sharedOci}}:${{child}}" > $out
+                          '';
+                          cacheConfig = cacheLib.mkCacheConfig {{
+                            target = {{
+                              registry = "127.0.0.1:{registry_port}";
+                              repository = "synthetic/cache-test";
+                              publicKey = {json.dumps(public)};
+                            }};
+                            extraRepositories = [
+                              {{
+                                registry = "127.0.0.1:{registry_port}";
+                                repository = "synthetic/shared-core";
+                                publicKey = {json.dumps(shared_public)};
+                              }}
+                            ];
+                            ciListenAddress = "127.0.0.1";
+                            port = {proxy_port};
+                            publicDefaults = {{
+                              substituters = [ {json.dumps(public_uri)} ];
+                              trusted-public-keys = [ {json.dumps(upstream_public)} ];
+                            }};
+                          }};
+                        in {{
+                          lib.ci = ciLib.mkProject {{
+                            flake = self;
+                            inherit inputs cacheConfig;
+                            scopes.default = {{
+                              buildName = "dependencies";
+                              build = {{
+                                inherit child;
+                                export-oci = exportArtifact;
+                              }};
+                              exportJobs = [ "export-oci" ];
+                              vmGroups = [
+                                {{
+                                  name = "vm-cached";
+                                  checks.cached-vm = cachedVm;
+                                }}
+                                {{
+                                  name = "vm-untrusted";
+                                  checks.untrusted-vm = untrustedVm;
+                                }}
+                                {{
+                                  name = "vm-uncached";
+                                  checks.uncached-vm = uncachedVm;
+                                }}
+                              ];
+                              cachePolicy = {{
+                                excludedPaths = [ (toString source) (toString restricted) ];
+                                excludedDerivations = [ restricted.drvPath ];
+                                bundles = [ bundle.drvPath deltaBundle.drvPath exportArtifact.drvPath ];
+                                privateBuilds = [];
+                              }};
+                            }};
+                            update = {{
+                              lanes = [];
+                              manualInputs = [ "nixpkgs" ];
+                            }};
+                          }};
+                        }};
+                    }}
+                    """,
                 )
-                (prepares_project / "nix/ci.nix").write_text(
-                    "{ flake, system ? \"x86_64-linux\", select ? {} }: {\n"
-                    "  jobs = {\n"
-                    "    cached-vm = import " + json.dumps(fixture["root"]["drv"]) + ";\n"
-                    "    cached-vm-driver = import " + json.dumps(fixture["driver"]["drv"]) + ";\n"
-                    "    uncached-vm = import " + json.dumps(fixture["uncachedTarget"]["drv"]) + ";\n"
-                    "    uncached-vm-driver = import " + json.dumps(fixture["tinyRegular"]["drv"]) + ";\n"
-                    "  };\n"
-                    "  groups = [\n"
-                    "    {\n"
-                    "      name = \"drivers\";\n"
-                    "      jobs = [\n"
-                    "        { job = \"cached-vm-driver\"; prepares = \"cached-vm\"; }\n"
-                    "        { job = \"uncached-vm-driver\"; prepares = \"uncached-vm\"; }\n"
-                    "      ];\n"
-                    "      required = true; vm = null; kvm = false; maxJobs = 1;\n"
-                    "    }\n"
-                    "    {\n"
-                    "      name = \"vms\";\n"
-                    "      jobs = [ \"cached-vm\" \"uncached-vm\" ];\n"
-                    "      required = true; vm = \"nixos\"; kvm = false; maxJobs = 1;\n"
-                    "    }\n"
-                    "  ];\n"
-                    "  cache = null;\n"
-                    "  update = null;\n"
-                    "}\n"
-                )
-                run(["nix-store", "--delete", fixture["tinyRegular"]["path"]])
                 prepares_state = work / "prepares-state"
-                evaluate.evaluate_manifest(project_dir=prepares_project, state=prepares_state)
+                prepares_manifest = evaluate.evaluate_manifest(
+                    project_dir=prepares_project,
+                    state=prepares_state,
+                )
+                assert prepares_manifest["scope"] == "default"
+                assert prepares_manifest["exportJobs"] == ["export-oci"]
+                export_oci_path = prepares_manifest["exportTargets"][0]["outputs"][0]
+                uncached_driver_path = next(
+                    e["outputs"][0]
+                    for g in prepares_manifest["groups"]
+                    if g["name"] == "dependencies"
+                    for e in g["entries"]
+                    if e["name"] == "uncached-vm-driver"
+                )
+                uncached_vm_path = next(
+                    e["outputs"][0]
+                    for g in prepares_manifest["groups"]
+                    if g["name"] == "vm-uncached"
+                    for e in g["entries"]
+                    if e["name"] == "uncached-vm"
+                )
+                untrusted_driver_path = next(
+                    e["outputs"][0]
+                    for g in prepares_manifest["groups"]
+                    if g["name"] == "dependencies"
+                    for e in g["entries"]
+                    if e["name"] == "untrusted-vm-driver"
+                )
+                untrusted_vm_entry = next(
+                    e
+                    for g in prepares_manifest["groups"]
+                    if g["name"] == "vm-untrusted"
+                    for e in g["entries"]
+                    if e["name"] == "untrusted-vm"
+                )
+                untrusted_vm_path = untrusted_vm_entry["outputs"][0]
+
+                # Upload untrusted-vm to target_uri signed ONLY with rotated_old_secret (NOT trusted!),
+                # then delete untrusted-vm and untrusted-vm-driver from /nix/store so `--dry-run` sees
+                # the narinfo while `plan_vms` rejects the untrusted signature and recovers the driver!
+                run(["nix", "build", "--no-link", untrusted_vm_entry["drv"] + "^*"])
+                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": rotated_old_secret.read_text().strip()}):
+                    run(
+                        [
+                            "oranc",
+                            "push",
+                            "--registry",
+                            f"127.0.0.1:{registry_port}",
+                            "--repository",
+                            "synthetic/cache-test",
+                            "--no-ssl",
+                            "--no-closure",
+                        ],
+                        input=(untrusted_vm_path + "\n").encode(),
+                    )
+                run(["nix-store", "--delete", untrusted_vm_path, untrusted_driver_path])
+
+                # 4c. Multi-runner Stage 1 (`run-groups --mode non-vm`) + `plan-vms` +
+                #     `export-delta` / `import-delta` (with SHA-256 tamper rejection) +
+                #     Stage 2 VM execution + `report merge-timings` + `report verify`.
+                stage1_state = work / "multi-runner-stage1"
+                evaluate.evaluate_manifest(project_dir=prepares_project, state=stage1_state)
+                with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
+                    # Record child as already published in Stage 1 so export-delta excludes it too.
+                    (stage1_state / "published-paths.json").write_text(
+                        json.dumps([fixture["child"]["path"], uncached_driver_path]) + "\n"
+                    )
+                    build.run_all_groups(state=stage1_state, mode="non-vm")
+                    # Both cached-vm's driver AND untrusted-vm's driver were bypassed by `--dry-run` initially:
+                    assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
+                    assert valid_paths([uncached_driver_path, export_oci_path]) == {
+                        uncached_driver_path,
+                        export_oci_path,
+                    }
+                    assert (stage1_state / "jobs/export-oci").resolve() == Path(export_oci_path).resolve()
+                    assert valid_paths([uncached_vm_path, untrusted_vm_path]) == set()
+
+                    plan_out = work / "plan-github-output"
+                    plan_json = work / "vm-plan.json"
+                    with patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}):
+                        vm_plan = build.plan_vms(state=stage1_state, output_json=plan_json)
+                    # `plan_vms` verifies signatures via `--max-jobs 0`:
+                    # - vm-cached succeeds signature check -> realized, jobs/cached-vm linked, cachedGroups!
+                    # - vm-untrusted FAILS signature check -> placed in uncachedGroups, AND its bypassed
+                    #   untrusted-vm-driver is automatically built so Stage 2 has it!
+                    assert vm_plan == {
+                        "uncachedGroups": ["vm-untrusted", "vm-uncached"],
+                        "cachedGroups": ["vm-cached"],
+                    }, vm_plan
+                    assert valid_paths([fixture["root"]["path"], untrusted_driver_path]) == {
+                        fixture["root"]["path"],
+                        untrusted_driver_path,
+                    }
+                    assert valid_paths([untrusted_vm_path]) == set()
+                    assert (stage1_state / "jobs/cached-vm").resolve() == Path(
+                        fixture["root"]["path"]
+                    ).resolve()
+                    assert json.loads(plan_json.read_text()) == vm_plan
+                    plan_kv = dict(line.split("=", 1) for line in plan_out.read_text().splitlines())
+                    assert json.loads(plan_kv["vm-groups"]) == ["vm-untrusted", "vm-uncached"]
+                    assert plan_kv["has-vms"] == "true"
+
+                    delta_bundle_path = next(
+                        p
+                        for p in run(["nix", "path-info", "--recursive", uncached_driver_path])
+                        .decode()
+                        .splitlines()
+                        if p.endswith("-delta-bundle")
+                    )
+
+                    # - publicLocal & sharedOci have valid trusted Ed25519 signatures -> EXCLUDED (prerequisitePaths)
+                    # - child & uncachedDriver are in published-paths.json -> EXCLUDED (child in prerequisitePaths)
+                    # - source is a build-time-only input (not in runtime closure) -> EXCLUDED
+                    # - restricted, deltaBundle, export-oci are runtime-needed unsigned/excluded paths -> INCLUDED!
+                    delta_dir = work / "delta-archive"
+                    delta_payload = cache.export_delta(
+                        stage1_state,
+                        delta_dir,
+                        include_groups=["vm-uncached"],
+                        include_exports=True,
+                    )
+                    expected_delta = sorted([
+                        fixture["restricted"]["path"],
+                        delta_bundle_path,
+                        export_oci_path,
+                    ])
+                    assert sorted(delta_payload["paths"]) == expected_delta, {
+                        "actual": delta_payload["paths"],
+                        "expected": expected_delta,
+                    }
+                    # Topological sort: `restricted` MUST appear before `deltaBundle` which references it!
+                    assert delta_payload["paths"].index(fixture["restricted"]["path"]) < delta_payload[
+                        "paths"
+                    ].index(delta_bundle_path), delta_payload["paths"]
+                    expected_prereqs = sorted([
+                        fixture["child"]["path"],
+                        fixture["publicLocal"]["path"],
+                        fixture["sharedOci"]["path"],
+                    ])
+                    assert delta_payload["prerequisitePaths"] == expected_prereqs, delta_payload
+                    assert list(delta_payload["files"]) == ["delta.nar.zst"], delta_payload["files"]
+
+                    # Decompress delta.nar.zst and verify cached prerequisite payloads are NOT embedded in the stream!
+                    decompressed_stream = run(["zstd", "-d", "-c", str(delta_dir / "store/delta.nar.zst")])
+                    assert b"known public file cache signature" not in decompressed_stream
+                    assert b"secondary OCI upstream cache hit" not in decompressed_stream
+
+                    for excluded_from_delta in (
+                        fixture["source"]["path"],
+                        fixture["publicLocal"]["path"],
+                        fixture["sharedOci"]["path"],
+                        fixture["child"]["path"],
+                        uncached_driver_path,
+                    ):
+                        assert excluded_from_delta not in delta_payload["paths"]
+
+                    # Tamper tests BEFORE clean import:
+                    # (a) Corrupt 1 byte in delta.nar.zst -> SHA-256 mismatch RuntimeError
+                    tampered_corrupt = work / "delta-tamper-corrupt"
+                    shutil.copytree(delta_dir, tampered_corrupt)
+                    first_rel = sorted(delta_payload["files"])[0]
+                    corrupt_target = tampered_corrupt / "store" / first_rel
+                    raw_bytes = bytearray(corrupt_target.read_bytes())
+                    raw_bytes[0] ^= 0xFF
+                    corrupt_target.write_bytes(bytes(raw_bytes))
+                    try:
+                        cache.import_delta(tampered_corrupt)
+                    except RuntimeError as err:
+                        assert "sha-256 checksum mismatch" in str(err).lower(), err
+                    else:
+                        raise AssertionError("import_delta accepted a corrupted delta store file")
+
+                    # (b) Inject an unexpected extra file -> Unexpected files RuntimeError
+                    tampered_extra = work / "delta-tamper-extra"
+                    shutil.copytree(delta_dir, tampered_extra)
+                    (tampered_extra / "store/injected.narinfo").write_text("rogue")
+                    try:
+                        cache.import_delta(tampered_extra)
+                    except RuntimeError as err:
+                        assert "unexpected files" in str(err).lower(), err
+                    else:
+                        raise AssertionError("import_delta accepted an unexpected file in delta store")
+
+                    # (c) Delete a required file -> Missing files RuntimeError
+                    tampered_missing = work / "delta-tamper-missing"
+                    shutil.copytree(delta_dir, tampered_missing)
+                    (tampered_missing / "store" / first_rel).unlink()
+                    try:
+                        cache.import_delta(tampered_missing)
+                    except RuntimeError as err:
+                        assert "missing files" in str(err).lower(), err
+                    else:
+                        raise AssertionError("import_delta accepted a missing file in delta store")
+
+                    # Delete BOTH prerequisites AND delta paths from /nix/store to prove `nix-ci cache import-delta --state`
+                    # substitutes prerequisites from caches, imports delta.nar.zst, and symlinks <state>/jobs/export-oci!
+                    export_oci_bytes = Path(export_oci_path).read_bytes()
+                    delta_bundle_bytes = Path(delta_bundle_path).read_bytes()
+                    clean_delete = sorted(
+                        valid_paths([
+                            fixture["root"]["path"],
+                            uncached_driver_path,
+                            *expected_delta,
+                            *expected_prereqs,
+                        ])
+                    )
+                    run(["nix-store", "--delete", *clean_delete])
+                    assert valid_paths([*expected_delta, *expected_prereqs]) == set()
+
+                    stage3_delta_state = work / "stage3-delta-state"
+                    stage3_delta_state.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage3_delta_state / "manifest.json")
+                    run([
+                        sys.executable,
+                        str(ROOT / "infra/ci"),
+                        "cache",
+                        "import-delta",
+                        "--src",
+                        str(delta_dir),
+                        "--state",
+                        str(stage3_delta_state),
+                    ])
+                    assert valid_paths([*expected_delta, *expected_prereqs]) == set([
+                        *expected_delta,
+                        *expected_prereqs,
+                    ])
+                    assert Path(export_oci_path).read_bytes() == export_oci_bytes
+                    assert Path(delta_bundle_path).read_bytes() == delta_bundle_bytes
+                    assert (stage3_delta_state / "jobs/export-oci").resolve() == Path(
+                        export_oci_path
+                    ).resolve()
+
+                    # Verify empty delta roundtrip when export-oci WAS published to oranc on Stage 1:
+                    # `nix-ci cache import-delta --state` on a clean Stage 3 runner must substitute
+                    # `export-oci` from oranc and create `<state>/jobs/export-oci`!
+                    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
+                        run(
+                            [
+                                "oranc",
+                                "push",
+                                "--registry",
+                                f"127.0.0.1:{registry_port}",
+                                "--repository",
+                                "synthetic/cache-test",
+                                "--no-ssl",
+                                "--no-closure",
+                            ],
+                            input=(export_oci_path + "\n").encode(),
+                        )
+                    empty_delta_dir = work / "empty-delta"
+                    (stage1_state / "published-paths.json").write_text(
+                        json.dumps([
+                            fixture["child"]["path"],
+                            uncached_driver_path,
+                            *expected_delta,
+                        ])
+                        + "\n"
+                    )
+                    empty_payload = cache.export_delta(
+                        stage1_state,
+                        empty_delta_dir,
+                        include_groups=["vm-uncached"],
+                        include_exports=True,
+                    )
+                    assert empty_payload == {"paths": [], "prerequisitePaths": [], "files": {}}
+                    run(["nix-store", "--delete", export_oci_path])
+                    assert valid_paths([export_oci_path]) == set()
+                    stage3_empty_state = work / "stage3-empty-delta-state"
+                    stage3_empty_state.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage3_empty_state / "manifest.json")
+                    run([
+                        sys.executable,
+                        str(ROOT / "infra/ci"),
+                        "cache",
+                        "import-delta",
+                        "--src",
+                        str(empty_delta_dir),
+                        "--state",
+                        str(stage3_empty_state),
+                    ])
+                    assert valid_paths([export_oci_path]) == {export_oci_path}
+                    assert (stage3_empty_state / "jobs/export-oci").resolve() == Path(
+                        export_oci_path
+                    ).resolve()
+
+                    # Stage 2 runners execute vm-untrusted and vm-uncached in isolated state dirs, then Stage 3 merges timings!
+                    stage2_untrusted = work / "multi-runner-stage2-vm-untrusted"
+                    stage2_untrusted.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage2_untrusted / "manifest.json")
+                    build.build_group(state=stage2_untrusted, group_name="vm-untrusted")
+
+                    stage2_state = work / "multi-runner-stage2-vm-uncached"
+                    stage2_state.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage2_state / "manifest.json")
+                    build.build_group(state=stage2_state, group_name="vm-uncached")
+
+                    # Before merge_timings, Stage 1 verify_results must fail because uncached VMs are missing!
+                    try:
+                        report.verify_results(stage1_state)
+                    except RuntimeError as err:
+                        assert "uncached-vm" in str(err) and "untrusted-vm" in str(err), err
+                    else:
+                        raise AssertionError("verify_results passed before merging Stage 2 VM timings")
+
+                    added_first = report.merge_timings(
+                        stage1_state,
+                        [stage2_untrusted / "timings.jsonl", stage2_state / "timings.jsonl"],
+                    )
+                    assert added_first > 0
+                    added_duplicate = report.merge_timings(stage1_state, [stage2_untrusted, stage2_state])
+                    assert added_duplicate == 0, "merge_timings must deduplicate identical lines"
+                    # Now ALL THREE VM groups (vm-cached from plan-vms + vm-untrusted & vm-uncached from Stage 2) pass!
+                    report.verify_results(stage1_state)
+
+                # Also verify single-machine `run_all_groups` (mode="all") preserves prepared driver skip + build_tmp cleanup.
+                to_delete_for_all = sorted(
+                    valid_paths([
+                        fixture["root"]["path"],
+                        fixture["driver"]["path"],
+                        uncached_driver_path,
+                        uncached_vm_path,
+                        untrusted_driver_path,
+                        untrusted_vm_path,
+                    ])
+                )
+                if to_delete_for_all:
+                    run(["nix-store", "--delete", *to_delete_for_all])
                 prepares_tmp = work / "prepares-build-tmp"
                 prepares_tmp.mkdir()
                 (prepares_tmp / "stale.txt").write_text("stale")
                 with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
                     build.run_all_groups(state=prepares_state, build_tmp=prepares_tmp)
                     assert valid_paths([fixture["driver"]["path"]]) == set()
-                    assert valid_paths([fixture["tinyRegular"]["path"]]) == {fixture["tinyRegular"]["path"]}
+                    assert valid_paths([uncached_driver_path, untrusted_driver_path]) == {
+                        uncached_driver_path,
+                        untrusted_driver_path,
+                    }
                 assert not list(prepares_tmp.iterdir())
-                assert (prepares_state / "jobs/uncached-vm").resolve() == Path(
-                    fixture["uncachedTarget"]["path"]
-                ).resolve()
+                assert (prepares_state / "jobs/uncached-vm").resolve() == Path(uncached_vm_path).resolve()
                 prepares_targets = {
                     event["name"]: event
                     for event in read_records(prepares_state / "timings.jsonl")
@@ -1421,6 +1881,28 @@ def _run_suite(args):
                 assert prepares_targets["uncached-vm-driver"]["source"] == "executed"
                 assert prepares_targets["cached-vm"]["source"] == "cache restored"
                 assert prepares_targets["uncached-vm"]["source"] == "executed"
+                assert prepares_targets["untrusted-vm"]["source"] == "executed"
+
+                # Verify `nix-ci verify --skip-vms` (and `/dev/kvm` guard when not skipping VMs on KVM-less hosts).
+                if not evaluate.kvm_available():
+                    try:
+                        evaluate.verify_project(project_dir=prepares_project, skip_vms=False)
+                    except RuntimeError as err:
+                        assert "/dev/kvm" in str(err), err
+                    else:
+                        raise AssertionError("verify_project ran VM groups without /dev/kvm")
+                prep_lock_before = (prepares_project / "flake.lock").read_bytes()
+                verify_state = work / "local-verify-state"
+                with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
+                    evaluate.verify_project(
+                        project_dir=prepares_project,
+                        state=verify_state,
+                        override_inputs=[("nixpkgs", f"path:{nixpkgs_out}")],
+                        skip_vms=True,
+                        jobs=2,
+                    )
+                assert (prepares_project / "flake.lock").read_bytes() == prep_lock_before
+                assert (verify_state / "jobs/export-oci").exists()
 
                 # 5. Authenticated recovery & interrupted NAR fallback.
                 authenticated_recovery(
@@ -1538,73 +2020,82 @@ def _run_suite(args):
                 report.verify_results(state_waiter)
 
                 non_git_project = work / "non-git-project"
-                (non_git_project / "nix").mkdir(parents=True, exist_ok=True)
-                (non_git_project / "flake.nix").write_text(
-                    "{\n"
-                    "  outputs = { self }: {\n"
-                    '    outPath = builtins.storePath "' + concurrent_info["out"] + '";\n'
-                    "  };\n"
-                    "}\n"
+                init_ci_flake(
+                    non_git_project,
+                    f"""
+                    {{
+                      inputs.nixpkgs.url = {json.dumps("path:" + nixpkgs_out)};
+                      outputs = inputs@{{ self, nixpkgs }}:
+                        let
+                          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+                          ciLib = import ./infra/nix/ci.nix;
+                        in {{
+                          lib.ci = ciLib.mkProject {{
+                            flake = self;
+                            inherit inputs;
+                            scopes.default.build.sample = pkgs.runCommand "{work.name}-non-git-sample" {{}} "echo ok > $out";
+                            update = {{
+                              lanes = [
+                                {{
+                                  name = "main";
+                                  inputs = [ "nixpkgs" ];
+                                  commitTitle = "chore: update";
+                                }}
+                              ];
+                            }};
+                          }};
+                        }};
+                    }}
+                    """,
                 )
-                (non_git_project / "nix/ci.nix").write_text(
-                    "{ flake, system ? \"x86_64-linux\", select ? {} }: {\n"
-                    "  jobs = { sample = import " + json.dumps(concurrent_info["drv"]) + "; };\n"
-                    "  groups = [ { name = \"build\"; jobs = [ \"sample\" ]; required = true; vm = null; kvm = false; maxJobs = 1; } ];\n"
-                    "  cache = null;\n"
-                    "  update = { allowedLockfiles = [ \"flake.lock\" ]; ignoreOnlyInputs = []; commitTitle = \"chore: update\"; branchPrefix = \"auto/upd\"; };\n"
-                    "}\n"
-                )
+                assert not (non_git_project / ".git").exists()
                 non_git_state = work / "non-git-state"
                 non_git_manifest = evaluate.evaluate_manifest(
                     project_dir=non_git_project,
                     state=non_git_state,
                 )
+                assert non_git_manifest["flakeRef"].startswith("path:")
                 assert len(non_git_manifest["groups"][0]["entries"]) == 1, non_git_manifest
 
-                # 7. Ensure evaluate_manifest strips ambient NIXPKGS_ALLOW_UNFREE / NIXPKGS_CONFIG.
-                nixpkgs_out = (
-                    run(
-                        [
-                            "nix",
-                            "eval",
-                            "--no-update-lock-file",
-                            "--impure",
-                            "--raw",
-                            "--expr",
-                            f'(builtins.getFlake ("git+file://" + toString ./. )).inputs.{args.nixpkgs_input}.outPath',
-                        ],
-                        cwd=ROOT,
-                    )
-                    .decode()
-                    .strip()
-                )
+                # 7. Ensure pure flake evaluate_manifest strips ambient NIXPKGS_ALLOW_UNFREE / NIXPKGS_CONFIG.
                 unfree_leak_project = work / "unfree-leak-project"
-                (unfree_leak_project / "nix").mkdir(parents=True, exist_ok=True)
-                (unfree_leak_project / "flake.nix").write_text(
-                    "{\n"
-                    "  outputs = { self }: {\n"
-                    '    outPath = builtins.storePath "' + concurrent_info["out"] + '";\n'
-                    "  };\n"
-                    "}\n"
-                )
-                (unfree_leak_project / "nix/ci.nix").write_text(
-                    "{ flake, system ? \"x86_64-linux\", select ? {} }:\n"
-                    "let\n"
-                    "  pkgs = import (builtins.storePath " + json.dumps(nixpkgs_out) + ") { inherit system; };\n"
-                    "in {\n"
-                    "  jobs = { sample = import " + json.dumps(concurrent_info["drv"]) + "; };\n"
-                    "  groups = [ { name = \"build\"; jobs = [ \"sample\" ]; vm = null; kvm = false; maxJobs = 1; } ];\n"
-                    "  cache = {\n"
-                    "    repository = \"synthetic/unfree-leak\";\n"
-                    "    publicKey = \"synthetic-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\";\n"
-                    "    mode = \"incremental\";\n"
-                    "    excludedPaths = [ (toString pkgs.vscode) ];\n"
-                    "    excludedDerivations = [];\n"
-                    "    bundles = [];\n"
-                    "    privateBuilds = [];\n"
-                    "  };\n"
-                    "  update = null;\n"
-                    "}\n"
+                init_ci_flake(
+                    unfree_leak_project,
+                    f"""
+                    {{
+                      inputs.nixpkgs.url = {json.dumps("path:" + nixpkgs_out)};
+                      outputs = inputs@{{ self, nixpkgs }}:
+                        let
+                          pkgs = import nixpkgs {{ system = "x86_64-linux"; }};
+                          ciLib = import ./infra/nix/ci.nix;
+                          cacheLib = import ./infra/nix/cache.nix;
+                        in {{
+                          lib.ci = ciLib.mkProject {{
+                            flake = self;
+                            inherit inputs;
+                            cacheConfig = cacheLib.mkCacheConfig {{
+                              target = {{
+                                repository = "synthetic/unfree-leak";
+                                publicKey = "synthetic-1:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+                              }};
+                            }};
+                            scopes.default = {{
+                              build.sample = pkgs.runCommand "{work.name}-unfree-sample" {{}} "echo ok > $out";
+                              cachePolicy = {{
+                                excludedPaths = [ (toString pkgs.vscode) ];
+                                excludedDerivations = [];
+                                bundles = [];
+                                privateBuilds = [];
+                              }};
+                            }};
+                            update = {{
+                              lanes = [];
+                              manualInputs = [ "nixpkgs" ];
+                            }};
+                          }};
+                        }};
+                    }}
+                    """,
                 )
                 permissive_cfg = work / "permissive-nixpkgs-config.nix"
                 permissive_cfg.write_text("{ allowUnfree = true; }\n")
@@ -1620,11 +2111,11 @@ def _run_suite(args):
                             project_dir=unfree_leak_project,
                             state=work / "unfree-leak-state",
                         )
-                    except subprocess.CalledProcessError:
-                        pass
+                    except RuntimeError as unfree_err:
+                        assert "unfree" in str(unfree_err).lower(), unfree_err
                     else:
                         raise AssertionError(
-                            "evaluate_manifest allowed unconfigured legacyPackages unfree package via ambient NIXPKGS_*"
+                            "evaluate_manifest allowed unconfigured unfree package via ambient NIXPKGS_*"
                         )
 
                 # 8. Target registry outage during upload propagates failure cleanly.
@@ -1683,6 +2174,7 @@ def _run_suite(args):
                 "incremental selective publication after substitution",
                 "clean store multi-cache restore and zero duplicate upload on rerun",
                 "authenticated cache read and interrupted NAR fallback without credential leakage",
+                "multi-runner Stage 1 non-VM build, plan-vms cached skip, export-delta/import-delta SHA-256 tamper rejection, and distributed merge-timings",
             ],
         })
     )

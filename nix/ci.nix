@@ -1,19 +1,16 @@
-# CI manifest for laptop and remote scopes consumed by infra#ci.
+# Declarative outputs.lib.ci contract for laptop and remote scopes and multi-lane updates.
 {
-  flake,
+  self,
+  inputs,
   system ? "x86_64-linux",
-  select ? { },
 }:
 let
-  scope = select.scope or "laptop";
-  rawHost = select.hostName or (if scope == "laptop" then "laptop2" else "");
-  hostName = if rawHost == "" then null else rawHost;
-  remote = scope == "remote";
-  pkgs = flake.inputs.${if remote then "nixpkgs-remote" else "nixpkgs"}.legacyPackages.${system};
-  inherit (pkgs) lib;
-  # Import directly so `.update` can be evaluated without forcing `flake`.
-  inherit (import ../infra/nix/ci.nix) mkManifest;
-  checks = flake.checks.${system};
+  inherit (inputs.nixpkgs) lib;
+  inherit (inputs.infra.lib.ci) mkProject;
+  cacheConfig = import ./cache-config.nix;
+  cacheIdentity = inputs.infra.lib.cache.coreIdentity;
+  checks = self.checks.${system};
+
   laptopVMGroups = [
     {
       name = "vm-network-backup";
@@ -32,54 +29,72 @@ let
       names = [ "vm-applications" ];
     }
   ];
+
   allVMs = (lib.concatMap (group: group.names) laptopVMGroups) ++ [ "vm-vps" ];
-  checkNames =
-    if remote then
-      [ "vps" ]
-    else
-      lib.filter (
-        name:
-        !(lib.elem name (
-          [
-            "e2e"
-            "lint"
-          ]
-          ++ allVMs
-        ))
-      ) (builtins.attrNames checks);
-  products = {
-    oranc = flake.packages.${system}.oranc;
-    ci-tools = flake.inputs.infra.packages.${system}.ci-tools;
-  }
-  // (
-    if remote then
-      {
-        dev-shell = flake.devShells.${system}.vps;
-        inherit (flake.packages.${system}) wrangler;
-      }
-    else
-      assert lib.assertMsg (hostName != null) "laptop CI scope requires select.hostName";
-      {
-        inherit (checks) lint;
-        system = flake.nixosConfigurations.${hostName}.config.system.build.toplevel;
-        dev-shell = flake.devShells.${system}.laptop;
-      }
-  );
-in
-assert
-  builtins.elem scope [
-    "laptop"
-    "remote"
-  ]
-  || throw "CI scope must be laptop or remote";
-mkManifest {
-  buildName = "dependencies";
-  build = products // lib.genAttrs checkNames (name: checks.${name});
-  driverKvm = remote;
-  driverGroupName = "vm-vps-driver";
-  vmGroups =
-    if remote then
+
+  laptopCheckNames = lib.filter (
+    name:
+    !(lib.elem name (
       [
+        "e2e"
+        "lint"
+      ]
+      ++ allVMs
+    ))
+  ) (builtins.attrNames checks);
+
+  sharedProducts = {
+    oranc = self.packages.${system}.oranc;
+    ci-tools = inputs.infra.packages.${system}.ci-tools;
+  };
+in
+mkProject {
+  flake = self;
+  inherit inputs cacheConfig;
+  defaultScope = "laptop";
+  subflakes."./infra" = {
+    inherit (inputs.infra) inputs;
+    lockFile = inputs.infra + "/flake.lock";
+    lockfileRel = "infra/flake.lock";
+  };
+
+  scopes = {
+    laptop = {
+      description = "Laptop NixOS host, Home Manager environment, non-VM checks, and desktop/network/application VM suites";
+      inherit system cacheIdentity;
+      buildName = "dependencies";
+      build =
+        sharedProducts
+        // {
+          inherit (checks) lint;
+          system = self.nixosConfigurations.laptop2.config.system.build.toplevel;
+          dev-shell = self.devShells.${system}.laptop;
+        }
+        // lib.genAttrs laptopCheckNames (name: checks.${name});
+      vmGroups = map (group: {
+        inherit (group) name;
+        maxJobs = 1;
+        checks = lib.genAttrs group.names (name: checks.${name});
+      }) laptopVMGroups;
+      cachePolicy = import ./cache-policy.nix {
+        flake = self;
+        hostName = "laptop2";
+        scope = "laptop";
+      };
+    };
+
+    remote = {
+      description = "VPS bootstrap images, Colmena deployment environment, protocol checks, and VPS deployment VM suite";
+      inherit system cacheIdentity;
+      buildName = "dependencies";
+      driverKvm = true;
+      driverGroupName = "vm-vps-driver";
+      build = sharedProducts // {
+        dev-shell = self.devShells.${system}.vps;
+        inherit (self.packages.${system}) wrangler;
+        inherit (checks) vps;
+      };
+      vmGroups = [
         {
           name = "vm-vps";
           maxJobs = 1;
@@ -87,64 +102,72 @@ mkManifest {
             inherit (checks) vm-vps;
           };
         }
-      ]
-    else
-      map (group: {
-        inherit (group) name;
-        maxJobs = 1;
-        checks = lib.genAttrs group.names (name: checks.${name});
-      }) laptopVMGroups;
-  cacheIdentity = (import ../infra/nix/cache.nix).coreIdentity;
-  cacheConfig = import ./cache-config.nix;
-  cachePolicy = import ./cache-policy.nix { inherit flake hostName scope; };
-  update =
-    if remote then
+      ];
+      cachePolicy = import ./cache-policy.nix {
+        flake = self;
+        hostName = null;
+        scope = "remote";
+      };
+    };
+  };
+
+  update = {
+    lanes = [
       {
-        targets = [
-          {
-            inputs = [
-              "nixpkgs-remote"
-              "colmena"
-              "cloudflare-ips-v4"
-              "cloudflare-ips-v6"
-            ];
-          }
+        name = "remote";
+        description = "VPS nixpkgs, Colmena deployment tool, and Cloudflare IP ranges";
+        scope = "remote";
+        inputs = [
+          "nixpkgs-remote"
+          "colmena"
+          "cloudflare-ips-v4"
+          "cloudflare-ips-v6"
         ];
-        allowedLockfiles = [ "flake.lock" ];
-        ignoreOnlyInputs = [ ];
         commitTitle = "chore: update remote flake inputs";
         branchPrefix = "automation/flake-update-remote";
       }
-    else
       {
-        targets = [
-          {
-            flake = "./infra";
-            inputs = [ "nixpkgs" ];
-          }
-          {
-            inputs = [
-              "infra"
-              "catppuccin-fcitx5"
-              "nixos-hardware"
-              "sing-box-geosite"
-              "reproducible-violentmonkey"
-              "arkenfox-userjs"
-              "home-manager"
-              "nix-index-database"
-              "sing-box-geoip"
-            ];
-          }
-        ];
-        allowedLockfiles = [
-          "flake.lock"
-          "infra/flake.lock"
+        name = "laptop-addons";
+        description = "Browser/input/index addons and sing-box routing rule snapshots";
+        scope = "laptop";
+        inputs = [
+          "arkenfox-userjs"
+          "reproducible-violentmonkey"
+          "catppuccin-fcitx5"
+          "nix-index-database"
+          "sing-box-geosite"
+          "sing-box-geoip"
         ];
         ignoreOnlyInputs = [
           "sing-box-geosite"
           "sing-box-geoip"
         ];
-        commitTitle = "chore: update laptop flake inputs";
-        branchPrefix = "automation/flake-update-laptop";
-      };
+        commitTitle = "chore: update laptop addon flake inputs";
+        branchPrefix = "automation/flake-update-laptop-addons";
+      }
+      {
+        name = "laptop-base";
+        description = "Core infra nixpkgs, Home Manager, and NixOS hardware profiles";
+        scope = "laptop";
+        subflakeInputs."./infra" = [ "nixpkgs" ];
+        inputs = [
+          "infra"
+          "home-manager"
+          "nixos-hardware"
+        ];
+        commitTitle = "chore: update laptop base flake inputs";
+        branchPrefix = "automation/flake-update-laptop-base";
+      }
+    ];
+    manualInputs = [
+      "disko"
+      "impermanence"
+      "lanzaboote"
+      "sops-nix"
+    ];
+    subflakeManualInputs."./infra" = [
+      "treefmt-nix"
+      "oranc"
+    ];
+  };
 }

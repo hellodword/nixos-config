@@ -3,6 +3,6 @@ set -euo pipefail
 
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 exec bash "$script_dir/../infra/scripts/nix-cache.sh" \
-  --config-file "$script_dir/../nix/cache-config.nix" \
+  --project-dir "$script_dir/.." \
   --fragment-name "nixos-config-cache.conf" \
   "$@"

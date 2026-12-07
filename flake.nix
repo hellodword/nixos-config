@@ -68,10 +68,15 @@
     };
   };
   outputs =
-    { nixpkgs, ... }@inputs:
+    {
+      self,
+      nixpkgs,
+      ...
+    }@inputs:
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
+      ci = import ./nix/ci.nix { inherit self inputs; };
       mkHost =
         {
           host,
@@ -92,6 +97,7 @@
       vps = import ./nix/vps.nix { inherit inputs; };
     in
     {
+      lib = builtins.seq ci.schemaVersion { inherit ci; };
       nixosConfigurations.laptop2 = mkHost {
         host = ./hosts/laptop2;
         userName = "ubuntu";

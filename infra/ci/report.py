@@ -204,15 +204,19 @@ def current_vm_results(manifest, events, pass_name):
     return evaluate_group_targets(manifest, events, pass_name, vm_only=True)
 
 
-def verify_results(state, pass_name="candidate"):
+def verify_results(state, pass_name="candidate", *, include_vms=True):
     state = Path(state)
     if not has_manifest(state):
         raise RuntimeError(f"CI manifest not found in {state}")
     manifest = load_manifest(state)
     events = read_records(state / "timings.jsonl")
-    required_targets = evaluate_group_targets(manifest, events, pass_name)
-    if not required_targets:
+    all_targets = evaluate_group_targets(manifest, events, pass_name)
+    if not all_targets:
         raise RuntimeError(f"Manifest in {state} defines no required CI targets")
+    required_targets = all_targets if include_vms else [item for item in all_targets if not item["vm"]]
+    if not required_targets:
+        print(f"{pass_name}: no non-VM targets required (VM groups skipped)", flush=True)
+        return
     completed = {
         event["attempt"]: event
         for event in events
@@ -244,6 +248,44 @@ def verify_results(state, pass_name="candidate"):
     if incomplete:
         raise RuntimeError("Required CI targets incomplete: " + ", ".join(incomplete))
     print(f"{pass_name}: all {len(required_targets)} required targets succeeded", flush=True)
+
+
+def merge_timings(state, sources, *, filename="timings.jsonl"):
+    """Merge per-runner timings.jsonl streams into <state>/timings.jsonl with exact line deduplication."""
+    state = Path(state).resolve()
+    state.mkdir(parents=True, exist_ok=True)
+    destination = state / filename
+    seen = set()
+    for existing in read_records(destination):
+        seen.add(json.dumps(existing, sort_keys=True, separators=(",", ":")))
+
+    new_events = []
+    for raw_source in sources:
+        source_path = Path(raw_source)
+        if source_path.is_dir():
+            source_path = source_path / filename
+        if not source_path.exists():
+            raise RuntimeError(f"Timings source not found: {source_path}")
+        if source_path.resolve() == destination.resolve():
+            continue
+        for raw_line in source_path.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+            if canonical not in seen:
+                seen.add(canonical)
+                new_events.append(parsed)
+
+    if new_events:
+        with destination.open("a", encoding="utf-8") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            for item in new_events:
+                stream.write(json.dumps(item) + "\n")
+            stream.flush()
+    print(f"Merged {len(new_events)} timing events into {destination}", flush=True)
+    return len(new_events)
 
 
 def render(state):

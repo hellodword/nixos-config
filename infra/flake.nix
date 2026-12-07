@@ -31,7 +31,7 @@
     {
       lib = {
         cache = import ./nix/cache.nix;
-        ci = import ./nix/ci.nix;
+        ci = import ./nix/ci.nix { infra = self; };
         testing = import ./nix/testing.nix;
       };
 
@@ -55,6 +55,7 @@
         ci = {
           type = "app";
           program = "${self.packages.${system}.ci-tools}/bin/nix-ci";
+          meta.description = "Unified Nix CI evaluation, build, cache, and update CLI";
         };
       });
     };
