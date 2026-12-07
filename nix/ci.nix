@@ -11,26 +11,21 @@ let
   cacheIdentity = inputs.infra.lib.cache.coreIdentity;
   checks = self.checks.${system};
 
-  laptopVMGroups = [
-    {
-      name = "vm-network-backup";
-      names = [
-        "vm-network"
-        "vm-backup"
-        "vm-files"
-      ];
-    }
-    {
-      name = "vm-boot-persist";
-      names = [ "vm-boot-persist" ];
-    }
-    {
-      name = "vm-sway";
-      names = [ "vm-sway" ];
-    }
+  laptopVMNames = [
+    "vm-network-local"
+    "vm-network-overlay"
+    "vm-boot-persist"
+    "vm-sway"
+    "vm-backup"
+    "vm-files"
   ];
 
-  allVMs = (lib.concatMap (group: group.names) laptopVMGroups) ++ [ "vm-vps" ];
+  laptopVMGroups = map (name: {
+    inherit name;
+    names = [ name ];
+  }) laptopVMNames;
+
+  allVMs = laptopVMNames ++ [ "vm-vps" ];
 
   laptopCheckNames = lib.filter (
     name:

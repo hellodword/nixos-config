@@ -1,50 +1,73 @@
 # 自动更新、验收与缓存发布
 
-[ci.yml](../.github/workflows/ci.yml) 与 [update.yml](../.github/workflows/update.yml) 分别通过闭环 Composite Action [infra/actions/verify](../infra/actions/verify/action.yml)、[infra/actions/update](../infra/actions/update/action.yml) 及执行器 `infra#ci`（`nix-ci`），按 [nix/ci.nix](../nix/ci.nix)（由 [infra/nix/ci.nix](../infra/nix/ci.nix) 的 `mkManifest` 构造）声明的 `laptop` 与 `remote` 两个范围完成清单求值、分组构建、VM 验收、签名缓存增量发布与依赖自动推进，共用流水线并发组 `nixos-pipeline`。
+[ci.yml](../.github/workflows/ci.yml) 与 [update.yml](../.github/workflows/update.yml) 分别调用同仓可复用工作流 [reusable-verify.yml](../.github/workflows/reusable-verify.yml)、[reusable-update.yml](../.github/workflows/reusable-update.yml) 及执行器 `infra#ci`（`nix-ci`）与 [runner.sh](../infra/ci/runner.sh)，按 [nix/ci.nix](../nix/ci.nix)（调用 [infra/nix/ci.nix](../infra/nix/ci.nix) 的 `infra.lib.ci.mkProject` 构造 `outputs.lib.ci`）声明的 `laptop` 与 `remote` 两个作用域和三条独立更新通道，完成三阶段分布式求值构建、并行 VM 验收、签名缓存增量发布与依赖自动推进，共用流水线并发组 `nixos-pipeline`。
 
-## 触发入口与故障排障
+本地可通过 `nix run ./infra#ci -- explain`（或传入 `--json` 读取 `outputs.lib.ci.metadata`）查看当前仓库的作用域、执行组、缓存策略、更新通道、Flake 输入归类及判定规则。
+
+## 触发入口与更新通道
 
 ### 工作流入口
 
-| 入口 | 对应 Action | 行为 |
+| 入口 | 可复用工作流 / 脚本 | 行为 |
 | --- | --- | --- |
-| `push` 到 `master` | `./infra/actions/verify` | 分别验证 `laptop` 和 `remote`，构建期间由独立旁路容器增量发布签名缓存 |
-| 手动运行 `Verify and cache` | `./infra/actions/verify` | 可选 `laptop`、`remote` 或 `all`；在 `master` 分支运行时传入签名密钥同步发布缓存 |
-| 定时或手动运行 `Update flake inputs` | `./infra/actions/update` | 按 `nix/ci.nix` 的 `update.targets` 先更新并验证 `remote`（根 `flake.lock`），合并后再以最新 `master` 为基线更新 `laptop`（同步推进 `infra/flake.lock` 的共享 `nixpkgs` 与根 `flake.lock` 的桌面输入）；无实质锁变更时直接退出 |
+| `push` 到 `master` | `reusable-verify.yml` | 并行验证 `remote` 与 `laptop` 两个作用域，构建与 VM 验收期间由独立旁路容器增量发布可再分发签名缓存 |
+| 手动运行 `Verify and cache` | `reusable-verify.yml` | 可选 `all`、`laptop` 或 `remote`；在默认分支运行时注入签名密钥同步发布缓存 |
+| 定时或手动运行 `Update flake inputs` | `reusable-update.yml` | 可选 `all`、`remote`、`laptop-addons` 或 `laptop-base`；按 `remote` → `laptop-addons` → `laptop-base` 顺序依次以最新默认分支为基线推进锁文件、验证并快进合并；无实质锁变更时直接退出 |
 | 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 每日独立检查 VPS 客户端订阅引用的远程规则集，将 `purposes.toml` 中的 jsDelivr GitHub 地址映射到上游源站，验证 sing-box 规则集的可编译性、正则及 Shadowrocket 规则语法 |
 
-候选仅在包含受管锁文件白名单（`update.allowedLockfiles`）内的实质输入变更（且不全为 `ignoreOnlyInputs` 声明的纯规则快照变化）时进入构建验证。验证与可选 `preflight` 钩子通过后，`nix-ci update merge` 先核对远端 `refs/heads/master`：若已等于当前 `head`（前次推送合并已完成）则幂等确认合并提交并清理残留临时分支；若仍等于候选基线 `base` 则推送候选分支、创建附带验证运行链接的 PR、调用非强制 `force=false` 原子快进合并并清理临时分支；若 `master` 已前进到其他提交则记录原因并以退出码 `0` 结束。合并确认后执行可选 `release` 钩子。
+### 独立更新通道与快进合并规则
 
-### 故障定位与诊断制品
+`outputs.lib.ci.update` 将根仓库与 `./infra` 子 flake 的输入划分为三类：
 
-每次验证或实质更新运行结束均输出 Markdown Step Summary，并归档保留 7 天的诊断制品（`diagnostics-<scope>[-<host>]-<attempt>` 或 `diagnostics-update-<scope>[-<host>]-<attempt>`）：
+- **三条自动更新通道（`update.lanes`）**：
+  - `remote`（验证作用域 `remote`，锁文件 `flake.lock`）：推进 `nixpkgs-remote`、`colmena`、`cloudflare-ips-v4`、`cloudflare-ips-v6`；
+  - `laptop-addons`（验证作用域 `laptop`，锁文件 `flake.lock`）：推进 `arkenfox-userjs`、`reproducible-violentmonkey`、`catppuccin-fcitx5`、`nix-index-database`、`sing-box-geosite`、`sing-box-geoip`，其中 `sing-box-geosite` 与 `sing-box-geoip` 列入 `ignoreOnlyInputs`（仅这两项规则快照变化时不单独触发整套构建，随同通道其他输入一并验证合入）；
+  - `laptop-base`（验证作用域 `laptop`，锁文件 `infra/flake.lock` + `flake.lock`）：先推进 `./infra` 子 flake 的 `nixpkgs`，再同步推进根仓 `infra`、`home-manager` 与 `nixos-hardware`；
+- **跟随输入（followed inputs）**：如根仓 `nixpkgs` 跟随 `infra/nixpkgs`，随目标输入自动同步；
+- **按需手动输入（`manualInputs` 与 `subflakeManualInputs."./infra"`）**：根仓 `disko`、`impermanence`、`lanzaboote`、`sops-nix` 与 `./infra` 的 `treefmt-nix`、`oranc`，不纳入定时自动推进。
 
-| 记录路径 | 排查用途 |
+`nix-ci update prepare` 仅在通道受管锁文件白名单内产生非 `ignoreOnlyInputs` 的实质锁变更时生成候选提交及 `update/candidate.bundle`。全部三阶段验证与可选 `preflight` 钩子通过后，`nix-ci update merge` 核对远端默认分支（`refs/heads/master`）：
+
+- 若远端已等于当前候选 `head`（前次推送合并已完成），则幂等确认合并提交并清理残留临时分支；
+- 若远端仍等于候选基线 `base`，则推送候选分支（`automation/flake-update-<lane>-*`）、创建附带验证运行链接的 PR、调用 `force=false` 原子快进默认分支并清理临时分支，随后执行可选 `release` 钩子与 `export-job` 制品上传；
+- 若验证期间默认分支已前进到其他提交（既非 `base` 也非 `head`），则拒绝过期候选、向 `GITHUB_STEP_SUMMARY` 写入过期基线告警、关闭已创建的临时 PR/分支并以**非零状态退出**，由维护者或下一轮调度基于最新基线重跑对应通道。
+
+## 三阶段分布式流水线与容器隔离
+
+### 单租户信任边界与容器配额
+
+两条工作流均运行在**单租户可信触发器模型**下：仅响应受保护默认分支 `master` 的 `push`、定时 `schedule` 与维护者手动触发的 `workflow_dispatch`，从不面向外部不受信任的 `pull_request` 执行工作区代码。在此前提下，将构建容器与缓存发布旁路容器拆分属于**运行卫生与资源配额隔离**——为后台并发 `oranc push` 单独设定 `1536m` 内存上限，并避免注册表写凭据、缓存签名私钥或 GitHub 令牌进入普通 `nix build`/VM 测试子进程环境变量与诊断日志，而非在同一宿主机 Docker 守护进程上充当抵御恶意构建代码的硬安全沙箱。
+
+每个阶段 Runner 按 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 分配独立状态目录、Docker 卷与容器名，在 Ubuntu Runner 上清理冗余 SDK 目录、挂载 `8 GiB` swap、以守护会话持续采样宿主与容器资源，并在阶段结束 `teardown` 时自动排空采样、卸载 swap、销毁容器与 `/nix` 卷：
+
+- **构建容器 `nix-ci-<run>-<attempt>`**：挂载 `/nix` 卷、只读工作树 `/workspace:ro`（通过 `.#lib.ci.tools.<system>.{oranc,ci-tools}` 解析并构建基础设施工具）、`/ci`、`/build`、`/oranc-cache` 与 `/root/.gitconfig:ro`，注入 `--ulimit nofile=65536:1048576`，以单用户容器配置 `NIX_USER_CONF_FILES=/ci/nix.conf`（`sandbox = false`、`max-jobs = 1`、`require-sigs = true`）和含 `access-tokens = github.com=<GITHUB_TOKEN>` 的 `NIX_CONFIG` 运行 Nix；通过 `127.0.0.2:37515` 本地 `oranc` 代理（凭据存于 Runner 侧生成并在 `teardown` 删除的 `0600` `/ci/oranc.netrc`）读取缓存，容器自身不持有 `ORANC_PASSWORD` 或 `ORANC_SIGNING_KEY`；`GITHUB_TOKEN` 仅传入 `exec-hook`（`pre-check`、`preflight`、`release`），`GH_TOKEN` 仅传入 `merge-candidate`（`nix-ci update merge`）临时容器；
+- **缓存初始化与发布旁路容器 `nix-ci-publisher-<run>-<attempt>`**：仅在默认分支且提供非空 `signing-key` 时启用，`ORANC_USERNAME`、`ORANC_PASSWORD` 与 `ORANC_SIGNING_KEY` 仅注入 `setup-cache` 一次性初始化容器及常驻发布旁路容器（内存上限 `1536m`，共享 `/nix` 卷并通过 `/ci/cache` 目录消费构建队列）。
+
+### 三阶段执行编排（`build` → `vm` → `finalize`）
+
+| 阶段 | Runner 职责与缓存流转 |
 | --- | --- |
-| Summary、`manifest.json`、`timings.jsonl` | 清单任务组定义、各阶段墙钟耗时、来源归类（`executed` / `cache restored` / `local reuse` / `concurrent reuse` / `skipped` / `failed`）与检查点等待时间 |
-| `logs/<pass>/<group>/<attempt>.log` | 普通检查与 VM 的完整构建及串口控制台输出 |
-| `evaluation.jsonl` | `nix-eval-jobs` 逐项求值的 derivation、输出路径、耗时与报错详情 |
+| Stage 1：`build` | 初始化环境并恢复/构建 `oranc` bootstrap 缓存（默认分支未命中且归档不超过 `512 MiB` 时回写 Actions Cache）；启动 `127.0.0.2:37515` 本地 `oranc` 代理并构建 `ci-tools`；运行 `nix-ci evaluate` 生成 `manifest.json`，配置目标缓存并执行 `pre-check`；运行 `nix-ci run-groups --mode non-vm` 构建全部非 VM 执行组（`laptop` 依次构建 `private`（`cachePolicy.privateBuilds`）与 `dependencies`（含系统、开发 shell、`lint`、领域检查及各 VM `.driver`）；`remote` 构建 `dependencies` 及 `driverKvm = true` 的 `vm-vps-driver`）并由旁路容器流式发布可再分发签名缓存；调用 `nix-ci plan-vms` 探测本地 `/nix/store` 与远程 substituters，已命中缓存的 VM 组记录为 `cache restored` 并动态移出待执行矩阵；调用 `nix-ci cache export-delta` 将未命中 VM `.driver`（及可选 `exportJobs`）闭包中尚未发布到公共缓存的受限或未签名路径导出至传输目录，将 `delta/store/delta.nar.zst`、`delta/delta-manifest.json`、`manifest.json`、`timings.jsonl`、`evaluation.jsonl`（更新模式下另含 `update/candidate.bundle` 与 `update/update.json`）上传为保留 1 天的运行内传输制品 |
+| Stage 2：`vm`（并行矩阵） | 仅在 `has-vms == 'true'` 时启动，以 `fail-fast: false` 为每个未命中的 VM 组分配独立 Ubuntu KVM Runner 并行执行（`laptop` 定义 `vm-network-local`、`vm-network-overlay`、`vm-boot-persist`、`vm-sway`、`vm-backup`、`vm-files` 六个独立单 VM 组；`remote` 定义 `vm-vps`）。各 Runner 下载 Stage 1 传输制品（更新模式下先校验并检出 `update/candidate.bundle`），配置 Nix substituters 后通过 `nix-ci cache import-delta` 校验 `delta/delta-manifest.json` 并导入 `delta/store/delta.nar.zst`，以 `maxJobs = 1` 执行所属单 VM 组并通过旁路容器将可再分发测试结果签名发布至 GHCR 缓存，最后上传该组的 `timings` 片段与 7 天诊断制品 |
+| Stage 3：`finalize` | 下载 Stage 1 传输制品与 Stage 2 各 VM 组的 `timings` 片段，调用 `nix-ci report merge-timings` 合并分布式耗时记录，运行 `nix-ci report verify` 核对 `manifest.json` 全部必需 derivation 均已完成，生成统一的 Markdown Step Summary（`nix-ci report summary`）；在声明了 `preflight`、`release`、`export-job` 或处于 `update` 合并流程时，按需导入 Stage 1 delta 并软链 `/ci/jobs/<名称>`，依次完成 `preflight`、`nix-ci update merge`、`release` 与导出制品上传 |
+
+同一构建组内首次出现失败 derivation 时立即在 Actions 页面发出 `::error::` 标注，同组其余独立构建继续运行以保留可复用的成功产物。
+
+### 故障定位与制品命名
+
+每次运行输出统一 Step Summary，并按职责生成保留 1 天的运行内协调制品与保留 7 天的诊断制品（`ci.yml` 默认前缀分别为 `diagnostics-remote` 与 `diagnostics-laptop-laptop2`；`update.yml` 前缀为 `diagnostics-update-<lane>`）：
+
+- **7 天诊断制品**：Stage 1 上传 `<prefix>-build-<attempt>`，Stage 2 每个实际执行的 VM 组上传 `<prefix>-<group>-<attempt>`（如 `diagnostics-laptop-laptop2-vm-network-local-1`、`diagnostics-update-remote-vm-vps-1`）；
+- **1 天运行内传输与计时制品**：Stage 1 上传 `transfer.<prefix>.attempt-<attempt>`，Stage 2 各 VM 组上传 `timings.<prefix>.attempt-<attempt>.<group>`。
+
+| 诊断制品内路径 | 排查用途 |
+| --- | --- |
+| Summary、`manifest.json`、`timings.jsonl` | 清单任务组定义、跨阶段墙钟耗时、来源归类（`executed` / `cache restored` / `local reuse` / `concurrent reuse` / `skipped` / `failed`）与检查点等待时间 |
+| `logs/<pass>/<group>/<attempt>.log` | Stage 1 构建组与 Stage 2 单 VM 组的完整构建及串口控制台输出 |
+| `evaluation.jsonl` | Stage 1 `nix-eval-jobs` 逐项求值的 derivation、输出路径、耗时与报错详情 |
 | `publication-paths.jsonl`、`published-paths.json`、`publisher.log`、`cache/status.json` | 本地签名验签命中/排除统计、已上传对象清单、NAR 体积及旁路发布容器状态 |
 | `resources.jsonl`、`oom-*.log`、`oranc.log`、`monitor.log` | CPU/内存/swap/磁盘采样、容器 cgroup 内存峰值与 `oom_kill` 计数及本地缓存代理请求日志 |
 | `vm/<pass>/<check>/<attempt>/` | VM 测试导出的截图、OCR 记录、分阶段流量统计、应用工作流状态与失败现场 |
-
-同一构建组内首次出现失败 derivation 时立即在 Actions 页面发出 `::error::` 标注，同组其余独立构建继续运行以保留可复用的成功产物；该组结束后 `run-groups` 停止进入后续构建组。已完成组的顶层输出路径软链暴露在容器 `/ci/jobs/<名称>` 下供后续交付钩子读取，`nix-ci report verify` 按 derivation 路径核对清单全部目标在最新一次尝试中均成功完成。
-
-## 容器隔离与执行顺序
-
-两条工作流均运行在**单租户可信触发器模型**下：仅响应仓库受保护分支 `master` 的 `push`、定时 `schedule` 与维护者手动触发的 `workflow_dispatch`，从不面向外部不受信任的 `pull_request` 执行工作区代码。在此前提下，将构建容器与缓存发布旁路容器拆分属于**运行卫生与资源配额隔离**——为后台并发 `oranc push` 单独设定 `1536m` 内存上限，并避免注册表写凭据、缓存签名私钥或 GitHub 令牌进入普通 `nix build`/VM 测试子进程环境变量与诊断日志，而非在同一宿主机 Docker 守护进程上充当抵御恶意构建代码的硬安全沙箱。
-
-每次运行按 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 分配独立状态目录、Docker 卷与容器名，并在 Ubuntu Runner 上清理冗余 SDK 目录、挂载 `8 GiB` swap、以脱离步骤进程树的守护会话持续采集宿主与容器资源，运行结束时自动排空采样、卸载 swap 并销毁容器与 `/nix` 卷：
-- **构建容器 `nix-ci-<run>-<attempt>`**：只读挂载产品工作树 `/workspace:ro` 与公共基础设施 `/infra:ro`，注入 `--ulimit nofile=65536:1048576`，以单用户容器配置 `NIX_USER_CONF_FILES=/ci/nix.conf`（`sandbox = false`、`max-jobs = 1`、`require-sigs = true`，区别于多用户主机守护进程配置）和含 `access-tokens = github.com=<GITHUB_TOKEN>` 的 `NIX_CONFIG` 运行 Nix；通过 `127.0.0.2:37515` 本地 `oranc` 代理（凭据存于 Runner 侧生成并在 `teardown` 删除的 `0600` `/ci/oranc.netrc`）读取缓存，容器自身不持有 `ORANC_PASSWORD` 或 `ORANC_SIGNING_KEY`；`GITHUB_TOKEN` 与提交元数据仅在 `exec-hook`（`pre-check`、`preflight`、`release`）进程中传入，`GH_TOKEN` 仅传入 `merge-candidate`（`nix-ci update merge`）临时容器；
-- **缓存初始化与发布旁路容器 `nix-ci-publisher-<run>-<attempt>`**：仅在提供非空 `signing-key` 且声明缓存发布时启用，`ORANC_USERNAME`、`ORANC_PASSWORD` 与 `ORANC_SIGNING_KEY` 仅注入 `setup-cache` 一次性初始化容器及常驻发布旁路容器（限制内存上限 `1536m`，共享 `/nix` 卷并通过 `/ci/cache` 目录消费构建队列）。
-
-| 阶段 | 内容 |
-| --- | --- |
-| 准备与启动缓存 | 磁盘清理、swap/KVM/Nix 卷初始化，按 `infra#oranc.outPath` 恢复或构建 `oranc` closure（`master` 未命中且归档不超过 `512 MiB` 时写回 Actions Cache） |
-| 缓存代理与清单求值 | 在 `127.0.0.2:37515` 启动本地 `oranc` 读取代理，运行 `nix-ci evaluate` 生成 `manifest.json`，完成目标缓存初始化与 `nix-ci cache configure-client` 连通性探测后执行 `pre-check`（`lint`、按作用域选择 `nixpkgs` 或 `nixpkgs-remote` 的 `tests.integration.cache`、`tests.integration.updates`，以及 `laptop` 作用域的 `tests.integration.rule_sets`） |
-| `laptop` 执行组 | `nix-ci run-groups` 依次构建 `private`、`dependencies`（含 `lint`、领域检查与未命中缓存 VM 的 `.driver`）。通过 `publish-dependencies` 检查点后依次执行三个组，每组 `maxJobs = 1`。`vm-network-backup` 包含 `vm-network`、`vm-backup`、`vm-files`，`vm-desktop` 和 `vm-applications` 各执行一项同名检查 |
-| `remote` 执行组 | 先构建无 KVM 需求的 `dependencies`，当 `vm-vps` 未命中缓存时在 `kvm = true` 组构建 `vm-vps-driver`（含 `vpsBootstrap` BIOS/UEFI 磁盘镜像）并以 `maxJobs = 1` 执行 `vm-vps` |
-| 汇总、交付与收尾 | 核对必需目标、排空 `publish-results` 检查点、（`update` 下执行 `preflight` 与 PR 原子快进、）运行可选 `release` 钩子、采集内核/OOM 日志、输出 Summary 并上传诊断制品 |
 
 ## 首次启用步骤
 

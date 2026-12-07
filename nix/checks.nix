@@ -385,8 +385,11 @@ rec {
     inherit pkgs userName;
     config = laptop.config;
   };
-  vm-network = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network.nix { inherit inputs; }
+  vm-network-local = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/network-local.nix { inherit inputs; }
+  );
+  vm-network-overlay = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/network-overlay.nix { inherit inputs; }
   );
   vm-boot-persist = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/boot-persist.nix { inherit inputs; }
@@ -402,7 +405,8 @@ rec {
         inherit name;
         path = builtins.getAttr name {
           inherit
-            vm-network
+            vm-network-local
+            vm-network-overlay
             vm-boot-persist
             vm-sway
             vm-backup
@@ -412,7 +416,8 @@ rec {
         };
       })
       [
-        "vm-network"
+        "vm-network-local"
+        "vm-network-overlay"
         "vm-boot-persist"
         "vm-sway"
         "vm-backup"
