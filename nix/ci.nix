@@ -58,6 +58,7 @@ mkProject {
       description = "Laptop NixOS host, Home Manager environment, non-VM checks, and desktop/network/application VM suites";
       inherit system cacheIdentity;
       buildName = "dependencies";
+      driverKvm = true;
       build =
         sharedProducts
         // {

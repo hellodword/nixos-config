@@ -128,7 +128,7 @@ nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets
 配置求值通过后，完整项目验收构建所选作用域的系统与开发 shell，运行领域检查、OCI 缓存与多通道更新候选集成，并执行对应作用域的 VM 检查（`laptop` 六项独立单 VM 组，`remote` 一项 `vm-vps`）。系统构建包含 Home Manager。
 
 ```sh
-# 使用上一步为 laptop 作用域生成的清单依次构建全部非 VM 执行组（private 与 dependencies，含受限私有产物、系统、开发 shell、领域检查及各 VM .driver）。
+# 使用上一步为 laptop 作用域生成的清单依次构建全部非 VM 执行组（private、dependencies 与 drivers，含受限私有产物、系统、开发 shell、领域检查及各 VM .driver）。
 nix run ./infra#ci -- run-groups --mode non-vm --state "$state"
 ```
 
