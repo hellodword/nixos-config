@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 import subprocess
 import sys
@@ -1169,6 +1170,420 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 ).strip(),
                 concurrent_sha,
             )
+
+    def test_distributed_bundle_handoff_and_runner_finalize(self):
+        runner_sh = str(ROOT / "infra/ci/runner.sh")
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            origin_bare = work / "origin.git"
+            stage1_repo = work / "stage1-repo"
+
+            def git(directory, *arguments):
+                return subprocess.check_output(["git", *arguments], cwd=directory, text=True).strip()
+
+            origin_bare.mkdir()
+            git(origin_bare, "init", "--bare", "--quiet", "--initial-branch=main")
+
+            stage1_repo.mkdir()
+            git(stage1_repo, "init", "--quiet", "--initial-branch=main")
+            git(stage1_repo, "remote", "add", "origin", str(origin_bare))
+            (stage1_repo / "infra/nix").mkdir(parents=True)
+            (stage1_repo / "infra/nix/ci.nix").write_bytes((ROOT / "infra/nix/ci.nix").read_bytes())
+
+            baseline_lock = {
+                "version": 7,
+                "root": "root",
+                "nodes": {
+                    "root": {"inputs": {"addon": "addon"}},
+                    "addon": {
+                        "flake": False,
+                        "locked": {
+                            "rev": "a" * 40,
+                            "narHash": "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+                            "lastModified": 1,
+                            "type": "github",
+                            "owner": "fixture",
+                            "repo": "addon",
+                        },
+                        "original": {"type": "github", "owner": "fixture", "repo": "addon"},
+                    },
+                },
+            }
+            (stage1_repo / "flake.nix").write_text(
+                "{\n"
+                '  inputs.addon = { url = "github:fixture/addon"; flake = false; };\n'
+                "  outputs = inputs@{ self, ... }:\n"
+                "    let ciLib = import ./infra/nix/ci.nix;\n"
+                "    in {\n"
+                "      lib.ci = ciLib.mkProject {\n"
+                "        flake = self;\n"
+                "        inherit inputs;\n"
+                "        scopes.default.build = {};\n"
+                "        update.lanes = [{\n"
+                '          name = "addons";\n'
+                '          inputs = [ "addon" ];\n'
+                '          commitTitle = "chore: update addon";\n'
+                "        }];\n"
+                "      };\n"
+                "    };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            (stage1_repo / "flake.lock").write_text(json.dumps(baseline_lock), encoding="utf-8")
+            git(stage1_repo, "add", "--", "flake.nix", "flake.lock", "infra/nix/ci.nix")
+            git(
+                stage1_repo,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-gpg-sign",
+                "--quiet",
+                "-m",
+                "baseline",
+            )
+            base_sha = git(stage1_repo, "rev-parse", "HEAD")
+            git(stage1_repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+
+            updated_lock = copy.deepcopy(baseline_lock)
+            updated_lock["nodes"]["addon"]["locked"]["rev"] = "b" * 40
+            (stage1_repo / "flake.lock").write_text(json.dumps(updated_lock), encoding="utf-8")
+
+            prep_state = work / "stage1-update"
+            subprocess.run(
+                [
+                    *NIX_CI,
+                    "update",
+                    "prepare",
+                    "--project-dir",
+                    str(stage1_repo),
+                    "--lane",
+                    "addons",
+                    "--state",
+                    str(prep_state),
+                ],
+                cwd=stage1_repo,
+                env=os.environ | {"GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "2"},
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rec = json.loads((prep_state / "update.json").read_text(encoding="utf-8"))
+            self.assertTrue((prep_state / "candidate.bundle").is_file())
+            # Unverified candidate commit was NOT pushed to origin during Stage 1.
+            self.assertEqual(
+                subprocess.check_output(
+                    ["git", f"--git-dir={origin_bare}", "rev-parse", "refs/heads/main"],
+                    text=True,
+                ).strip(),
+                base_sha,
+            )
+
+            # Advance origin concurrently before Stage 3 clones origin, verifying candidate.bundle
+            # still applies cleanly onto a fresher fetch-depth=0 checkout and lets merge detect staleness.
+            writer = work / "writer"
+            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(writer))
+            (writer / "CONCURRENT.txt").write_text("race\n", encoding="utf-8")
+            git(writer, "add", "--", "CONCURRENT.txt")
+            git(
+                writer,
+                "-c",
+                "user.name=Writer",
+                "-c",
+                "user.email=writer@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-gpg-sign",
+                "--quiet",
+                "-m",
+                "concurrent commit",
+            )
+            concurrent_sha = git(writer, "rev-parse", "HEAD")
+            git(writer, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+
+            stage3_repo = work / "stage3-repo"
+            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(stage3_repo))
+            self.assertEqual(git(stage3_repo, "rev-parse", "HEAD"), concurrent_sha)
+
+            # Dirty working tree must be rejected by `update apply`.
+            (stage3_repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
+            dirty_apply = subprocess.run(
+                [
+                    *NIX_CI,
+                    "update",
+                    "apply",
+                    "--project-dir",
+                    str(stage3_repo),
+                    "--state",
+                    str(prep_state),
+                ],
+                cwd=stage3_repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(dirty_apply.returncode, 0)
+            self.assertIn("Working tree must be clean", dirty_apply.stderr)
+            (stage3_repo / "dirty.txt").unlink()
+
+            # Corrupt bundle must preserve git bundle's stderr diagnostics instead of swallowing them.
+            corrupt_state = work / "corrupt-update"
+            corrupt_state.mkdir()
+            (corrupt_state / "update.json").write_text(
+                (prep_state / "update.json").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            (corrupt_state / "candidate.bundle").write_text("not a git bundle\n", encoding="utf-8")
+            corrupt_apply = subprocess.run(
+                [
+                    *NIX_CI,
+                    "update",
+                    "apply",
+                    "--project-dir",
+                    str(stage3_repo),
+                    "--state",
+                    str(corrupt_state),
+                ],
+                cwd=stage3_repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(corrupt_apply.returncode, 0)
+            self.assertIn("git bundle verify failed", corrupt_apply.stderr)
+            self.assertIn("bundle", corrupt_apply.stderr.lower())
+
+            apply_out = work / "apply-output"
+            subprocess.run(
+                [
+                    *NIX_CI,
+                    "update",
+                    "apply",
+                    "--project-dir",
+                    str(stage3_repo),
+                    "--state",
+                    str(prep_state),
+                ],
+                cwd=stage3_repo,
+                env=os.environ | {"GITHUB_OUTPUT": str(apply_out)},
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            apply_vals = dict(line.split("=", 1) for line in apply_out.read_text().splitlines())
+            self.assertEqual(apply_vals["sha"], rec["head"])
+            self.assertEqual(apply_vals["lane"], "addons")
+            self.assertEqual(apply_vals["scope"], "default")
+            self.assertEqual(git(stage3_repo, "rev-parse", "HEAD"), rec["head"])
+            self.assertEqual(git(stage3_repo, "rev-parse", "HEAD^"), base_sha)
+            self.assertFalse((stage3_repo / "CONCURRENT.txt").exists())
+
+            # Exercise `runner.sh resolve-names`, `init --from-transfer`, and `finalize-report` host path.
+            names_out = work / "names-output"
+            subprocess.run(
+                ["bash", runner_sh, "resolve-names", "--mode", "update"],
+                env=os.environ
+                | {
+                    "GITHUB_OUTPUT": str(names_out),
+                    "GITHUB_RUN_ATTEMPT": "2",
+                    "INPUT_LANE": "addons",
+                    "INPUT_ARTIFACT_PREFIX": "diagnostics-update",
+                },
+                check=True,
+            )
+            names_vals = dict(line.split("=", 1) for line in names_out.read_text().splitlines())
+            self.assertEqual(names_vals["diagnostics-prefix"], "diagnostics-update-addons")
+            self.assertEqual(names_vals["transfer-artifact"], "transfer.diagnostics-update-addons.attempt-2")
+            self.assertEqual(names_vals["timings-prefix"], "timings.diagnostics-update-addons.attempt-2")
+
+            transfer_dir = work / "transfer"
+            (transfer_dir / "delta").mkdir(parents=True)
+            (transfer_dir / "delta/delta-manifest.json").write_text(
+                json.dumps({"paths": [], "prerequisitePaths": [], "files": {}}),
+                encoding="utf-8",
+            )
+            shutil.copytree(prep_state, transfer_dir / "update")
+            manifest = {
+                "groups": [
+                    {
+                        "name": "build",
+                        "vm": None,
+                        "entries": [
+                            {
+                                "name": "pkg-a",
+                                "drv": "/nix/store/11111111111111111111111111111111-pkg-a.drv",
+                                "outputs": ["/nix/store/11111111111111111111111111111111-pkg-a"],
+                                "vm": False,
+                            }
+                        ],
+                    },
+                    {
+                        "name": "vm-alpha",
+                        "vm": "nixos",
+                        "entries": [
+                            {
+                                "name": "vm-alpha",
+                                "drv": "/nix/store/22222222222222222222222222222222-vm-alpha.drv",
+                                "outputs": ["/nix/store/22222222222222222222222222222222-vm-alpha"],
+                                "vm": True,
+                            }
+                        ],
+                    },
+                ]
+            }
+            (transfer_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            stage1_events = [
+                {
+                    "pass": "candidate",
+                    "phase": "build",
+                    "attempt": "att-build",
+                    "kind": "build-start",
+                    "started": "2026-12-07T00:00:00+00:00",
+                    "log": "logs/candidate/build/att-build.log",
+                },
+                {
+                    "pass": "candidate",
+                    "phase": "build",
+                    "attempt": "att-build",
+                    "kind": "target",
+                    "name": "pkg-a",
+                    "drv": "/nix/store/11111111111111111111111111111111-pkg-a.drv",
+                    "outputs": ["/nix/store/11111111111111111111111111111111-pkg-a"],
+                    "vm": False,
+                    "source": "executed",
+                    "success": True,
+                    "buildSeconds": 1.5,
+                    "restoreSeconds": None,
+                },
+                {
+                    "pass": "candidate",
+                    "phase": "build",
+                    "attempt": "att-build",
+                    "kind": "build",
+                    "started": "2026-12-07T00:00:00+00:00",
+                    "seconds": 1.5,
+                    "returncode": 0,
+                    "command": ["nix", "build"],
+                    "log": "logs/candidate/build/att-build.log",
+                },
+            ]
+            (transfer_dir / "timings.jsonl").write_text(
+                "".join(json.dumps(e) + "\n" for e in stage1_events),
+                encoding="utf-8",
+            )
+
+            runner_temp = work / "runner-temp"
+            runner_temp.mkdir()
+            gh_env_file = work / "gh-env"
+            gh_out_file = work / "gh-out"
+            step_summary = work / "step-summary.md"
+            runner_base_env = os.environ | {
+                "GITHUB_WORKSPACE": str(stage3_repo),
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_RUN_ID": "99",
+                "GITHUB_RUN_ATTEMPT": "2",
+                "RUNNER_TEMP": str(runner_temp),
+                "GITHUB_ENV": str(gh_env_file),
+                "GITHUB_OUTPUT": str(gh_out_file),
+                "GITHUB_STEP_SUMMARY": str(step_summary),
+                "NIX_CI_DEFAULT_BRANCH": "main",
+                "NIX_CI_COMMIT_SHA": rec["head"],
+            }
+            subprocess.run(
+                [
+                    "bash",
+                    runner_sh,
+                    "init",
+                    "--from-transfer",
+                    str(transfer_dir),
+                    "--stage",
+                    "finalize",
+                ],
+                env=runner_base_env,
+                check=True,
+            )
+            init_vals = dict(line.split("=", 1) for line in gh_out_file.read_text().splitlines())
+            finalize_state = Path(init_vals["state-dir"])
+            self.assertTrue((finalize_state / "delta/delta-manifest.json").is_file())
+            self.assertTrue((finalize_state / "update/candidate.bundle").is_file())
+
+            vm_timings_dir = work / "vm-timings"
+            vm_timings_dir.mkdir()
+
+            # Missing Stage 2 VM timings file must fail finalize-report before merge/release.
+            missing_vm_res = subprocess.run(
+                ["bash", runner_sh, "finalize-report"],
+                env=runner_base_env
+                | {
+                    "NIX_CI_STATE": str(finalize_state),
+                    "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
+                    "VM_GROUPS_JSON": '["vm-alpha"]',
+                    "VM_TIMINGS_DIR": str(vm_timings_dir),
+                },
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(missing_vm_res.returncode, 0)
+            self.assertIn("Missing Stage 2 timings file for VM group vm-alpha", missing_vm_res.stderr)
+
+            stage2_events = [
+                {
+                    "pass": "candidate",
+                    "phase": "vm-alpha",
+                    "attempt": "att-vm-alpha",
+                    "kind": "build-start",
+                    "started": "2026-12-07T00:01:00+00:00",
+                    "log": "logs/candidate/vm-alpha/att-vm-alpha.log",
+                },
+                {
+                    "pass": "candidate",
+                    "phase": "vm-alpha",
+                    "attempt": "att-vm-alpha",
+                    "kind": "target",
+                    "name": "vm-alpha",
+                    "drv": "/nix/store/22222222222222222222222222222222-vm-alpha.drv",
+                    "outputs": ["/nix/store/22222222222222222222222222222222-vm-alpha"],
+                    "vm": True,
+                    "source": "executed",
+                    "success": True,
+                    "buildSeconds": 12.0,
+                    "restoreSeconds": None,
+                },
+                {
+                    "pass": "candidate",
+                    "phase": "vm-alpha",
+                    "attempt": "att-vm-alpha",
+                    "kind": "build",
+                    "started": "2026-12-07T00:01:00+00:00",
+                    "seconds": 12.0,
+                    "returncode": 0,
+                    "command": ["nix", "build"],
+                    "log": "logs/candidate/vm-alpha/att-vm-alpha.log",
+                },
+            ]
+            (vm_timings_dir / "timings-vm-alpha.jsonl").write_text(
+                "".join(json.dumps(e) + "\n" for e in stage2_events),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["bash", runner_sh, "finalize-report"],
+                env=runner_base_env
+                | {
+                    "NIX_CI_STATE": str(finalize_state),
+                    "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
+                    "VM_GROUPS_JSON": '["vm-alpha"]',
+                    "VM_TIMINGS_DIR": str(vm_timings_dir),
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            rendered = step_summary.read_text(encoding="utf-8")
+            self.assertIn("## Nix build and VM results", rendered)
+            self.assertIn("| candidate | vm-alpha | executed | success |", rendered)
+            self.assertIn("1/1 freshly executed (all required VM tests freshly executed)", rendered)
 
 
 if __name__ == "__main__":

@@ -70,6 +70,19 @@ def needs_candidate(before, after, ignore_only_inputs):
     return normalized != before
 
 
+def _run_git_bundle(command, *, cwd, action):
+    result = subprocess.run(
+        command,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"{action} failed (exit {result.returncode}): {detail}")
+
+
 def write_github_outputs(**values):
     if path := os.environ.get("GITHUB_OUTPUT"):
         with Path(path).open("a", encoding="utf-8") as stream:
@@ -197,12 +210,72 @@ def prepare(
         "lockfiles": all_touched,
     }
     (state / "update.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    bundle_path = state / "candidate.bundle"
+    bundle_path.unlink(missing_ok=True)
+    _run_git_bundle(
+        ["git", "bundle", "create", str(bundle_path), f"{base}..HEAD"],
+        cwd=project_dir,
+        action="git bundle create",
+    )
     write_github_outputs(changed="true", sha=head, lane=lane_name, scope=scope_label)
     print(
         f"Prepared update candidate {head} for lane '{lane_name}' (scope '{scope_label}') from base {base}.",
         flush=True,
     )
     return {"changed": True, **record}
+
+
+def apply_bundle(*, project_dir, state):
+    project_dir = Path(project_dir).resolve()
+    state = Path(state).resolve()
+    update_file = state / "update.json"
+    bundle_file = state / "candidate.bundle"
+    if not update_file.exists():
+        raise RuntimeError(f"Update record not found: {update_file}")
+    if not bundle_file.exists():
+        raise RuntimeError(f"Candidate git bundle not found: {bundle_file}")
+
+    _, _, dirty = _dirty_worktree_paths(project_dir)
+    if dirty:
+        raise RuntimeError(
+            f"Working tree must be clean before applying candidate bundle (dirty paths: {dirty})"
+        )
+
+    record = json.loads(update_file.read_text(encoding="utf-8"))
+    head = record["head"]
+    base = record["base"]
+    lane_name = record.get("lane", "")
+    scope_label = record.get("scope", "")
+
+    _run_git_bundle(
+        ["git", "bundle", "verify", str(bundle_file)],
+        cwd=project_dir,
+        action="git bundle verify",
+    )
+    subprocess.run(
+        ["git", "fetch", "--quiet", str(bundle_file), "HEAD"],
+        cwd=project_dir,
+        check=True,
+    )
+    fetched = run(["git", "rev-parse", "FETCH_HEAD"], cwd=project_dir)
+    if fetched != head:
+        raise RuntimeError(
+            f"Candidate bundle FETCH_HEAD ({fetched}) does not match update.json head ({head})"
+        )
+    subprocess.run(
+        ["git", "checkout", "--quiet", "--detach", head],
+        cwd=project_dir,
+        check=True,
+    )
+    parent = run(["git", "rev-parse", "HEAD^"], cwd=project_dir)
+    if parent != base:
+        raise RuntimeError(
+            f"Restored candidate parent ({parent}) does not match update.json base ({base})"
+        )
+
+    write_github_outputs(sha=head, lane=lane_name, scope=scope_label)
+    print(f"Applied candidate bundle at verified commit {head} (base {base}).", flush=True)
+    return record
 
 
 def _get_remote_url(project_dir, remote_name="origin"):

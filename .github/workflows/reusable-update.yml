@@ -1,0 +1,687 @@
+name: Reusable Nix CI Flake Update
+
+on:
+  workflow_call:
+    inputs:
+      lane:
+        description: Update lane name from outputs.lib.ci.update.lanes
+        type: string
+        required: true
+      pre-check:
+        description: Optional shell command executed inside the Stage 1 container after cache configuration and before non-VM builds
+        type: string
+        required: false
+        default: ''
+      preflight:
+        description: Optional shell command executed inside the Stage 3 container after verification and before fast-forwarding the default branch
+        type: string
+        required: false
+        default: ''
+      release:
+        description: Optional shell command executed inside the Stage 3 container after the default branch is fast-forwarded
+        type: string
+        required: false
+        default: ''
+      export-job:
+        description: Optional declared exportJobs target whose dereferenced output is uploaded as a workflow artifact after merge
+        type: string
+        required: false
+        default: ''
+      export-artifact-name:
+        description: Workflow artifact name uploaded when export-job is non-empty
+        type: string
+        required: false
+        default: release-export
+      artifact-prefix:
+        description: Base prefix for intra-run transfer/timing artifacts and 7-day diagnostics artifacts
+        type: string
+        required: false
+        default: diagnostics-update
+    secrets:
+      signing-key:
+        description: Ed25519 cache signing secret key (active only on the repository default branch)
+        required: false
+    outputs:
+      changed:
+        description: Whether substantive lockfile changes produced an update candidate
+        value: ${{ jobs.build.outputs.changed }}
+      commit-sha:
+        description: Commit SHA of the prepared candidate (or current HEAD when unchanged)
+        value: ${{ jobs.build.outputs.commit-sha }}
+      merged:
+        description: Whether the repository default branch was fast-forwarded to the verified candidate
+        value: ${{ jobs.finalize.outputs.merged || 'false' }}
+      exported-artifact:
+        description: Uploaded workflow artifact name when export-job succeeded
+        value: ${{ jobs.finalize.outputs.exported-artifact }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Prepare and build (${{ inputs.lane }})
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      changed: ${{ steps.init.outputs.changed }}
+      commit-sha: ${{ steps.init.outputs.commit-sha }}
+      has-vms: ${{ steps.stage1.outputs.has-vms || steps.init.outputs.has-vms }}
+      vm-groups: ${{ steps.stage1.outputs.vm-groups || steps.init.outputs.vm-groups }}
+      diagnostics-prefix: ${{ steps.names.outputs.diagnostics-prefix }}
+      transfer-artifact: ${{ steps.names.outputs.transfer-artifact }}
+      timings-prefix: ${{ steps.names.outputs.timings-prefix }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve CI infrastructure runner
+        id: infra
+        run: |
+          if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+            infra_dir="$GITHUB_WORKSPACE/infra"
+          else
+            clone_dir="$RUNNER_TEMP/nix-ci-infra"
+            rm -rf -- "$clone_dir"
+            git clone --filter=blob:none --no-checkout --depth=1 \
+              "${GITHUB_SERVER_URL:-https://github.com}/hellodword/nixos-config.git" "$clone_dir"
+            git -C "$clone_dir" sparse-checkout init --cone
+            git -C "$clone_dir" sparse-checkout set infra
+            locked_rev=""
+            if [[ -f "$GITHUB_WORKSPACE/flake.lock" ]]; then
+              locked_rev="$(jq -r '
+                . as $lock
+                | ($lock.nodes[$lock.root // "root"].inputs // {})
+                | to_entries[]
+                | select(.value | type == "string")
+                | $lock.nodes[.value]
+                | select(
+                    ((.locked.dir // .original.dir // "") == "infra")
+                    and (
+                      (((.locked.owner // .original.owner // "") == "hellodword") and ((.locked.repo // .original.repo // "") == "nixos-config"))
+                      or (((.locked.url // .original.url // "") | test("hellodword/nixos-config(\\.git)?$")))
+                    )
+                  )
+                | .locked.rev // empty
+              ' "$GITHUB_WORKSPACE/flake.lock" | head -n1)"
+            fi
+            checked_out=false
+            if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
+              if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
+                && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
+                && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
+                git -C "$clone_dir" checkout --detach "$locked_rev"
+                checked_out=true
+              else
+                echo "::notice::Locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
+              fi
+            fi
+            if [[ "$checked_out" != true ]]; then
+              git -C "$clone_dir" checkout
+            fi
+            infra_dir="$clone_dir/infra"
+          fi
+          printf 'NIX_CI_INFRA_DIR=%s\n' "$infra_dir" >> "$GITHUB_ENV"
+          printf 'runner=%s/ci/runner.sh\n' "$infra_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve artifact names
+        id: names
+        env:
+          INPUT_LANE: ${{ inputs.lane }}
+          INPUT_ARTIFACT_PREFIX: ${{ inputs.artifact-prefix }}
+        run: bash "${{ steps.infra.outputs.runner }}" resolve-names --mode update
+
+      - name: Update tracked flake inputs and prepare candidate
+        id: init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          INPUT_LANE: ${{ inputs.lane }}
+          NIX_CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash "${{ steps.infra.outputs.runner }}" init --update
+
+      - name: Sync external CI infrastructure runner to candidate lockfile
+        if: steps.init.outputs.changed == 'true'
+        run: |
+          if [[ ! -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+            clone_dir="$RUNNER_TEMP/nix-ci-infra"
+            locked_rev=""
+            if [[ -f "$GITHUB_WORKSPACE/flake.lock" ]]; then
+              locked_rev="$(jq -r '
+                . as $lock
+                | ($lock.nodes[$lock.root // "root"].inputs // {})
+                | to_entries[]
+                | select(.value | type == "string")
+                | $lock.nodes[.value]
+                | select(
+                    ((.locked.dir // .original.dir // "") == "infra")
+                    and (
+                      (((.locked.owner // .original.owner // "") == "hellodword") and ((.locked.repo // .original.repo // "") == "nixos-config"))
+                      or (((.locked.url // .original.url // "") | test("hellodword/nixos-config(\\.git)?$")))
+                    )
+                  )
+                | .locked.rev // empty
+              ' "$GITHUB_WORKSPACE/flake.lock" | head -n1)"
+            fi
+            checked_out=false
+            if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
+              if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
+                && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
+                && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
+                git -C "$clone_dir" checkout --detach "$locked_rev"
+                checked_out=true
+              else
+                echo "::notice::Candidate locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
+              fi
+            fi
+            if [[ "$checked_out" != true ]]; then
+              default_ref="$(git -C "$clone_dir" for-each-ref --format='%(refname:short)' refs/heads/ | head -n1)"
+              if [[ -n "$default_ref" ]]; then
+                git -C "$clone_dir" checkout "$default_ref"
+              fi
+            fi
+            infra_sha="$(git -C "$clone_dir/infra" rev-parse HEAD 2>/dev/null || true)"
+            printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha" >> "$GITHUB_ENV"
+          fi
+
+      - name: Prepare disk, swap, KVM, and Nix build container
+        id: host
+        if: steps.init.outputs.changed == 'true'
+        run: bash "${{ steps.infra.outputs.runner }}" prepare-host
+
+      - name: Restore oranc bootstrap cache
+        id: oranc-restore
+        if: steps.init.outputs.changed == 'true'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-ci-oranc-cache
+          key: ${{ steps.host.outputs.oranc-key }}
+
+      - name: Import or build oranc
+        if: steps.init.outputs.changed == 'true'
+        run: bash "${{ steps.infra.outputs.runner }}" bootstrap-oranc
+
+      - name: Export oranc bootstrap archive
+        id: oranc-export
+        if: steps.init.outputs.changed == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.oranc-restore.outputs.cache-hit != 'true'
+        continue-on-error: true
+        run: bash "${{ steps.infra.outputs.runner }}" export-oranc
+
+      - name: Save oranc bootstrap cache
+        if: steps.init.outputs.changed == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.oranc-export.outputs.ready == 'true'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-ci-oranc-cache
+          key: ${{ steps.host.outputs.oranc-key }}
+
+      - name: Start local oranc proxy and build ci-tools
+        if: steps.init.outputs.changed == 'true'
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+        run: bash "${{ steps.infra.outputs.runner }}" start-tools-and-proxy
+
+      - name: Evaluate CI manifest for lane verification scope
+        if: steps.init.outputs.changed == 'true'
+        env:
+          INPUT_EXPORT_JOB: ${{ inputs.export-job }}
+        run: bash "${{ steps.infra.outputs.runner }}" evaluate-manifest
+
+      - name: Initialize target cache and configure Nix substituters
+        if: steps.init.outputs.changed == 'true'
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+          ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
+        run: bash "${{ steps.infra.outputs.runner }}" setup-cache
+
+      - name: Run pre-check hook
+        if: steps.init.outputs.changed == 'true' && inputs.pre-check != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOOK_COMMAND: ${{ inputs.pre-check }}
+        run: bash "${{ steps.infra.outputs.runner }}" exec-hook
+
+      - name: Build Stage 1 non-VM groups, publish cache, plan VMs, and stage delta
+        id: stage1
+        if: steps.init.outputs.changed == 'true'
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+          ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
+          NEED_EXPORTS: ${{ (inputs.preflight != '' || inputs.release != '' || inputs.export-job != '') && 'true' || 'false' }}
+        run: bash "${{ steps.infra.outputs.runner }}" run-stage1
+
+      - name: Upload Stage 1 intra-run transfer artifact
+        if: steps.init.outputs.changed == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.transfer-artifact }}
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+          path: ${{ steps.init.outputs.state-dir }}/transfer
+
+      - name: Collect diagnostics and tear down containers
+        if: always() && steps.init.outputs.changed == 'true' && steps.init.outputs.state-dir != ''
+        env:
+          RENDER_SUMMARY: on-failure
+          JOB_STATUS: ${{ job.status }}
+        run: bash "${{ steps.infra.outputs.runner }}" teardown
+
+      - name: Upload Stage 1 diagnostics artifact
+        if: always() && steps.init.outputs.changed == 'true' && steps.init.outputs.state-dir != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.names.outputs.diagnostics-prefix }}-build-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ steps.init.outputs.state-dir }}/manifest.json
+            ${{ steps.init.outputs.state-dir }}/timings.jsonl
+            ${{ steps.init.outputs.state-dir }}/evaluation.jsonl
+            ${{ steps.init.outputs.state-dir }}/publication-paths.jsonl
+            ${{ steps.init.outputs.state-dir }}/published-paths.json
+            ${{ steps.init.outputs.state-dir }}/publisher.log
+            ${{ steps.init.outputs.state-dir }}/cache/status.json
+            ${{ steps.init.outputs.state-dir }}/resources.jsonl
+            ${{ steps.init.outputs.state-dir }}/oom-*.log
+            ${{ steps.init.outputs.state-dir }}/monitor.log
+            ${{ steps.init.outputs.state-dir }}/oranc.log
+            ${{ steps.init.outputs.state-dir }}/vm/
+            ${{ steps.init.outputs.state-dir }}/logs/
+
+  vm:
+    name: VM (${{ inputs.lane }} / ${{ matrix.group }})
+    needs: [build]
+    if: needs.build.outputs.changed == 'true' && needs.build.outputs.has-vms == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        group: ${{ fromJSON(needs.build.outputs.changed == 'true' && needs.build.outputs.has-vms == 'true' && needs.build.outputs.vm-groups || '["__skip__"]') }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Stage 1 transfer artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.transfer-artifact }}
+          path: ${{ runner.temp }}/nix-ci-transfer
+
+      - name: Apply prepared update candidate bundle
+        env:
+          EXPECTED_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
+        run: |
+          update_dir="$RUNNER_TEMP/nix-ci-transfer/update"
+          head_sha="$(jq -er '.head' "$update_dir/update.json")"
+          base_sha="$(jq -er '.base' "$update_dir/update.json")"
+          if [[ "$head_sha" != "$EXPECTED_COMMIT_SHA" ]]; then
+            printf 'Candidate head mismatch: update.json=%s expected=%s\n' "$head_sha" "$EXPECTED_COMMIT_SHA" >&2
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" bundle verify "$update_dir/candidate.bundle" >/dev/null
+          git -C "$GITHUB_WORKSPACE" fetch --quiet "$update_dir/candidate.bundle" HEAD
+          fetched_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)"
+          if [[ "$fetched_sha" != "$head_sha" ]]; then
+            printf 'Fetched bundle commit %s does not match candidate head %s\n' "$fetched_sha" "$head_sha" >&2
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" checkout --quiet --detach "$head_sha"
+          parent_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD^)"
+          if [[ "$parent_sha" != "$base_sha" ]]; then
+            printf 'Candidate parent %s does not match base %s\n' "$parent_sha" "$base_sha" >&2
+            exit 1
+          fi
+
+      - name: Resolve CI infrastructure runner
+        id: infra
+        run: |
+          if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+            infra_dir="$GITHUB_WORKSPACE/infra"
+          else
+            clone_dir="$RUNNER_TEMP/nix-ci-infra"
+            rm -rf -- "$clone_dir"
+            git clone --filter=blob:none --no-checkout --depth=1 \
+              "${GITHUB_SERVER_URL:-https://github.com}/hellodword/nixos-config.git" "$clone_dir"
+            git -C "$clone_dir" sparse-checkout init --cone
+            git -C "$clone_dir" sparse-checkout set infra
+            locked_rev=""
+            if [[ -f "$GITHUB_WORKSPACE/flake.lock" ]]; then
+              locked_rev="$(jq -r '
+                . as $lock
+                | ($lock.nodes[$lock.root // "root"].inputs // {})
+                | to_entries[]
+                | select(.value | type == "string")
+                | $lock.nodes[.value]
+                | select(
+                    ((.locked.dir // .original.dir // "") == "infra")
+                    and (
+                      (((.locked.owner // .original.owner // "") == "hellodword") and ((.locked.repo // .original.repo // "") == "nixos-config"))
+                      or (((.locked.url // .original.url // "") | test("hellodword/nixos-config(\\.git)?$")))
+                    )
+                  )
+                | .locked.rev // empty
+              ' "$GITHUB_WORKSPACE/flake.lock" | head -n1)"
+            fi
+            checked_out=false
+            if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
+              if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
+                && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
+                && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
+                git -C "$clone_dir" checkout --detach "$locked_rev"
+                checked_out=true
+              else
+                echo "::notice::Locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
+              fi
+            fi
+            if [[ "$checked_out" != true ]]; then
+              git -C "$clone_dir" checkout
+            fi
+            infra_dir="$clone_dir/infra"
+          fi
+          printf 'NIX_CI_INFRA_DIR=%s\n' "$infra_dir" >> "$GITHUB_ENV"
+          printf 'runner=%s/ci/runner.sh\n' "$infra_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Initialize Stage 2 VM runner state
+        id: init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NIX_CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NIX_CI_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
+        run: bash "${{ steps.infra.outputs.runner }}" init --from-transfer "${RUNNER_TEMP}/nix-ci-transfer" --stage vm
+
+      - name: Prepare disk, swap, KVM, and Nix build container
+        id: host
+        run: bash "${{ steps.infra.outputs.runner }}" prepare-host
+
+      - name: Restore oranc bootstrap cache
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-ci-oranc-cache
+          key: ${{ steps.host.outputs.oranc-key }}
+
+      - name: Import or build oranc
+        run: bash "${{ steps.infra.outputs.runner }}" bootstrap-oranc
+
+      - name: Start local oranc proxy and build ci-tools
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+        run: bash "${{ steps.infra.outputs.runner }}" start-tools-and-proxy
+
+      - name: Configure Nix substituters
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+          ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
+        run: bash "${{ steps.infra.outputs.runner }}" setup-cache --skip-initialize
+
+      - name: Import Stage 1 store delta
+        run: bash "${{ steps.infra.outputs.runner }}" import-delta
+
+      - name: Execute VM group and publish redistributable outputs
+        id: vm-build
+        env:
+          GROUP_NAME: ${{ matrix.group }}
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+          ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
+        run: bash "${{ steps.infra.outputs.runner }}" run-vm-group
+
+      - name: Upload Stage 2 VM timings artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.timings-prefix }}.${{ matrix.group }}
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: error
+          path: ${{ steps.vm-build.outputs.timings-file }}
+
+      - name: Collect diagnostics and tear down containers
+        if: always() && steps.init.outputs.state-dir != ''
+        env:
+          RENDER_SUMMARY: on-failure
+          JOB_STATUS: ${{ job.status }}
+        run: bash "${{ steps.infra.outputs.runner }}" teardown
+
+      - name: Upload Stage 2 VM diagnostics artifact
+        if: always() && steps.init.outputs.state-dir != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ needs.build.outputs.diagnostics-prefix }}-${{ matrix.group }}-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            ${{ steps.init.outputs.state-dir }}/manifest.json
+            ${{ steps.init.outputs.state-dir }}/timings.jsonl
+            ${{ steps.init.outputs.state-dir }}/publication-paths.jsonl
+            ${{ steps.init.outputs.state-dir }}/published-paths.json
+            ${{ steps.init.outputs.state-dir }}/publisher.log
+            ${{ steps.init.outputs.state-dir }}/cache/status.json
+            ${{ steps.init.outputs.state-dir }}/resources.jsonl
+            ${{ steps.init.outputs.state-dir }}/oom-*.log
+            ${{ steps.init.outputs.state-dir }}/monitor.log
+            ${{ steps.init.outputs.state-dir }}/oranc.log
+            ${{ steps.init.outputs.state-dir }}/vm/
+            ${{ steps.init.outputs.state-dir }}/logs/
+
+  finalize:
+    name: Merge and release (${{ inputs.lane }})
+    needs: [build, vm]
+    if: ${{ !cancelled() && needs.build.result == 'success' && needs.build.outputs.changed == 'true' && (needs.vm.result == 'success' || needs.vm.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+      exported-artifact: ${{ steps.export.outputs.exported-artifact }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download Stage 1 transfer artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ needs.build.outputs.transfer-artifact }}
+          path: ${{ runner.temp }}/nix-ci-transfer
+
+      - name: Download Stage 2 VM timings artifacts
+        if: needs.build.outputs.has-vms == 'true'
+        uses: actions/download-artifact@v8
+        with:
+          pattern: ${{ needs.build.outputs.timings-prefix }}.*
+          merge-multiple: true
+          path: ${{ runner.temp }}/nix-ci-vm-timings
+
+      - name: Apply prepared update candidate bundle
+        env:
+          EXPECTED_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
+        run: |
+          update_dir="$RUNNER_TEMP/nix-ci-transfer/update"
+          head_sha="$(jq -er '.head' "$update_dir/update.json")"
+          base_sha="$(jq -er '.base' "$update_dir/update.json")"
+          if [[ "$head_sha" != "$EXPECTED_COMMIT_SHA" ]]; then
+            printf 'Candidate head mismatch: update.json=%s expected=%s\n' "$head_sha" "$EXPECTED_COMMIT_SHA" >&2
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" bundle verify "$update_dir/candidate.bundle" >/dev/null
+          git -C "$GITHUB_WORKSPACE" fetch --quiet "$update_dir/candidate.bundle" HEAD
+          fetched_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse FETCH_HEAD)"
+          if [[ "$fetched_sha" != "$head_sha" ]]; then
+            printf 'Fetched bundle commit %s does not match candidate head %s\n' "$fetched_sha" "$head_sha" >&2
+            exit 1
+          fi
+          git -C "$GITHUB_WORKSPACE" checkout --quiet --detach "$head_sha"
+          parent_sha="$(git -C "$GITHUB_WORKSPACE" rev-parse HEAD^)"
+          if [[ "$parent_sha" != "$base_sha" ]]; then
+            printf 'Candidate parent %s does not match base %s\n' "$parent_sha" "$base_sha" >&2
+            exit 1
+          fi
+
+      - name: Resolve CI infrastructure runner
+        id: infra
+        run: |
+          if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+            infra_dir="$GITHUB_WORKSPACE/infra"
+          else
+            clone_dir="$RUNNER_TEMP/nix-ci-infra"
+            rm -rf -- "$clone_dir"
+            git clone --filter=blob:none --no-checkout --depth=1 \
+              "${GITHUB_SERVER_URL:-https://github.com}/hellodword/nixos-config.git" "$clone_dir"
+            git -C "$clone_dir" sparse-checkout init --cone
+            git -C "$clone_dir" sparse-checkout set infra
+            locked_rev=""
+            if [[ -f "$GITHUB_WORKSPACE/flake.lock" ]]; then
+              locked_rev="$(jq -r '
+                . as $lock
+                | ($lock.nodes[$lock.root // "root"].inputs // {})
+                | to_entries[]
+                | select(.value | type == "string")
+                | $lock.nodes[.value]
+                | select(
+                    ((.locked.dir // .original.dir // "") == "infra")
+                    and (
+                      (((.locked.owner // .original.owner // "") == "hellodword") and ((.locked.repo // .original.repo // "") == "nixos-config"))
+                      or (((.locked.url // .original.url // "") | test("hellodword/nixos-config(\\.git)?$")))
+                    )
+                  )
+                | .locked.rev // empty
+              ' "$GITHUB_WORKSPACE/flake.lock" | head -n1)"
+            fi
+            checked_out=false
+            if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
+              if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
+                && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
+                && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
+                git -C "$clone_dir" checkout --detach "$locked_rev"
+                checked_out=true
+              else
+                echo "::notice::Locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
+              fi
+            fi
+            if [[ "$checked_out" != true ]]; then
+              git -C "$clone_dir" checkout
+            fi
+            infra_dir="$clone_dir/infra"
+          fi
+          printf 'NIX_CI_INFRA_DIR=%s\n' "$infra_dir" >> "$GITHUB_ENV"
+          printf 'runner=%s/ci/runner.sh\n' "$infra_dir" >> "$GITHUB_OUTPUT"
+
+      - name: Initialize Stage 3 finalize state
+        id: init
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          NIX_CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          NIX_CI_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
+        run: bash "${{ steps.infra.outputs.runner }}" init --from-transfer "${RUNNER_TEMP}/nix-ci-transfer" --stage finalize
+
+      - name: Merge distributed timings, verify required targets, and render unified summary
+        env:
+          VM_GROUPS_JSON: ${{ needs.build.outputs.vm-groups }}
+          VM_TIMINGS_DIR: ${{ runner.temp }}/nix-ci-vm-timings
+        run: bash "${{ steps.infra.outputs.runner }}" finalize-report
+
+      - name: Prepare Nix container for hooks or export
+        id: host
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        run: bash "${{ steps.infra.outputs.runner }}" prepare-host --no-kvm
+
+      - name: Restore oranc bootstrap cache
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: ${{ runner.temp }}/nix-ci-oranc-cache
+          key: ${{ steps.host.outputs.oranc-key }}
+
+      - name: Import or build oranc
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        run: bash "${{ steps.infra.outputs.runner }}" bootstrap-oranc
+
+      - name: Start local oranc proxy and build ci-tools
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+        run: bash "${{ steps.infra.outputs.runner }}" start-tools-and-proxy
+
+      - name: Configure Nix read substituters
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        env:
+          ORANC_USERNAME: ${{ github.actor }}
+          ORANC_PASSWORD: ${{ github.token }}
+        run: bash "${{ steps.infra.outputs.runner }}" setup-cache --read-only
+
+      - name: Import Stage 1 store delta and link exported jobs
+        if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
+        run: bash "${{ steps.infra.outputs.runner }}" import-delta
+
+      - name: Run preflight hook before fast-forwarding default branch
+        if: inputs.preflight != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOOK_COMMAND: ${{ inputs.preflight }}
+        run: bash "${{ steps.infra.outputs.runner }}" exec-hook
+
+      - name: Fast-forward default branch to verified candidate
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NIX_CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash "${{ steps.infra.outputs.runner }}" merge-candidate
+
+      - name: Run release hook
+        if: steps.merge.outputs.merged == 'true' && inputs.release != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          HOOK_COMMAND: ${{ inputs.release }}
+        run: bash "${{ steps.infra.outputs.runner }}" exec-hook
+
+      - name: Prepare exported job directory
+        id: export
+        if: steps.merge.outputs.merged == 'true' && inputs.export-job != ''
+        env:
+          INPUT_EXPORT_JOB: ${{ inputs.export-job }}
+          INPUT_EXPORT_ARTIFACT_NAME: ${{ inputs.export-artifact-name }}
+        run: bash "${{ steps.infra.outputs.runner }}" export-job
+
+      - name: Upload exported job artifact
+        if: steps.merge.outputs.merged == 'true' && inputs.export-job != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.export.outputs.exported-artifact }}
+          path: ${{ steps.export.outputs.export-path }}
+          overwrite: true
+          include-hidden-files: true
+          if-no-files-found: error
+
+      - name: Tear down Stage 3 container
+        if: always() && steps.host.outputs.oranc-key != ''
+        env:
+          RENDER_SUMMARY: never
+          JOB_STATUS: ${{ job.status }}
+        run: bash "${{ steps.infra.outputs.runner }}" teardown

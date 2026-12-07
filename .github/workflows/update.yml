@@ -5,10 +5,10 @@ on:
     - cron: '37 19 * * *'
   workflow_dispatch:
     inputs:
-      scope:
-        description: Inputs to update
+      lane:
+        description: Update lane to execute
         type: choice
-        options: [all, laptop, remote]
+        options: [all, remote, laptop-addons, laptop-base]
         default: all
 
 permissions:
@@ -20,56 +20,56 @@ concurrency:
 
 jobs:
   remote:
-    if: github.ref == 'refs/heads/master' && inputs.scope != 'laptop'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 330
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.lane == '' || inputs.lane == 'all' || inputs.lane == 'remote')
     permissions:
       contents: write
       pull-requests: write
       packages: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/heads/master
-          fetch-depth: 0
-          persist-credentials: false
+    uses: ./.github/workflows/reusable-update.yml
+    with:
+      lane: remote
+      artifact-prefix: diagnostics-update-remote
+      pre-check: |
+        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
+        python3 -sE -m tests.integration.updates
+    secrets:
+      signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
-      - name: Update remote flake inputs, verify candidate, and fast-forward master
-        uses: ./infra/actions/update
-        with:
-          select: '{"scope":"remote","hostName":""}'
-          signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
-          artifact-name: diagnostics-update-remote
-          pre-check: |
-            nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
-            python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
-            python3 -sE -m tests.integration.updates
-
-  laptop:
-    needs: remote
-    # Start from current master, including any preceding remote merge.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/master' && inputs.scope != 'remote' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 330
+  laptop-addons:
+    needs: [remote]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.lane == '' || inputs.lane == 'all' || inputs.lane == 'laptop-addons') }}
     permissions:
       contents: write
       pull-requests: write
       packages: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: refs/heads/master
-          fetch-depth: 0
-          persist-credentials: false
+    uses: ./.github/workflows/reusable-update.yml
+    with:
+      lane: laptop-addons
+      artifact-prefix: diagnostics-update-laptop-addons
+      pre-check: |
+        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
+        python3 -sE -m tests.integration.updates
+        python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs
+    secrets:
+      signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
-      - name: Update laptop flake inputs, verify candidate, and fast-forward master
-        uses: ./infra/actions/update
-        with:
-          select: '{"scope":"laptop","hostName":"laptop2"}'
-          signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
-          artifact-name: diagnostics-update-laptop-laptop2
-          pre-check: |
-            nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
-            python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
-            python3 -sE -m tests.integration.updates
-            python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs
+  laptop-base:
+    needs: [laptop-addons]
+    if: ${{ !cancelled() && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && (inputs.lane == '' || inputs.lane == 'all' || inputs.lane == 'laptop-base') }}
+    permissions:
+      contents: write
+      pull-requests: write
+      packages: write
+    uses: ./.github/workflows/reusable-update.yml
+    with:
+      lane: laptop-base
+      artifact-prefix: diagnostics-update-laptop-base
+      pre-check: |
+        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
+        python3 -sE -m tests.integration.updates
+        python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs
+    secrets:
+      signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}

@@ -11,12 +11,12 @@ if __package__ in (None, ""):
     from build import build_group, plan_vms, run_all_groups
     from evaluate import evaluate_manifest, explain_project, verify_project
     from report import cgroup_path, merge_timings, monitor, render, resource_sample, run_phase, verify_results
-    from update import merge as update_merge, prepare as update_prepare
+    from update import apply_bundle as update_apply, merge as update_merge, prepare as update_prepare
 else:
     from .build import build_group, plan_vms, run_all_groups
     from .evaluate import evaluate_manifest, explain_project, verify_project
     from .report import cgroup_path, merge_timings, monitor, render, resource_sample, run_phase, verify_results
-    from .update import merge as update_merge, prepare as update_prepare
+    from .update import apply_bundle as update_apply, merge as update_merge, prepare as update_prepare
 
 
 def add_state_argument(parser, *, state_required=False):
@@ -209,10 +209,10 @@ def build_parser():
     run_parser.add_argument("command", nargs=argparse.REMAINDER)
 
     # 7. update
-    update_parser = subparsers.add_parser("update", help="Prepare or merge verified multi-lane flake lockfile updates")
+    update_parser = subparsers.add_parser("update", help="Prepare, apply, or merge verified multi-lane flake lockfile updates")
     add_state_argument(update_parser, state_required=False)
     add_project_arguments(update_parser, include_scope=False)
-    update_parser.add_argument("operation", choices=["prepare", "merge"])
+    update_parser.add_argument("operation", choices=["prepare", "apply", "merge"])
     update_parser.add_argument(
         "--lane",
         default=None,
@@ -367,6 +367,12 @@ def main(argv=None):
                 lane=args.lane,
                 update_locks=args.update_locks,
                 override_inputs=args.override_inputs,
+            )
+            return 0
+        if args.operation == "apply":
+            update_apply(
+                project_dir=args.project_dir,
+                state=state,
             )
             return 0
         if args.operation == "merge":
