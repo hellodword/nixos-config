@@ -1,0 +1,886 @@
+{ inputs }:
+{ hostPkgs, ... }:
+let
+  locker = import ../../nix/desktop-lock.nix { pkgs = hostPkgs; };
+  wallpaperImages =
+    hostPkgs.runCommand "sway-wallpaper-fixture"
+      {
+        nativeBuildInputs = [ (hostPkgs.python3.withPackages (p: [ p.pillow ])) ];
+      }
+      ''
+        mkdir -p "$out"
+        python3 - "$out" <<'PY'
+        import sys
+        from pathlib import Path
+        from PIL import Image
+        root = Path(sys.argv[1])
+        Image.new("RGB", (64, 64), (40, 160, 70)).save(root / "personal.png")
+        Image.new("RGB", (64, 64), (40, 70, 180)).save(root / "second.jpg")
+        PY
+      '';
+  cliProbe = hostPkgs.writeText "check-cli-namespace.py" ''
+    import errno
+    import fcntl
+    import os
+    import subprocess
+    import sys
+    import time
+    from pathlib import Path
+
+    tool, command, public, runtime_canary, *private = sys.argv[1:]
+
+    def find_tool(child):
+        deadline = time.monotonic() + 30
+        while child.poll() is None and time.monotonic() < deadline:
+            descendants = [str(child.pid)]
+            while descendants:
+                pid = descendants.pop()
+                proc = Path("/proc") / pid
+                try:
+                    if (proc / "exe").readlink().name in (tool, f".{tool}-wrapped"):
+                        return proc
+                    descendants.extend((proc / "task" / pid / "children").read_text().split())
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+            time.sleep(0.05)
+        raise AssertionError(f"{tool} did not start (exit status {child.poll()})")
+
+    # A full stdout pipe holds even a short-lived CLI at its first write. Inspect
+    # the real executable's namespace and mounts, then let the command finish.
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd, "rb") as reader, os.fdopen(write_fd, "wb", buffering=0) as writer:
+        capacity = fcntl.fcntl(write_fd, fcntl.F_GETPIPE_SZ)
+        writer.write(b" " * capacity)
+        with subprocess.Popen(["sh", "-c", command], stdin=subprocess.DEVNULL, stdout=writer) as child:
+            writer.close()
+            try:
+                proc = find_tool(child)
+                assert not (proc / "ns/user").samefile("/proc/self/ns/user"), tool
+                root = proc / "root"
+                assert not (root / runtime_canary.lstrip("/")).exists(), (tool, runtime_canary)
+                for path in private:
+                    inside = root / path.lstrip("/")
+                    if tool == "bat":
+                        assert inside.read_bytes() == Path(path).read_bytes(), (tool, path)
+                    else:
+                        assert not inside.exists() or inside.samefile("/dev/null"), (tool, path)
+                visible = root / public.lstrip("/")
+                if tool in ("qrencode", "nix-locate"):
+                    assert not visible.exists(), (tool, public)
+                else:
+                    assert visible.read_text() == "workspace-canary", (tool, public)
+                if tool == "bat":
+                    assert not (proc / "ns/net").samefile("/proc/self/ns/net"), tool
+                    try:
+                        with visible.open("r+b"):
+                            raise AssertionError(f"{tool} has write access to {public}")
+                    except OSError as exc:
+                        assert exc.errno == errno.EROFS, exc
+            finally:
+                output = reader.read()
+            assert child.wait() == 0 and len(output) > capacity, tool
+            if tool == "bat":
+                for path in (public, *private):
+                    assert Path(path).read_bytes() in output[capacity:], (tool, path)
+  '';
+in
+{
+  name = "sway-desktop";
+  enableOCR = true;
+  globalTimeout = 1800;
+  qemu.forceAccel = true;
+  node.pkgsReadOnly = false;
+  node.specialArgs = { inherit inputs; };
+  nodes.sway =
+    { pkgs, lib, ... }:
+    let
+      python = pkgs.python3.withPackages (p: [ p.selenium ]);
+    in
+    {
+      imports = [
+        (import ./background.nix { scenario = "sway"; })
+        ../fixtures/vm-sops.nix
+        ../../profiles/laptop/persistence.nix
+        ../../modules/core/home.nix
+        ../../modules/core/cli.nix
+        ../../modules/network/connections.nix
+        ../../modules/desktop/workstation.nix
+        ../../modules/desktop/fonts.nix
+        ../../modules/services/android.nix
+      ];
+      _module.args.userName = "desktop";
+      time.timeZone = "America/New_York";
+      boot.kernelPackages = pkgs.linuxPackages_6_18;
+      virtualisation = {
+        memorySize = 3072;
+        cores = 2;
+        diskSize = 2048;
+        qemu.options = [
+          "-cpu host"
+          "-vga none -device virtio-gpu-pci,xres=1920,yres=1080"
+        ];
+        emptyDiskImages = [ 1024 ];
+        fileSystems."/persist" = {
+          device = "/dev/vdb";
+          fsType = "ext4";
+          autoFormat = true;
+          neededForBoot = true;
+        };
+      };
+      systemd.user.services.swayidle.serviceConfig.ExecStart =
+        lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
+      programs.firejail.enable = true;
+      home-manager.users.desktop = {
+        home.stateVersion = "22.11";
+        site.apps.firefoxOnly = true;
+      };
+      users.users.desktop = {
+        isNormalUser = true;
+        uid = 1000;
+        password = "synthetic-fixture-only";
+      };
+      site = {
+        desktop.enable = true;
+        cli.enable = true;
+        android.adb.enable = true;
+      };
+      services.displayManager.sddm.settings.Users.MaximumUid = 1000;
+      hardware.graphics.enable = true;
+      environment.variables = {
+        WLR_BACKENDS = "drm,libinput,headless";
+        WLR_HEADLESS_OUTPUTS = "0";
+        WLR_RENDERER = "pixman";
+        LIBGL_ALWAYS_SOFTWARE = "1";
+      };
+      environment.systemPackages = [
+        pkgs.jq
+        pkgs.glib
+        pkgs.xdg-utils
+        pkgs.procps
+        pkgs.pipewire
+        pkgs.geckodriver
+        (pkgs.writeShellScriptBin "firefox-e2e" ''
+          exec ${python}/bin/python3 ${./firefox.py} "$@"
+        '')
+      ];
+      systemd.services.application-website = {
+        wantedBy = [ "multi-user.target" ];
+        serviceConfig = {
+          DynamicUser = true;
+          ExecStart = "${pkgs.python3}/bin/python3 ${../fixtures/applications/website.py}";
+        };
+      };
+    };
+  testScript = ''
+    import json
+    import re
+    import runpy
+    import shlex
+    import subprocess
+    import sys
+    import tempfile
+    import time
+    import traceback
+    import uuid
+    from datetime import timedelta
+    from pathlib import Path
+
+
+    key_delay = timedelta(milliseconds=150)
+    gui = runpy.run_path("${inputs.infra.lib.testing.guiPy}")
+    runtime = runpy.run_path("${inputs.infra.lib.testing.runtimePy}")
+    visible, login = gui["visible"], gui["login"]
+    power_menu = runpy.run_path("${./power_menu.py}")
+
+    def user(machine, command, timeout=60):
+        return machine.succeed(machine.session_query(command), timeout=timedelta(seconds=timeout + 10))
+
+    def process(name):
+        return "pgrep -u 1000 -f " + shlex.quote(r"^([^ ]*/)?\.?" + re.escape(name) + r"(-wrapped)?( |$)")
+
+    def unlock(machine, screenshot=None):
+        with machine.input_lock:
+            if machine.execute(process("swaylock"))[0] == 0:
+                machine.wait_until_succeeds(
+                    "pid=$(" + process("swaylock") + " | tail -n 1) && test -n \"$pid\" && grep -qE '/dev/shm/|memfd:' \"/proc/$pid/maps\" && "
+                    + machine.session_query("swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .type? != \"workspace\")] | length == 0'"),
+                    timeout=30,
+                )
+                time.sleep(0.25)
+                if screenshot:
+                    machine.screenshot(screenshot)
+                machine.send_key("ctrl-u", delay=key_delay)
+                machine.send_chars("synthetic-fixture-only", delay=key_delay)
+                machine.send_key("ret", delay=key_delay)
+                machine.wait_until_fails(process("swaylock"), timeout=30)
+
+    layout_query = '[.[] | select(.active) | {key: .name, value: {active, scale, rect, current_mode, transform}}] | from_entries'
+
+    def display_layout(machine):
+        return json.loads(user(machine, "swaymsg -t get_outputs | jq " + shlex.quote(layout_query)))
+
+    def assert_display_layout(machine, expected):
+        query = '(' + layout_query + ') == ' + json.dumps(expected)
+        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e " + shlex.quote(query)), timeout=30)
+
+    def bar_pixels(machine, raw):
+        machine.capture_ppm(raw)
+        width, height = gui["ppm_dimensions"](raw)
+        pixels = subprocess.check_output(["magick", str(raw), "-crop", f"{width}x1+0+3", "-depth", "8", "RGB:-"], timeout=10)
+        return width, height, pixels
+
+    def click_eye(machine, color, expected):
+        with tempfile.TemporaryDirectory() as temporary:
+            raw = Path(temporary) / "eye.ppm"
+            width, height, pixels = bar_pixels(machine, raw)
+            positions = [x for x in range(width) if pixels[3 * x : 3 * x + 3] == bytes.fromhex(color)]
+            assert positions, "Idle inhibitor button is not visible"
+            x = positions[len(positions) // 2]
+            machine.click(x, 12, width, height)
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                machine.capture_ppm(raw, timeout=gui["remaining"](deadline))
+                pixel = subprocess.check_output(
+                    ["magick", str(raw), "-crop", f"1x1+{x}+3", "-depth", "8", "RGB:-"],
+                    timeout=gui["remaining"](deadline),
+                )
+                if pixel == bytes.fromhex(expected):
+                    return
+                time.sleep(0.1)
+            raise AssertionError("Idle inhibitor button did not change state")
+
+    def wallpaper_visible(machine):
+        selected = Path(user(machine, "cat ~/.local/state/site-wallpaper/current").strip()).name
+        expected = {"personal.png": (40, 160, 70), "second.jpg": (40, 70, 180)}[selected]
+        user(machine, "swaymsg workspace 9")
+        with tempfile.TemporaryDirectory() as temporary:
+            raw = Path(temporary) / "background.ppm"
+            deadline = time.monotonic() + 20
+            while True:
+                machine.capture_ppm(raw, timeout=gui["remaining"](deadline))
+                width, height = gui["ppm_dimensions"](raw)
+                pixel = subprocess.check_output(
+                    ["magick", str(raw), "-crop", f"1x1+{width // 3}+{height // 2}", "-depth", "8", "RGB:-"],
+                    timeout=gui["remaining"](deadline),
+                )
+                if len(pixel) == 3 and all(abs(a - b) < 5 for a, b in zip(pixel, expected)):
+                    break
+                assert time.monotonic() < deadline, (selected, list(pixel))
+                time.sleep(0.2)
+        user(machine, "swaymsg workspace 1")
+        return selected
+
+    def power_workloads(machine):
+        machine.succeed(
+            "systemd-run --unit=vm-workload --property=User=nobody ${hostPkgs.qemu}/bin/qemu-system-x86_64 -machine none -display none -nodefaults -S"
+        )
+        machine.wait_for_unit("vm-workload.service")
+        power_menu["blocked"](machine, user, visible, "Reboot", "QEMU", shortcut=True)
+        machine.succeed("systemctl stop vm-workload.service")
+        machine.succeed("systemd-run --unit=backup-prerequisite --no-block --property=Type=oneshot sleep 600")
+        machine.succeed(
+            "systemd-run --unit=site-backup-fixture-backup --no-block --property=After=backup-prerequisite.service --property=Type=oneshot sleep 600"
+        )
+        power_menu["blocked"](machine, user, visible, "Power off", "site-backup-fixture-backup", shortcut=True)
+        machine.succeed("systemctl stop backup-prerequisite.service")
+        machine.wait_until_succeeds(
+            "systemctl show site-backup-fixture-backup.service -p MainPID --value | grep -v '^0$'",
+            timeout=30,
+        )
+        power_menu["blocked"](machine, user, visible, "Reboot", "site-backup-fixture-backup", shortcut=True)
+        machine.succeed("systemctl stop site-backup-fixture-backup.service")
+
+    def input_json(machine, name, value):
+        path = "/home/desktop/application-workspace/" + name
+        machine.succeed(
+            "printf '%s' "
+            + shlex.quote(json.dumps(value, ensure_ascii=False))
+            + " > "
+            + path
+            + ".pending && mv "
+            + path
+            + ".pending "
+            + path,
+            timeout=10,
+        )
+
+    def input_actions(machine, actions, window, request_id=None, observe=None):
+        started = time.monotonic()
+        deadline = started + 90
+        events = []
+        phase = "focus"
+        last = None
+
+        def event(stage, **details):
+            nonlocal phase
+            phase = stage
+            record = {"id": request_id, "phase": stage, "seconds": time.monotonic() - started, **details}
+            events.append(record)
+            if request_id:
+                input_json(machine, "input-progress.json", record)
+
+        def received(index, stage):
+            nonlocal last
+            event(stage, action=index)
+            while time.monotonic() < deadline:
+                if observe:
+                    last = observe(stage)
+                else:
+                    status, text = machine.execute(
+                        "cat /home/desktop/application-workspace/input-observed.json",
+                        timeout=gui["remaining"](deadline),
+                    )
+                    last = json.loads(text) if status == 0 else None
+                    if last and last.get("id") == request_id and last.get("error"):
+                        raise AssertionError(last["error"])
+                    if last and (last.get("id"), last.get("action"), last.get("phase")) != (request_id, index, stage):
+                        last = None
+                if last and last.get("ready"):
+                    event(stage + "-received", observed=last)
+                    return
+                time.sleep(0.1)
+            raise AssertionError(f"Input {stage} timed out: {last!r}")
+
+        with machine.input_lock:
+            try:
+                with machine.action(deadline):
+                    while time.monotonic() < deadline:
+                        focused: str = gui["focused_window"](machine, machine.session_query, deadline)
+                        last = focused
+                        if re.search(window, focused, re.I):
+                            break
+                        time.sleep(0.1)
+                    else:
+                        raise AssertionError(f"Window focus timed out: {last!r}")
+                    event("focused", window=last)
+                    for index, action in enumerate(actions):
+                        if "powerGuard" in action:
+                            power_menu["blocked"](machine, user, visible, "Log out", action["powerGuard"])
+                        elif "pinyin" in action:
+                            event("activating", action=index)
+                            state = gui["input_method"](machine, machine.session_query, True, deadline)
+                            event("activated", **state)
+                            machine.send_chars(action["pinyin"], delay=key_delay)
+                            if observe is None:
+                                received(index, "preedit")
+                            if "candidateScreenshot" in action:
+                                machine.screenshot(machine.name + "-" + action["candidateScreenshot"])
+                            machine.send_chars(" ", delay=key_delay)
+                            received(index, "committed")
+                            event("deactivating")
+                            state = gui["input_method"](machine, machine.session_query, False, deadline)
+                            event("deactivated", **state)
+                        else:
+                            event("english", action=index)
+                            gui["input_method"](machine, machine.session_query, False, deadline)
+                            if "key" in action:
+                                machine.send_key(action["key"], delay=key_delay)
+                            else:
+                                machine.send_chars(action["text"], delay=key_delay)
+                    event("complete")
+                    return True
+            except Exception as error:
+                failed_phase = phase
+                details = {"observed": last}
+                with machine.action(time.monotonic() + 60):
+                    runtime["collect_failure"](
+                        error,
+                        [
+                            (
+                                machine,
+                                "input-context",
+                                machine.session_query(
+                                    "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 DebugInfo"
+                                ),
+                            ),
+                            (machine, "input-journal", "journalctl _UID=1000 -n 60 --no-pager"),
+                        ],
+                        [machine],
+                    )
+                try:
+                    event("error", error=f"Input {failed_phase}: {error}", **details)
+                except Exception as reporting_error:
+                    error.add_note("Publishing input failure: " + str(reporting_error))
+                    raise error
+                if request_id:
+                    return False
+                raise
+            finally:
+                destination = Path(machine.out_dir) / (
+                    machine.name + "-input-" + (request_id or str(time.monotonic_ns())) + ".json"
+                )
+                destination.write_text(json.dumps(events, ensure_ascii=False, indent=2))
+
+    def exercise_launchers(machine):
+        with machine.input_lock:
+            machine.send_key("meta_l-d", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun")
+            machine.send_chars("private", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun", typed="private", unique=True)
+            machine.send_key("esc", delay=key_delay)
+            machine.wait_until_fails(r"pgrep -u 1000 -f '^([^ ]*/)?\.?rofi(-wrapped)?( |$)'", timeout=15)
+
+            machine.send_key("meta_l-d", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun")
+            machine.send_chars("kitty", delay=key_delay)
+            power_menu["ready"](machine, visible, "drun", typed="kitty", unique=True)
+            machine.send_key("ret", delay=key_delay)
+
+        capture = [
+            "printf ready > ~/application-workspace/terminal-ready",
+            "IFS= read -r -n 2 value",
+            "printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt",
+        ]
+        user(machine, "printf '%s\\n' " + shlex.join(capture) + " > /tmp/kitty-capture")
+        focused_kitty = (
+            'first(.. | objects | select(.focused? == true) | '
+            'select(((.app_id // .window_properties.class // "") | ascii_downcase) == "kitty") | .pid)'
+        )
+        machine.wait_until_succeeds(
+            machine.session_query(
+                "kitty_pid=$(swaymsg -t get_tree | jq -e " + shlex.quote(focused_kitty) + ") && "
+                'shell_pid=$(ps --ppid "$kitty_pid" -o pid=,tpgid=,state=,comm= | '
+                "awk '$1 == $2 && $3 == \"S\" && $4 == \"bash\" {print $1}') && "
+                'test -n "$shell_pid" && ! pgrep -P "$shell_pid"'
+            ),
+            timeout=60,
+        )
+        machine.screenshot(machine.name + "-kitty-prompt")
+        input_actions(machine, [{"text": "sh /tmp/kitty-capture\n"}], "kitty")
+        machine.wait_until_succeeds("test -f /home/desktop/application-workspace/terminal-ready", timeout=30)
+
+        def terminal_received(_stage):
+            status, text = machine.execute("cat /home/desktop/application-workspace/terminal.txt", timeout=10)
+            return {"ready": status == 0 and text == "你好\n", "text": text}
+
+        input_actions(machine, [{"pinyin": "nihao"}], "kitty", observe=terminal_received)
+        machine.wait_until_succeeds("grep -Fx '你好' /home/desktop/application-workspace/terminal.txt", timeout=30)
+        with machine.input_lock:
+            machine.send_chars("exit\n", delay=key_delay)
+            machine.wait_until_fails(process("kitty"), timeout=30)
+            machine.send_key("meta_l-shift-d", delay=key_delay)
+            power_menu["ready"](machine, visible, "run")
+            user(machine, "printf '%s\\n' 'printf launched > ~/application-workspace/rofi-command.txt; sleep 2' > /tmp/rofi-launch")
+            command = "kitty --title Rofi-command sh /tmp/rofi-launch"
+            try:
+                user(
+                    machine,
+                    "systemd-run --user --collect --unit=rofi-command-clipboard --property=Type=forking desktop-copy "
+                    + shlex.quote(command),
+                )
+                machine.wait_until_succeeds(
+                    machine.session_query('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)),
+                    timeout=10,
+                )
+                machine.send_key("ctrl-v", delay=key_delay)
+                visible(machine, r"run:?\s+" + re.escape(command), region=power_menu["REGION"])
+                machine.send_key("ctrl-ret", delay=key_delay)
+                machine.wait_until_succeeds("grep -Fx launched /home/desktop/application-workspace/rofi-command.txt", timeout=30)
+            finally:
+                user(machine, "systemctl --user stop rofi-command-clipboard.service")
+        machine.wait_until_fails(process("kitty"), timeout=30)
+
+    def exercise_sway_session(machine):
+        user(
+            machine,
+            "gdbus call --session --dest org.freedesktop.portal.Desktop "
+            "--object-path /org/freedesktop/portal/desktop "
+            "--method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.Settings version",
+        )
+        assert user(machine, "xdg-mime query default application/pdf").strip() == "firefox.desktop"
+        assert user(machine, "xdg-mime query default text/html").strip() == "firefox.desktop"
+
+        user(machine, "timeout 20 pw-cli info 0")
+        machine.wait_until_succeeds(
+            machine.session_query("systemctl --user is-active pipewire.service wireplumber.service"),
+            timeout=60,
+        )
+
+        assert wallpaper_visible(machine) == "personal.png"
+        user(machine, "systemctl --user start site-wallpaper.service")
+        assert wallpaper_visible(machine) == "second.jpg"
+        user(machine, "swaymsg reload")
+        assert wallpaper_visible(machine) == "second.jpg"
+
+        primary = json.loads(user(machine, "swaymsg -t get_outputs"))[0]["name"]
+        kanshi_cfg = (
+            f"profile single {{\n  output {primary} mode 1920x1080 position 0,0 scale 1.0\n}}\n"
+            f"profile dual {{\n  output {primary} mode 1920x1080 position 0,0 scale 1.0\n"
+            "  output HEADLESS-1 position 1920,0 scale 1.5\n}\n"
+        )
+        user(machine, "printf '%s' " + shlex.quote(kanshi_cfg) + " > ~/.config/kanshi/config && kanshictl reload")
+        saved_single = display_layout(machine)
+        user(machine, "swaymsg create_output")
+        machine.wait_until_succeeds(
+            machine.session_query(
+                "swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .active and .scale == 1.5 and .rect.x == 1920)'"
+            ),
+            timeout=30,
+        )
+        user(machine, "swaymsg output HEADLESS-1 unplug")
+        assert_display_layout(machine, saved_single)
+
+        user(machine, "systemctl --user stop mako.service")
+        machine.wait_until_fails(process("mako"), timeout=30)
+        user(machine, "notify-send --expire-time=0 --app-name=Desktop-check 'Desktop ready' '中文通知 · Session services ready'")
+        owner = (
+            user(
+                machine,
+                "busctl --user call org.freedesktop.DBus /org/freedesktop/DBus org.freedesktop.DBus GetConnectionUnixProcessID s org.freedesktop.Notifications",
+            )
+            .strip()
+            .split()[1]
+        )
+        assert owner in machine.succeed(process("mako")).splitlines(), owner
+        visible(machine, "Desktop ready", timeout=30)
+        machine.screenshot("sway-notification")
+        user(machine, "makoctl dismiss -a")
+
+        user(machine, "swaymsg exec 'desktop-shot screen copy'")
+        machine.wait_until_succeeds(
+            machine.session_query("wl-paste --type image/png > /run/user/1000/screenshot.png"),
+            timeout=30,
+        )
+        machine.succeed("test $(od -An -tx1 -N8 /run/user/1000/screenshot.png | tr -d ' \\n') = 89504e470d0a1a0a")
+        user(machine, "desktop-shot screen save; test -s ~/Pictures/$(ls -t ~/Pictures | head -n1)")
+
+        machine.resume_idle()
+        click_eye(machine, "2d3436", "ecf0f1")
+        machine.sleep(14)
+        machine.fail(process("swaylock"))
+        machine.send_key("meta_l-semicolon", delay=key_delay)
+        machine.wait_until_succeeds(process("swaylock"), timeout=30)
+        unlock(machine, screenshot="sway-manual-lock")
+        click_eye(machine, "ecf0f1", "2d3436")
+        machine.move_pointer(960, 540, 1920, 1080)
+        machine.send_key("ctrl", delay=key_delay)
+        machine.wait_until_succeeds(process("swaylock"), timeout=25)
+        unlock(machine, screenshot="sway-idle-lock")
+        machine.inhibit_idle()
+
+        power_workloads(machine)
+        exercise_launchers(machine)
+
+    def exercise_adb(machine, hidden):
+        unit = "adb-server.service"
+        user(machine, f'cd ~ && systemctl --user start {unit} && test "$(stat -c %a .android)" = 700 && adb kill-server')
+        state_mount = machine.succeed("systemd-escape --path --suffix=mount /home/desktop/.android").strip()
+        machine.succeed(f"systemctl stop {state_mount}")
+        try:
+            devices = user(machine, "cd ~ && rm -rf -- .android && test ! -e .android && adb devices")
+            assert "List of devices attached" in devices.splitlines(), devices
+            user(
+                machine,
+                f'systemctl --user is-active {unit} && test "$(stat -c %a ~/.android)" = 700 && '
+                'test -s ~/.android/adbkey && test "$(stat -c %a ~/.android/adbkey)" = 600',
+            )
+            pid = int(user(machine, f"systemctl --user show {unit} --property=MainPID --value"))
+            assert pid > 1, pid
+            root = f"/proc/{pid}/root"
+            key = "/home/desktop/.android/adbkey"
+            machine.succeed(f"test {root}{key} -ef {key}")
+            for path in hidden:
+                machine.succeed(f"test ! -e {root}{path}")
+        finally:
+            try:
+                user(machine, "adb kill-server")
+            finally:
+                machine.succeed(f"systemctl start {state_mount}")
+        assert user(machine, f"systemctl --user show {unit} --property=ActiveState --value").strip() == "inactive"
+
+    def exercise_sandboxes(machine):
+        home = "/home/desktop"
+        repo = home + "/dev/workspace/sandbox-fixture"
+        public = repo + "/ordinary.txt"
+        persist = "/persist/firejail-canary.txt"
+        ssh = home + "/.ssh/sandbox-canary"
+        backup = home + "/backups/sandbox-canary"
+        gnupg = "/run/user/1000/gnupg/sandbox-canary"
+        private = [persist, ssh, backup, repo + "/.secrets/canary", repo + "/keys.txt"]
+        machine.succeed(f"printf firejail-persist-canary > {persist} && chmod 0644 {persist}")
+        user(
+            machine,
+            f"git init -q {repo} && mkdir -p ~/.ssh ~/backups ~/Documents ~/Downloads ~/share "
+            f"/run/user/1000/gnupg {repo}/.secrets && "
+            f"printf workspace-canary > {public}",
+        )
+        for path in [*private[1:], gnupg]:
+            user(machine, f"printf private-canary > {path}")
+        for path in [*private, gnupg, public]:
+            user(machine, f"test -s {path} && test -r {path}")
+
+        firefox_exe = user(machine, 'realpath -e -- "$(command -v firefox)"').strip()
+        launch = user(machine, f"sed -n '/^exec /p' {shlex.quote(firefox_exe)}")
+        argv = shlex.split(launch)
+        assert argv[:2] == ["exec", "/run/wrappers/bin/firejail"], launch
+        (firefox_profile,) = [arg for arg in argv if arg.startswith("--profile=")]
+        user(machine, shlex.join(["/run/wrappers/bin/firejail", "--quiet", firefox_profile, "--", "sh", "-ec", f"test ! -e {persist}"]))
+
+        user(
+            machine,
+            "grep -qi arkenfox ~/.config/mozilla/firefox/default/user.js && "
+            "! grep -Eq '^[[:space:]]*user_pref\\(\"privacy\\.clearOnShutdown' ~/.config/mozilla/firefox/default/user.js",
+        )
+        user(
+            machine,
+            "${hostPkgs.python3}/bin/python3 -c "
+            + shlex.quote(
+                "import json, pathlib, zipfile\n"
+                "ext_dir = pathlib.Path.home() / '.config/mozilla/firefox/default/extensions'\n"
+                "xpis = list(ext_dir.glob('*.xpi'))\n"
+                "assert len(xpis) == 1, xpis\n"
+                "with zipfile.ZipFile(xpis[0]) as zf:\n"
+                "    manifest = json.loads(zf.read('manifest.json'))\n"
+                'assert "violentmonkey" in manifest.get("name", "").lower() or '
+                'manifest.get("browser_specific_settings", {}).get("gecko", {}).get("id") == "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}", manifest\n'
+            ),
+        )
+
+        original_localtime = machine.succeed("readlink /etc/localtime").strip()
+        try:
+            machine.succeed("ln -sfn /etc/zoneinfo/Asia/Tokyo /etc/localtime")
+            xpcshell_expr = (
+                "const sb = Cu.Sandbox(Services.scriptSecurityManager.getSystemPrincipal(), { wantGlobalProperties: [] }); "
+                'print(Cu.evalInSandbox("JSON.stringify([Intl.DateTimeFormat().resolvedOptions().timeZone, new Date(Date.UTC(2026, 0, 15)).getTimezoneOffset()])", sb)); '
+                "quit(0);"
+            )
+            tokyo_out = user(machine, f"firefox --xpcshell -e {shlex.quote(xpcshell_expr)} 2>/dev/null").strip().splitlines()[-1]
+            assert json.loads(tokyo_out) == ["Asia/Tokyo", -540], tokyo_out
+            london_out = user(machine, f"TZ=Europe/London firefox --xpcshell -e {shlex.quote(xpcshell_expr)} 2>/dev/null").strip().splitlines()[-1]
+            assert json.loads(london_out) == ["Europe/London", 0], london_out
+        finally:
+            machine.succeed(f"ln -sfn {shlex.quote(original_localtime)} /etc/localtime")
+
+        for tool, args in (
+            ("rg", ["workspace-canary", "ordinary.txt"]),
+            ("fd", ["ordinary.txt"]),
+            ("bat", ["--paging=never", "--style=plain", "ordinary.txt", *private]),
+            ("7z", ["i"]),
+            ("sqlite3", [":memory:", "select 1"]),
+            ("qrencode", ["sandbox-fixture"]),
+            ("nix-locate", ["--version"]),
+        ):
+            command = machine.session_query(f"cd {repo} && exec " + shlex.join([tool, *args]))
+            machine.succeed(
+                shlex.join(["${hostPkgs.python3}/bin/python3", "${cliProbe}", tool, command, public, gnupg, *private]),
+                timeout=60,
+            )
+        user(machine, f"cd {repo} && TERM=xterm-kitty ${hostPkgs.python3}/bin/python3 ${../integration/bwrap_sandbox.py} --bat-pager")
+        exercise_adb(machine, [home + "/.ssh", home + "/dev", persist, gnupg])
+
+    def exercise_firefox(machine):
+        root = "/home/desktop/application-workspace"
+        execution = "firefox-" + uuid.uuid4().hex
+        exit_file = root + "/artifacts/" + execution + ".json"
+        unit = "application-" + execution
+        started = machine.succeed("date +%s", timeout=10).strip()
+        user(
+            machine,
+            "rm -f "
+            + " ".join(root + "/input-" + name + ".json" for name in ("request", "observed", "progress"))
+            + " "
+            + root
+            + "/input-complete",
+        )
+        command = (
+            "firefox-e2e; result=$?; printf "
+            + shlex.quote('{"id":"' + execution + '","status":%s}\n')
+            + ' "$result" > '
+            + exit_file
+            + ".pending; mv "
+            + exit_file
+            + ".pending "
+            + exit_file
+        )
+
+        def completed(result):
+            receipt = json.loads(result)
+            assert receipt["id"] == execution, "Firefox result belongs to another execution: " + result
+            if receipt["status"]:
+                status, state = machine.execute("cat " + root + "/artifacts/firefox-state.json", timeout=10)
+                detail = json.loads(state).get("failure") if status == 0 else None
+                raise AssertionError("firefox failed: " + json.dumps(detail or receipt, ensure_ascii=False))
+
+        poll_script = (
+            "${hostPkgs.python3}/bin/python3 -c "
+            + shlex.quote(
+                "import json, pathlib, subprocess\n"
+                f"exit_p = pathlib.Path({exit_file!r})\n"
+                f"req_p = pathlib.Path({(root + '/input-request.json')!r})\n"
+                "def read_opt(p):\n"
+                "    try:\n"
+                "        return p.read_text()\n"
+                "    except FileNotFoundError:\n"
+                "        return None\n"
+                "exit_txt = read_opt(exit_p)\n"
+                "active = True\n"
+                "req = None\n"
+                "if exit_txt is None:\n"
+                f"    proc = subprocess.run(['systemctl', '--user', 'is-active', {unit + '.service'!r}], capture_output=True, text=True)\n"
+                "    active = proc.returncode == 0\n"
+                "    state = proc.stdout.strip()\n"
+                "    if not active:\n"
+                "        exit_txt = read_opt(exit_p)\n"
+                "    else:\n"
+                "        raw_req = read_opt(req_p)\n"
+                "        if raw_req is not None:\n"
+                "            req = json.loads(raw_req)\n"
+                "else:\n"
+                "    state = 'done'\n"
+                "print(json.dumps({'exit': exit_txt, 'active': active, 'state': state, 'request': req}))\n"
+            )
+        )
+
+        try:
+            machine.succeed(
+                machine.session_command(
+                    "systemd-run --user --collect --property=RemainAfterExit=yes --property=TimeoutStopSec=15s --property=RuntimeMaxSec=360s --unit="
+                    + unit
+                    + " sh -c "
+                    + shlex.quote(command),
+                    timeout=60,
+                ),
+                timeout=timedelta(seconds=70),
+            )
+            deadline = time.monotonic() + 300
+            handled = None
+            while time.monotonic() < deadline:
+                poll_out = machine.succeed(machine.session_query(poll_script), timeout=min(30, max(1, deadline - time.monotonic())))
+                snapshot = json.loads(poll_out)
+                if snapshot["exit"] is not None:
+                    completed(snapshot["exit"])
+                    return
+                if not snapshot["active"]:
+                    status, result = machine.execute("test -f " + exit_file + " && cat " + exit_file, timeout=10)
+                    if status == 0:
+                        completed(result)
+                        return
+                    raise AssertionError("firefox stopped before producing its result: " + snapshot["state"])
+                request = snapshot["request"]
+                if request is not None and request["id"] != handled:
+                    if input_actions(machine, request["actions"], request["window"], request_id=request["id"]):
+                        machine.succeed(
+                            "printf '%s' "
+                            + shlex.quote(request["id"])
+                            + " > "
+                            + root
+                            + "/input-complete.pending; mv "
+                            + root
+                            + "/input-complete.pending "
+                            + root
+                            + "/input-complete",
+                            timeout=10,
+                        )
+                    handled = request["id"]
+                time.sleep(0.5)
+            raise AssertionError("firefox workflow timed out")
+        except Exception as error:
+            try:
+                status, state = machine.execute("cat " + root + "/artifacts/firefox-state.json", timeout=10)
+                if status == 0:
+                    error.add_note("Firefox state: " + state)
+            except Exception as capture_error:
+                error.add_note("Reading Firefox state: " + str(capture_error))
+            runtime["collect_failure"](
+                error,
+                [
+                    (machine, execution + "-journal", "journalctl -b --no-pager -o short-precise --since=@" + started + " _UID=1000 + COREDUMP_UID=1000"),
+                    (machine, execution + "-processes", "ps -u desktop -o pid,ppid,stat,etimes,cgroup,args"),
+                ],
+                [machine],
+            )
+            raise
+        finally:
+            original = sys.exception()
+            try:
+                status, loaded = machine.execute(
+                    machine.session_query("systemctl --user show " + shlex.quote(unit + ".service") + " -p LoadState --value"),
+                    timeout=10,
+                )
+                if loaded.strip() != "not-found":
+                    assert status == 0, "Reading Firefox unit: " + loaded
+                    user(machine, "systemctl --user stop " + shlex.quote(unit + ".service"), timeout=30)
+            except Exception as error:
+                if original is not None:
+                    original.add_note("Firefox cleanup: " + str(error))
+                else:
+                    raise
+
+    failures = []
+    machine = gui["Desktop"](sway)
+    try:
+        machine.start()
+        machine.wait_for_unit("persist.mount")
+        machine.wait_for_unit("home-manager-desktop.service")
+        machine.wait_for_unit("application-website.service")
+        machine.succeed(
+            "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors && "
+            "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
+            "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
+            "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
+        )
+        machine.succeed("install -d -o desktop -g desktop /home/desktop/Pictures/wallpaper /home/desktop/.local/state/site-wallpaper")
+        machine.succeed("install -o desktop -g desktop ${wallpaperImages}/personal.png /home/desktop/Pictures/wallpaper/personal.png")
+        machine.succeed("install -o desktop -g desktop ${wallpaperImages}/second.jpg /home/desktop/Pictures/wallpaper/second.jpg")
+        machine.succeed(
+            "runuser -u desktop -- sh -c 'printf %s /home/desktop/Pictures/wallpaper/personal.png > ~/.local/state/site-wallpaper/current'"
+        )
+
+        login(machine, screenshot="sddm-" + machine.name)
+        machine.wait_until_succeeds(process("sway"), timeout=180)
+        gui["wait_for_session"](machine, "sway", machine.session_command)
+        machine.wait_until_succeeds(
+            machine.session_query(
+                "systemctl --user is-active graphical-session.target desktop-health.timer site-sway.target waybar.service kanshi.service"
+            ),
+            timeout=60,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            raw = Path(directory) / "resolution.ppm"
+            machine.capture_ppm(raw)
+            assert gui["ppm_dimensions"](raw) == (1920, 1080), "Sway tests require a 1920x1080 desktop"
+
+        user(machine, "fcitx5-remote -c; mkdir -p ~/application-workspace/artifacts")
+        user(
+            machine,
+            "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 "
+            "SetConfig sv fcitx://config/addon/classicui 'a{sv}' 2 Theme s catppuccin-mocha-pink DarkTheme s catppuccin-mocha-pink",
+        )
+        user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Save")
+        machine.inhibit_idle()
+
+        for name, action in (
+            ("sway-session", lambda: exercise_sway_session(machine)),
+            ("sandbox-probes", lambda: exercise_sandboxes(machine)),
+            ("firefox", lambda: exercise_firefox(machine)),
+        ):
+            with subtest(machine.name + ": " + name):
+                action()
+                machine.screenshot(machine.name + "-" + name)
+    except Exception as error:
+        failures.append((machine.name, str(error)))
+        traceback.print_exc()
+        runtime["collect_failure"](
+            error,
+            [
+                (machine, "session", "journalctl -b _UID=1000 -n 100 --no-pager"),
+                (machine, "idle", machine.session_query("systemctl --user status swayidle")),
+            ],
+            [machine],
+        )
+    finally:
+        try:
+            machine.resume_idle()
+        except Exception as error:
+            failures.append((machine.name, "idle control: " + str(error)))
+        try:
+            machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "sway-artifacts-" + machine.name)
+        except Exception as error:
+            failures.append((machine.name, "evidence: " + str(error)))
+        try:
+            machine.shutdown()
+        except Exception as error:
+            failures.append((machine.name, "shutdown: " + str(error)))
+    assert not failures, failures
+  '';
+}

@@ -1,0 +1,435 @@
+{ inputs }:
+{ pkgs, lib, ... }:
+let
+  qtInput =
+    pkgs.runCommandCC "qt-input-fixture"
+      {
+        nativeBuildInputs = [
+          pkgs.pkg-config
+          pkgs.qt6.wrapQtAppsHook
+        ];
+        buildInputs = [
+          pkgs.qt6.qtbase
+          pkgs.qt6.qtwayland
+        ];
+      }
+      ''
+        mkdir -p "$out/bin"
+        $CXX ${../fixtures/qt_input.cpp} $(pkg-config --cflags --libs Qt6Widgets) -o "$out/bin/qt-input-fixture"
+        wrapQtApp "$out/bin/qt-input-fixture"
+      '';
+  identityDirectory = "/home/desktop/.local/state/identity-fixture";
+  identitySource = "/persist/home/desktop/.local/state/identity-fixture/identity.yaml";
+  identityFixture = "${
+    pkgs.python3.withPackages (ps: [ ps.pyyaml ])
+  }/bin/python3 ${../fixtures/gpg_identity.py}";
+  swayKernelPackages = pkgs.linuxPackages_6_18;
+  swayKernelPrefix = lib.escapeRegex (lib.versions.majorMinor swayKernelPackages.kernel.version);
+in
+{
+  name = "boot-persist";
+  enableOCR = true;
+  globalTimeout = 1800;
+  qemu.forceAccel = true;
+  node.pkgsReadOnly = false;
+  node.specialArgs = { inherit inputs; };
+  nodes.sway = {
+    imports = [
+      (import ./background.nix { scenario = "boot-persist"; })
+      ../fixtures/vm-sops.nix
+      ../../profiles/laptop/boot.nix
+      ../../profiles/laptop/persistence.nix
+      ../../modules/core/home.nix
+      ../../modules/core/cli.nix
+      ../../modules/network/connections.nix
+      ../../modules/desktop/workstation.nix
+      ../../modules/desktop/fonts.nix
+      ../../modules/services/virtualbox.nix
+    ];
+    _module.args = {
+      userName = "desktop";
+    };
+    time.timeZone = "America/New_York";
+    virtualisation = {
+      memorySize = 2048;
+      cores = 2;
+      diskSize = 2048;
+      qemu.options = [ "-vga none -device virtio-gpu-pci" ];
+      # /dev/vdb backs /persist across reboots. /dev/vdc holds the LUKS root.
+      emptyDiskImages = [
+        512
+        1024
+      ];
+      useBootLoader = true;
+      mountHostNixStore = true;
+      useEFIBoot = true;
+      fileSystems."/persist" = {
+        device = "/dev/vdb";
+        fsType = "ext4";
+        autoFormat = true;
+        neededForBoot = true;
+      };
+    };
+    boot.kernelPackages = swayKernelPackages;
+    boot.loader.systemd-boot.enable = true;
+    # Keep the test driver's serial logs while displaying the graphical
+    # passphrase prompt on the VM's framebuffer.
+    boot.kernelParams = [ "plymouth.ignore-serial-consoles" ];
+    boot.initrd.kernelModules = [ "virtio_gpu" ];
+    specialisation.boot-luks.configuration = {
+      imports = [ ../../hosts/laptop2/secureboot.nix ];
+      boot.initrd.luks.devices = lib.mkVMOverride {
+        cryptroot.device = "/dev/vdc";
+      };
+      virtualisation.rootDevice = "/dev/mapper/cryptroot";
+    };
+    site.virtualbox.enable = true;
+    home-manager.users.desktop.home.stateVersion = "22.11";
+    users.users.desktop = {
+      isNormalUser = true;
+      uid = 1000;
+      password = "synthetic-fixture-only";
+    };
+    site.desktop.enable = true;
+    site.connections.enable = true;
+    boot.kernelModules = [ "mac80211_hwsim" ];
+    # qemu-vm disables wireless with mkVMOverride. NetworkManager uses the
+    # real supplicant D-Bus backend against the simulated radio driver.
+    networking.wireless.enable = lib.mkOverride 0 true;
+    site.cli = {
+      enable = true;
+      identityFile = identitySource;
+    };
+    systemd.services.site-identity.unitConfig.ConditionPathExists = identitySource;
+    environment.persistence."/persist".users.desktop.directories = [
+      ".local/state/identity-fixture"
+    ];
+    services.openssh = {
+      enable = true;
+      settings.PasswordAuthentication = false;
+    };
+    networking.networkmanager.ensureProfiles = {
+      environmentFiles = [ "/etc/fixture-wifi-env" ];
+      profiles.baseline = {
+        connection = {
+          id = "synthetic-baseline";
+          uuid = "cb4a1532-b748-46ad-8844-26c2fac8cb08";
+          type = "wifi";
+        };
+        wifi.ssid = "$WIFI_SSID";
+        wifi-security = {
+          key-mgmt = "wpa-psk";
+          psk = "$WIFI_PASSWORD";
+        };
+        ipv4.method = "auto";
+        ipv6.method = "auto";
+      };
+    };
+    environment.etc.fixture-wifi-env.text = ''
+      WIFI_SSID=synthetic-baseline
+      WIFI_PASSWORD=synthetic-passphrase
+    '';
+    hardware.graphics.enable = true;
+    services.displayManager.sddm.settings.Users.MaximumUid = 1000;
+    environment.variables = {
+      WLR_BACKENDS = "drm,libinput,headless";
+      WLR_HEADLESS_OUTPUTS = "0";
+      WLR_RENDERER = "pixman";
+      LIBGL_ALWAYS_SOFTWARE = "1";
+    };
+    environment.systemPackages = [
+      pkgs.jq
+      pkgs.libsecret
+      pkgs.glib
+      pkgs.procps
+      pkgs.kdePackages.kconfig
+      pkgs.cryptsetup
+      pkgs.sbctl
+      qtInput
+    ];
+  };
+  testScript = ''
+    import json
+    import re
+    import runpy
+    import shlex
+    import time
+    import traceback
+    from datetime import timedelta
+
+
+    def user(machine, command, fail=False):
+        return (machine.fail if fail else machine.succeed)(machine.session_query(command))
+
+    def identity_fixture(machine, operation):
+        return user(machine, "${identityFixture} " + operation + " --directory ${identityDirectory}")
+
+    def identity_ready(machine, retained=()):
+        options = "".join(" --retained " + purpose for purpose in retained)
+        machine.wait_until_succeeds(
+            machine.session_query("${identityFixture} verify --directory ${identityDirectory}" + options),
+            timeout=30,
+        )
+        for purpose in ("github", "local"):
+            assert user(machine, "ssh -n fixture-" + purpose + " whoami").strip() == "desktop"
+
+    def process(name):
+        return "pgrep -u 1000 -f " + shlex.quote(r"^([^ ]*/)?\.?" + re.escape(name) + r"(-wrapped)?( |$)")
+
+    gui = runpy.run_path("${inputs.infra.lib.testing.guiPy}")
+    runtime = runpy.run_path("${inputs.infra.lib.testing.runtimePy}")
+    visible, login = gui["visible"], gui["login"]
+    power_menu = runpy.run_path("${./power_menu.py}")
+
+    def login_session(machine, *, screenshot=None):
+        login(machine, screenshot=screenshot)
+        machine.wait_until_succeeds(process("sway"), timeout=180)
+        gui["wait_for_session"](machine, "sway", machine.session_command)
+        machine.wait_until_succeeds(
+            machine.session_query("systemctl --user is-active graphical-session.target site-sway.target"),
+            timeout=60,
+        )
+        machine.inhibit_idle()
+
+    controller = "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 "
+    learned_files = "sha256sum /persist/home/desktop/.local/share/fcitx5/pinyin/{user.dict,user.history}"
+
+    def exercise_qt_input(machine):
+        user(
+            machine,
+            "rm -f /run/user/1000/ime-state.json /run/user/1000/ime-result; "
+            "systemd-run --user --collect --unit=ime-fixture sh -c 'QT_QPA_PLATFORM=wayland qt-input-fixture > /run/user/1000/ime-result'",
+        )
+        deadline = time.monotonic() + 90
+        with machine.input_lock, machine.action(deadline):
+            machine.wait_until_succeeds(
+                machine.session_query("swaymsg '[title=\"^Native-input-check$\"] focus'"),
+                timeout=gui["remaining"](deadline),
+            )
+            machine.wait_until_succeeds("jq -e .focused /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
+            machine.screenshot(machine.name + "-input-ready")
+            gui["input_method"](machine, machine.session_query, True, deadline)
+            machine.send_chars("nihao")
+            machine.wait_until_succeeds(
+                "jq -e '.preedit | test(\"^ni.?hao$|^你好$\")' /run/user/1000/ime-state.json",
+                timeout=gui["remaining"](deadline),
+            )
+            machine.send_chars(" ")
+            machine.wait_until_succeeds(
+                "jq -e '.text == \"你好\" and .preedit == \"\"' /run/user/1000/ime-state.json",
+                timeout=gui["remaining"](deadline),
+            )
+            machine.send_key("ret")
+            machine.wait_until_succeeds(machine.session_query("test -s /run/user/1000/ime-result"), timeout=30)
+            entered = user(machine, "cat /run/user/1000/ime-result").strip()
+        assert entered == "你好", entered
+        user(machine, controller + "SetConfig sv fcitx://config/addon/pinyin 'a{sv}' 1 PageSize s 9")
+        user(machine, controller + "Save")
+        machine.wait_until_succeeds(
+            machine.session_query(
+                "test ! -L ~/.config/fcitx5/profile && grep -Fx PageSize=9 ~/.config/fcitx5/conf/pinyin.conf && "
+                "test -s ~/.local/share/fcitx5/pinyin/user.dict && test -s ~/.local/share/fcitx5/pinyin/user.history"
+            ),
+            timeout=30,
+        )
+
+    def exercise_identity(machine):
+        user(machine, "mkdir -p ~/.ssh/hosts.d; printf 'Host fixture\\n  HostName override.example\\n' > ~/.ssh/hosts.d/local.conf")
+        assert "hostname override.example" in user(machine, "ssh -G fixture")
+        identity_fixture(machine, "create")
+        keys = json.loads(user(machine, "cat ${identityDirectory}/metadata.json"))
+        missing_key = "/home/desktop/.gnupg/private-keys-v1.d/" + keys["ios"]["keygrip"] + ".key"
+        user(machine, "mv " + missing_key + " ${identityDirectory}/ios.key")
+        machine.succeed("systemctl restart site-identity.service")
+        user(machine, "gpg --batch --import /run/site-identity/desktop/current/public.asc")
+        machine.wait_until_succeeds(machine.session_query("systemctl --user is-failed site-gpg-ssh-identities.service"), timeout=30)
+        user(machine, "${identityFixture} verify --directory ${identityDirectory} --missing ios")
+        assert user(machine, "ssh -n fixture-github whoami").strip() == "desktop"
+        user(machine, "mv ${identityDirectory}/ios.key " + missing_key)
+        identity_ready(machine)
+        assert user(machine, "ssh -n fixture-gitlab whoami").strip() == "desktop"
+        user(
+            machine,
+            "git init ${identityDirectory}/repo && cd ${identityDirectory}/repo && "
+            "git signing && git commit --allow-empty -m 'Declared GPG identity' && git verify-commit HEAD",
+        )
+        user(machine, "cp /etc/ssh/gpg.github." + keys["github"]["keyid"] + ".pub ${identityDirectory}/previous.pub")
+        identity_fixture(machine, "rotate")
+        machine.succeed("systemctl restart site-identity.service")
+        identity_ready(machine, retained=("github", "gitlab"))
+        assert (
+            user(
+                machine,
+                "ssh -n -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes "
+                "-o StrictHostKeyChecking=accept-new -i ${identityDirectory}/previous.pub desktop@localhost whoami",
+            ).strip()
+            == "desktop"
+        )
+        for purpose in ("github", "gitlab"):
+            user(machine, "gpg-connect-agent " + shlex.quote("KEYATTR " + keys[purpose]["keygrip"] + " Use-for-ssh: false") + " /bye")
+        identity_ready(machine)
+        user(machine, "cd ${identityDirectory}/repo && git commit --allow-empty -m 'Updated SSH identity' && git verify-commit HEAD")
+
+    def assert_kconfig_links(machine):
+        for name in ("kdeglobals", "kwalletrc"):
+            link = f"/home/desktop/.config/{name}"
+            backing = "/persist" + link
+            user(machine, f"test -L {link} && test -f {backing} && test -w {backing} && test {link} -ef {backing}")
+
+    def exercise_persistence(machine):
+        machine.wait_for_unit("persist.mount")
+        machine.wait_for_unit("home-manager-desktop.service")
+        machine.succeed(
+            "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors && "
+            "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
+            "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
+            "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
+        )
+        machine.succeed(r"uname -r | grep -E '^${swayKernelPrefix}\.' && modprobe vboxdrv && test -c /dev/vboxdrv")
+
+        login_session(machine, screenshot="sddm-" + machine.name)
+        machine.wait_until_succeeds(
+            machine.session_query("printf 'wallet-fixture' | timeout 20 secret-tool store --label=Desktop-test purpose desktop-test"),
+            timeout=60,
+        )
+        assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
+
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,10,")
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key fixed").startswith("Sarasa Term SC,11,")
+        user(machine, "kwriteconfig6 --file ~/.config/kdeglobals --group General --key font 'Noto Sans,12,-1,5,50,0,0,0,0,0'")
+        assert_kconfig_links(machine)
+        user(
+            machine,
+            "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State first-login && "
+            "grep -Fx State=first-login /persist/home/desktop/.config/kdeglobals",
+        )
+
+        exercise_qt_input(machine)
+        exercise_identity(machine)
+
+        machine.wait_until_succeeds(
+            machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"),
+            timeout=60,
+        )
+        machine.wait_until_succeeds("nmcli -t -f DEVICE,TYPE device | grep '^wlan0:wifi$'", timeout=60)
+        user(
+            machine,
+            "nmcli connection add type wifi con-name synthetic-saved ifname wlan0 "
+            "ssid synthetic-saved wifi-sec.key-mgmt wpa-psk wifi-sec.psk synthetic-passphrase-2",
+        )
+        machine.succeed("test $(stat -c %a /persist/etc/NetworkManager/system-connections/synthetic-saved.nmconnection) = 600")
+
+        learned = machine.succeed(learned_files)
+        # Recreate the home link as an ephemeral root would, while keeping
+        # its existing persistent data. Atomic writes must survive reboot.
+        machine.succeed("test -L /home/desktop/.config/kdeglobals && rm /home/desktop/.config/kdeglobals")
+        boot_id = machine.succeed("cat /proc/sys/kernel/random/boot_id").strip()
+        power_menu["confirm"](machine, user, visible, "Reboot", shortcut=True)
+        machine.machine.connected = False
+        machine.wait_for_unit("display-manager.service", timeout=180)
+        assert machine.succeed("cat /proc/sys/kernel/random/boot_id").strip() != boot_id
+
+        login_session(machine)
+        assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
+        assert_kconfig_links(machine)
+        assert user(machine, "kreadconfig6 --file kdeglobals --group VMTest --key State").strip() == "first-login"
+        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,12,")
+        assert user(machine, "kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name").strip() == "Noto Sans 10"
+        user(
+            machine,
+            "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State after-reboot && "
+            "grep -Fx State=after-reboot /persist/home/desktop/.config/kdeglobals",
+        )
+        machine.wait_until_succeeds(machine.session_query("busctl --user status org.fcitx.Fcitx5"))
+        assert '"PageSize" s "9"' in user(machine, controller + "GetConfig s fcitx://config/addon/pinyin")
+        user(machine, "grep -Fx PageSize=9 ~/.config/fcitx5/conf/pinyin.conf")
+        assert learned == machine.succeed(learned_files)
+        assert "hostname override.example" in user(machine, "ssh -G fixture")
+        identity_ready(machine)
+        user(
+            machine,
+            "cd ${identityDirectory}/repo && git verify-commit HEAD && "
+            "git commit --allow-empty -m 'Identity after reboot' && git verify-commit HEAD",
+        )
+        machine.wait_until_succeeds(
+            machine.session_query("nmcli -g 802-11-wireless.ssid connection show synthetic-baseline | grep -Fx synthetic-baseline"),
+            timeout=60,
+        )
+        assert user(machine, "nmcli -g 802-11-wireless.ssid connection show synthetic-saved").strip() == "synthetic-saved"
+        machine.wait_until_succeeds(
+            "test \"$(nmcli -s -g 802-11-wireless-security.psk connection show synthetic-saved)\" = synthetic-passphrase-2",
+            timeout=30,
+        )
+
+    def encrypted_boot(machine):
+        # This disk is created by the VM test and contains only synthetic state.
+        sbctl_conf = "/run/current-system/specialisation/boot-luks/etc/sbctl/sbctl.conf"
+        machine.succeed(
+            f"install -d -m 0700 /persist/etc/secureboot && ln -sfn /persist/etc/secureboot /etc/secureboot && sbctl --config {sbctl_conf} create-keys"
+        )
+        machine.succeed("printf synthetic-disk-passphrase | cryptsetup luksFormat -q --iter-time=1 /dev/vdc -")
+        machine.succeed("printf synthetic-disk-passphrase | cryptsetup luksOpen --key-file - /dev/vdc cryptroot")
+        machine.succeed("mkfs.ext4 /dev/mapper/cryptroot")
+        machine.succeed("nix-env -p /nix/var/nix/profiles/system --set \"$(readlink -f /run/current-system/specialisation/boot-luks)\"")
+        # A bootloader VM seeds its Nix database in the original root image;
+        # unlike direct boot, its command line has no regInfo to recreate it.
+        # Migrate the initialized synthetic root with its database and profile
+        # state, keeping separate mounts (persist/store/boot) in place.
+        machine.succeed("mkdir -p /mnt/encrypted-root && mount /dev/mapper/cryptroot /mnt/encrypted-root")
+        machine.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
+        machine.succeed("${pkgs.rsync}/bin/rsync -aHAXx --exclude=/mnt --exclude=/tmp / /mnt/encrypted-root/")
+        machine.succeed("umount /mnt/encrypted-root")
+        machine.succeed("rm -rf /boot/EFI/nixos && /nix/var/nix/profiles/system/bin/switch-to-configuration boot")
+        machine.succeed(f"compgen -G '/boot/EFI/Linux/*.efi' >/dev/null && sbctl --config {sbctl_conf} verify | grep -F '✓'")
+        machine.succeed("sync")
+        machine.crash()
+        machine.start()
+        # Enter the passphrase through the graphical console's keyboard.
+        visible(machine, r"(?i)passphrase|password|unlock", timeout=180)
+        machine.screenshot("boot-plymouth-breeze-unlock")
+        machine.send_chars("synthetic-disk-passphrase", delay=timedelta(milliseconds=150))
+        machine.send_key("ret")
+        machine.wait_for_unit("display-manager.service", timeout=180)
+        machine.succeed("findmnt -n -o SOURCE / | grep -Fx /dev/mapper/cryptroot")
+        machine.succeed("sbctl verify | grep -F '✓'")
+        login_session(machine)
+        machine.screenshot("boot-unlocked-sway")
+        power_menu["confirm"](machine, user, visible, "Power off", shortcut=True)
+        machine.wait_for_shutdown(timeout=timedelta(seconds=120))
+
+    failures = []
+    machine = gui["Desktop"](sway)
+    try:
+        with subtest("Boot and persistence"):
+            machine.start(allow_reboot=True)
+            exercise_persistence(machine)
+            encrypted_boot(machine)
+    except Exception as error:
+        traceback.print_exc()
+        failures.append((machine.name, str(error)))
+        captures = [
+            (machine, "home", "journalctl -b -u home-manager-desktop.service -n 80 --no-pager"),
+            (machine, "session", "journalctl _UID=1000 -n 100 --no-pager"),
+            (
+                machine,
+                "identity",
+                "journalctl -b -u site-identity -u sshd -n 80 --no-pager; "
+                + machine.session_query(
+                    "systemctl --user status site-gpg-ssh-identities.service site-gpg-ssh-identities.path; "
+                    "journalctl --user -u site-gpg-ssh-identities.service -n 80 --no-pager"
+                ),
+            ),
+        ]
+        runtime["collect_failure"](error, captures, [machine])
+    finally:
+        try:
+            machine.resume_idle()
+        except Exception as error:
+            failures.append((machine.name, "idle control: " + str(error)))
+        try:
+            machine.shutdown()
+        except Exception as error:
+            failures.append((machine.name, "shutdown: " + str(error)))
+    assert not failures, failures
+  '';
+}

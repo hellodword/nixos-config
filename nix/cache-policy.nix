@@ -54,7 +54,6 @@ else
       lib.concatMap (profile: profile.extensions) (builtins.attrValues home.programs.vscode.profiles)
     ) homes;
     devShell = flake.devShells.${system}.laptop;
-    image = import ../tests/fixtures/applications/container.nix { inherit pkgs; };
   in
   mkPolicy {
     inherit lib flakeOutPath;
@@ -80,6 +79,4 @@ else
       pkgs.vscode
       pkgs.vscode.vscodeServer
     ];
-    bundles = [ image.drvPath ];
-    extraPrivateBuilds = [ image ];
   }

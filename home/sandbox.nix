@@ -9,7 +9,8 @@ let
   profiles = "${pkgs.firejail}/etc/firejail";
   wrap = import ../nix/firejail.nix { inherit pkgs; };
   swayXwayland = import ../nix/sway-xwayland.nix { inherit pkgs; };
-  apps = nixosConfig.site.apps.enable or false;
+  apps = (nixosConfig.site.apps.enable or false) && !(config.site.apps.firefoxOnly or false);
+  firefoxEnabled = (nixosConfig.site.apps.enable or false) || (config.site.apps.firefoxOnly or false);
   productivity = nixosConfig.site.productivity.enable or false;
   kdeconnectBinaries = [
     "kdeconnect-app"
@@ -146,10 +147,21 @@ let
   '';
 in
 {
-  config = lib.mkIf (apps || productivity) {
+  config = lib.mkIf (firefoxEnabled || productivity) {
+    assertions = [
+      {
+        assertion = nixosConfig.programs.firejail.enable or false;
+        message = "Sandboxed desktop applications require NixOS programs.firejail.enable = true.";
+      }
+    ];
     home.packages =
-      lib.optionals apps [
+      lib.optionals firefoxEnabled [
         firefox
+        (pkgs.writeShellScriptBin "firefox-origin" ''
+          exec ${firefox}/bin/firefox --no-remote -P origin "$@"
+        '')
+      ]
+      ++ lib.optionals apps [
         chrome
         (wrap {
           package = pkgs.kdePackages.kdeconnect-kde;
@@ -252,9 +264,6 @@ in
           binaries = [ "sqlitebrowser" ];
           profile = profile "sqlitebrowser" desktopBus;
         })
-        (pkgs.writeShellScriptBin "firefox-origin" ''
-          exec ${firefox}/bin/firefox --no-remote -P origin "$@"
-        '')
       ]
       ++ lib.optionals (apps && (nixosConfig.site.network.enable or false)) [
         (directBrowser "firefox-direct" "${firefox}/bin/firefox --no-remote -P direct")

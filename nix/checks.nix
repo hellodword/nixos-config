@@ -234,6 +234,26 @@ rec {
       contract = pkgs.writeText "sandbox-contract.json" (
         builtins.toJSON {
           inherit fixture profile storeFile;
+          persistRoot = laptop.config.site.storage.persistRoot;
+          userPackages = pkgs.buildEnv {
+            name = "sandbox-user-packages";
+            paths = builtins.filter (
+              pkg:
+              builtins.elem (pkg.pname or (pkgs.lib.getName pkg)) [
+                "firefox"
+                "feh"
+                "libreoffice"
+                "remmina"
+                "kdeconnect-kde"
+              ]
+            ) laptop.config.home-manager.users.${userName}.home.packages;
+            pathsToLink = [
+              "/bin"
+              "/etc/xdg/autostart"
+              "/share/applications"
+              "/share/dbus-1/services"
+            ];
+          };
           terminfo = import ./terminfo.nix { inherit pkgs; };
           bat = pkgs.lib.getExe laptop.config.home-manager.users.${userName}.programs.bat.package;
           sandboxSource = ../scripts/devtools/sandbox.py;
@@ -368,12 +388,10 @@ rec {
   vm-network = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/network.nix { inherit inputs; }
   );
-  vm-desktop = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/desktop.nix { inherit inputs; }
+  vm-boot-persist = inputs.infra.lib.testing.mkTest pkgs (
+    import ../tests/vm/boot-persist.nix { inherit inputs; }
   );
-  vm-applications = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/applications.nix { inherit inputs; }
-  );
+  vm-sway = inputs.infra.lib.testing.mkTest pkgs (import ../tests/vm/sway.nix { inherit inputs; });
   vm-backup = inputs.infra.lib.testing.mkTest pkgs (
     import ../tests/vm/backup.nix { inherit inputs; }
   );
@@ -385,8 +403,8 @@ rec {
         path = builtins.getAttr name {
           inherit
             vm-network
-            vm-desktop
-            vm-applications
+            vm-boot-persist
+            vm-sway
             vm-backup
             vm-files
             vm-vps
@@ -395,8 +413,8 @@ rec {
       })
       [
         "vm-network"
-        "vm-desktop"
-        "vm-applications"
+        "vm-boot-persist"
+        "vm-sway"
         "vm-backup"
         "vm-files"
         "vm-vps"

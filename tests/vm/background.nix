@@ -61,13 +61,28 @@ in
           ) config.site.backup.targets
         );
 
-  # Application workflows use the local background. The desktop scenario owns
-  # periodic notifications, wallpaper scheduling and session-exit coverage.
+  # Local wallpapers and deterministic timer triggers keep the Sway and boot
+  # persistence scenarios independent of external wallpaper fetch schedules.
   systemd.user.timers = deferred (
-    lib.optional (scenario == "applications" && desktop) "desktop-health"
-    ++ lib.optional (scenario == "applications" && wallpaper) "site-wallpaper"
+    lib.optional (scenario == "boot-persist" && desktop) "desktop-health"
+    ++ lib.optional (
+      builtins.elem scenario [
+        "boot-persist"
+        "sway"
+      ]
+      && wallpaper
+    ) "site-wallpaper"
   );
-  systemd.user.services.site-wallpaper-schedule = lib.mkIf (scenario == "applications" && wallpaper) {
-    unitConfig.ConditionPathExists = "%t/vm-background/wallpaper-schedule";
-  };
+  systemd.user.services.site-wallpaper-schedule =
+    lib.mkIf
+      (
+        builtins.elem scenario [
+          "boot-persist"
+          "sway"
+        ]
+        && wallpaper
+      )
+      {
+        unitConfig.ConditionPathExists = "%t/vm-background/wallpaper-schedule";
+      };
 }

@@ -12,6 +12,7 @@ let
       ./support.py
       ./integration/__init__.py
       ./integration/desktop.py
+      ../scripts/desktop/wallpaper.py
     ];
   };
   dbusSessionConf = pkgs.runCommandLocal "desktop-test-dbus-session.conf" { } ''
@@ -21,8 +22,9 @@ in
 pkgs.runCommand "desktop-configuration-and-fonts"
   {
     nativeBuildInputs = with pkgs; [
-      python3
+      (python3.withPackages (p: [ p.pillow ]))
       fontconfig
+      openssl
       pango.bin
       dbus
       (import ../nix/sway.nix { inherit pkgs; })

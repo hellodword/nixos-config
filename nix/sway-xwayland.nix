@@ -14,8 +14,8 @@ let
   # inside both host and Firejail environments.
   #
   # Retire per package only after inspecting the built binary (`strings ... | grep Chrome/`)
-  # confirms Chrome >= 158.0.8106.0 (or an explicit nixpkgs backport) and vm-applications
-  # passes on Sway under normal and CPU-contention runs.
+  # confirms Chrome >= 158.0.8106.0 (or an explicit nixpkgs backport) and verifying Fcitx5
+  # input on Sway under normal and CPU-contention runs.
   run = lib.escapeShellArg ''
     case ":''${XDG_CURRENT_DESKTOP:-}:" in
       *:sway:*)

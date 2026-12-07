@@ -86,10 +86,12 @@ def schedule(systemctl):
         print(f"Next wallpaper check: {datetime.fromtimestamp(due, timezone.utc).isoformat()}", flush=True)
 
 
-def collect():
+def collect(feed=FEED):
+    if urllib.parse.urlsplit(feed).scheme != "https":
+        raise ValueError("wallpaper downloads require HTTPS")
     LIBRARY.mkdir(parents=True, exist_ok=True)
     collected = []
-    with urllib.request.urlopen(FEED, timeout=15) as response:
+    with urllib.request.urlopen(feed, timeout=15) as response:
         images = json.loads(response.read(1024 * 1024))["images"]
     for image in images:
         date = image["fullstartdate"]
@@ -98,7 +100,7 @@ def collect():
         target = LIBRARY / (date + ".jpg")
         if target.exists():
             continue
-        url = urllib.parse.urljoin(FEED, image["url"])
+        url = urllib.parse.urljoin(feed, image["url"])
         if urllib.parse.urlsplit(url).scheme != "https":
             raise ValueError("wallpaper downloads require HTTPS")
         temporary = None
@@ -125,7 +127,7 @@ def collect():
     return collected
 
 
-def fetch(swaymsg):
+def fetch(swaymsg, feed=FEED):
     def interrupted(signum, _frame):
         raise SystemExit(128 + signum)
 
@@ -134,7 +136,7 @@ def fetch(swaymsg):
         state = fetch_state() | {"lastAttempt": timestamp(), "result": "running"}
         write_state("fetch.json", json.dumps(state) + "\n")
         try:
-            collected = collect()
+            collected = collect(feed)
         except SystemExit:
             state["result"] = "interrupted"
             write_state("fetch.json", json.dumps(state) + "\n")
@@ -195,9 +197,10 @@ def main():
     parser.add_argument("action", choices=["fetch", "apply", "rotate", "schedule"])
     parser.add_argument("--swaymsg", required=True)
     parser.add_argument("--systemctl", required=True)
+    parser.add_argument("--feed", default=FEED)
     args = parser.parse_args()
     if args.action == "fetch":
-        fetch(args.swaymsg)
+        fetch(args.swaymsg, args.feed)
     elif args.action == "schedule":
         schedule(args.systemctl)
     else:

@@ -904,6 +904,52 @@ source "$@"
                     expected += [f'--profile={config["profile"]}', "--", str(original / target), "two words", "runtime arg"]
                     self.assertEqual(argv.decode().removesuffix("\0").split("\0"), expected)
 
+    def test_production_firejail_packages(self):
+        root = Path(config["userPackages"])
+        kdeconnect = ("kdeconnectd", "kdeconnect-app", "kdeconnect-cli", "kdeconnect-indicator")
+        remmina = ("remmina", "remmina-file-wrapper")
+        profiles = {}
+        executables = {}
+        for wrapped in ("firefox", "feh", "libreoffice", "soffice", *remmina, *kdeconnect):
+            binary = (root / "bin" / wrapped).resolve(strict=True)
+            executables[wrapped] = binary
+            lines = [line for line in binary.read_text().splitlines() if line.startswith("exec ")]
+            self.assertEqual(len(lines), 1, (wrapped, lines))
+            argv = shlex.split(lines[0])
+            self.assertEqual(argv[:2], ["exec", "/run/wrappers/bin/firejail"], (wrapped, lines[0]))
+            profile_flags = [arg for arg in argv if arg.startswith("--profile=")]
+            self.assertEqual(len(profile_flags), 1, (wrapped, argv))
+            profile_path = Path(profile_flags[0].removeprefix("--profile="))
+            self.assertTrue(profile_path.is_file(), (wrapped, profile_path))
+            self.assertIn(f"blacklist {config['persistRoot']}", profile_path.read_text())
+            profiles[wrapped] = profile_path
+        self.assertEqual(profiles["soffice"], profiles["libreoffice"])
+        self.assertEqual(profiles["remmina-file-wrapper"], profiles["remmina"])
+        self.assertTrue(profiles["kdeconnectd"].name.endswith("-kdeconnect.profile"), profiles["kdeconnectd"])
+        for name in kdeconnect:
+            self.assertEqual(profiles[name], profiles["kdeconnectd"], name)
+        for entry, *entry_binaries in (
+            ("share/applications/firefox.desktop", "firefox"),
+            ("etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop", "kdeconnectd"),
+            ("share/dbus-1/services/org.kde.kdeconnect.service", "kdeconnectd"),
+            ("share/applications/org.kde.kdeconnect.app.desktop", "kdeconnect-app"),
+            ("share/applications/org.kde.kdeconnect.nonplasma.desktop", "kdeconnect-indicator"),
+            ("share/applications/startcenter.desktop", "libreoffice"),
+            ("share/applications/writer.desktop", "libreoffice"),
+            ("share/applications/org.remmina.Remmina.desktop", *remmina),
+            ("share/applications/org.remmina.Remmina-file.desktop", *remmina),
+        ):
+            descriptor = root / entry
+            self.assertTrue(descriptor.is_file(), descriptor)
+            exec_lines = [
+                line.removeprefix("Exec=")
+                for line in descriptor.read_text().splitlines()
+                if line.startswith("Exec=")
+            ]
+            self.assertTrue(exec_lines, f"Missing Exec= in {entry}")
+            targets = {Path(shlex.split(line)[0]).resolve(strict=True) for line in exec_lines}
+            self.assertEqual(targets, {executables[name] for name in entry_binaries}, (entry, exec_lines))
+
     def test_live_namespaces(self):
         probe = subprocess.run(["unshare", "--user", "true"], capture_output=True, text=True)
         if probe.returncode:

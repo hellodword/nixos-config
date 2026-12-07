@@ -21,12 +21,12 @@ let
       ];
     }
     {
-      name = "vm-desktop";
-      names = [ "vm-desktop" ];
+      name = "vm-boot-persist";
+      names = [ "vm-boot-persist" ];
     }
     {
-      name = "vm-applications";
-      names = [ "vm-applications" ];
+      name = "vm-sway";
+      names = [ "vm-sway" ];
     }
   ];
 

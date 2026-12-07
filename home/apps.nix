@@ -54,10 +54,15 @@ let
       line: builtins.match ''[[:space:]]*user_pref\("privacy\.clearOnShutdown.*'' line == null
     ) (lib.splitString "\n" (builtins.readFile (inputs.arkenfox-userjs + /user.js)))
   );
+  apps = nixosConfig.site.apps.enable or false;
+  firefoxOnly = config.site.apps.firefoxOnly;
+  firefoxEnabled = apps || firefoxOnly;
+  fullApps = apps && !firefoxOnly;
 in
 {
   imports = [ ./sandbox.nix ];
-  config = lib.mkIf (nixosConfig.site.apps.enable or false) {
+  options.site.apps.firefoxOnly = lib.mkEnableOption "sandboxed Firefox and SQLite subset without full desktop application suite";
+  config = lib.mkIf firefoxEnabled {
     home.sessionVariables.BROWSER = "firefox";
     programs.firefox = {
       enable = true;
@@ -96,7 +101,7 @@ in
         };
       };
     };
-    programs.vscode = {
+    programs.vscode = lib.mkIf fullApps {
       enable = true;
       package = swayXwayland {
         package = pkgs.vscode;
@@ -115,7 +120,7 @@ in
         keybindings = code.keybindings;
       };
     };
-    programs.mpv = {
+    programs.mpv = lib.mkIf fullApps {
       enable = true;
       config = {
         hwdec = "auto-safe";
@@ -129,6 +134,8 @@ in
         "text/html" = [ "firefox.desktop" ];
         "x-scheme-handler/http" = [ "firefox.desktop" ];
         "x-scheme-handler/https" = [ "firefox.desktop" ];
+      }
+      // lib.optionalAttrs fullApps {
         "text/plain" = [ "code.desktop" ];
         "video/mp4" = [ "mpv.desktop" ];
         "image/png" = [ "feh.desktop" ];
@@ -136,21 +143,23 @@ in
       };
     };
     home.packages =
-      map
-        (
-          name:
-          bwrap {
-            package = lib.getBin pkgs.ffmpeg-full;
-            inherit name;
-            mode = "rw-work";
-            audioSocket = name == "ffplay";
-          }
-        )
-        [
-          "ffmpeg"
-          "ffprobe"
-          "ffplay"
-        ]
+      lib.optionals fullApps (
+        map
+          (
+            name:
+            bwrap {
+              package = lib.getBin pkgs.ffmpeg-full;
+              inherit name;
+              mode = "rw-work";
+              audioSocket = name == "ffplay";
+            }
+          )
+          [
+            "ffmpeg"
+            "ffprobe"
+            "ffplay"
+          ]
+      )
       ++ [
         (bwrap {
           package = lib.getBin pkgs.sqlite;
