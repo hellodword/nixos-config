@@ -119,13 +119,15 @@ def prepare(
     lane=None,
     update_locks=False,
     override_inputs=None,
+    bootstrap_override_inputs=None,
 ):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
+    pre_overrides = [*(override_inputs or ()), *(bootstrap_override_inputs or ())]
     policy, root_lockfile = load_lane_policy(
         project_dir,
         lane,
-        override_inputs=override_inputs,
+        override_inputs=pre_overrides,
     )
     lane_name = policy["name"]
     scope_label = policy["scope"]
@@ -176,6 +178,19 @@ def prepare(
         )
         return {"changed": False, "lane": lane_name, "scope": scope_label}
 
+    if update_locks:
+        try:
+            load_ci_metadata(project_dir, override_inputs=override_inputs)
+        except RuntimeError as error:
+            if changed:
+                subprocess.run(["git", "checkout", "HEAD", "--", *changed], cwd=project_dir, check=True)
+            for rel_path in untracked:
+                (project_dir / rel_path).unlink(missing_ok=True)
+            raise RuntimeError(
+                f"Updated lockfiles for lane '{lane_name}' cannot evaluate outputs.lib.ci.metadata "
+                "without bootstrap overrides; advance the CI infrastructure input lane first."
+            ) from error
+
     state.mkdir(parents=True, exist_ok=True)
     base = run(["git", "rev-parse", "HEAD"], cwd=project_dir)
     subprocess.run(["git", "add", "--", *all_touched], cwd=project_dir, check=True)
@@ -225,7 +240,7 @@ def prepare(
     return {"changed": True, **record}
 
 
-def apply_bundle(*, project_dir, state):
+def apply_bundle(*, project_dir, state, expected_head=None):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
     update_file = state / "update.json"
@@ -244,6 +259,8 @@ def apply_bundle(*, project_dir, state):
     record = json.loads(update_file.read_text(encoding="utf-8"))
     head = record["head"]
     base = record["base"]
+    if expected_head and head != expected_head:
+        raise RuntimeError(f"Candidate head mismatch: update.json={head} expected={expected_head}")
     lane_name = record.get("lane", "")
     scope_label = record.get("scope", "")
 
@@ -343,9 +360,7 @@ def _resolve_local_origin_head(project_dir, remote_name="origin"):
     return None
 
 
-def resolve_target_branch(project_dir, repository=None, target_branch=None):
-    if target_branch and target_branch.strip():
-        return target_branch.strip()
+def resolve_target_branch(project_dir, repository=None):
     if env_branch := os.environ.get("NIX_CI_DEFAULT_BRANCH", "").strip():
         return env_branch
     repo_slug = (repository or os.environ.get("GITHUB_REPOSITORY") or "").strip()
@@ -387,16 +402,16 @@ def _report_stale_target_branch(*, target_branch, lane_label, base, head, curren
     raise RuntimeError(message)
 
 
-def merge(*, project_dir, state, target_branch=None):
+def merge(*, project_dir, state):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
     record = json.loads((state / "update.json").read_text(encoding="utf-8"))
     repository = os.environ["GITHUB_REPOSITORY"]
-    target = resolve_target_branch(project_dir, repository, target_branch=target_branch)
+    target = resolve_target_branch(project_dir, repository)
     head = record["head"]
     base = record["base"]
     branch = record["branch"]
-    lane_label = record.get("lane") or record.get("scope", "flake")
+    lane_label = record["lane"]
     commit_title = record.get("commitTitle", f"chore: update {lane_label} flake inputs")
     lockfiles = ", ".join(f"`{path}`" for path in record.get("lockfiles", ["flake.lock"]))
 

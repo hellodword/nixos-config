@@ -6,9 +6,15 @@
 let
   inherit (pkgs) lib;
   python = pkgs.python3.withPackages (p: [ p.cryptography ]);
+  ciDir = root + "/ci";
   source = lib.fileset.toSource {
     inherit root;
-    fileset = root + "/ci";
+    fileset = lib.fileset.difference ciDir (
+      lib.fileset.unions [
+        (lib.fileset.maybeMissing (ciDir + "/__pycache__"))
+        (lib.fileset.fileFilter (file: file.hasExt "pyc") ciDir)
+      ]
+    );
   };
   runtimeTools = [
     python

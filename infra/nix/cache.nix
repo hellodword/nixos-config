@@ -32,33 +32,6 @@ let
     ''
     + (if optionalInclude != null then "!include ${optionalInclude}\n" else "");
 
-  renderDaemonConf =
-    {
-      substituters,
-      trustedPublicKeys,
-      optionalInclude ? null,
-      trustedUsers ? [ "root" ],
-      sandbox ? "fallback",
-    }:
-    let
-      sandboxSettings =
-        if sandbox == "fallback" then
-          "sandbox = true\nsandbox-fallback = true"
-        else if sandbox then
-          "sandbox = true\nsandbox-fallback = false"
-        else
-          "sandbox = false";
-    in
-    ''
-      experimental-features = nix-command flakes
-      ${sandboxSettings}
-      require-sigs = true
-      trusted-users = ${builtins.concatStringsSep " " trustedUsers}
-      substituters = ${builtins.concatStringsSep " " substituters}
-      trusted-public-keys = ${builtins.concatStringsSep " " trustedPublicKeys}
-    ''
-    + (if optionalInclude != null then "!include ${optionalInclude}\n" else "");
-
   mkCacheConfig =
     {
       target ? null,
@@ -67,8 +40,6 @@ let
       ciListenAddress ? "127.0.0.2",
       port ? 37515,
       optionalInclude ? null,
-      daemonTrustedUsers ? [ "root" ],
-      daemonSandbox ? "fallback",
       publicDefaults ? basePublic,
     }:
     let
@@ -137,13 +108,6 @@ let
           trustedPublicKeys = allTrustedKeys;
           inherit optionalInclude;
         };
-        daemonConf = renderDaemonConf {
-          substituters = publicSettings.substituters;
-          trustedPublicKeys = allTrustedKeys;
-          inherit optionalInclude;
-          trustedUsers = daemonTrustedUsers;
-          sandbox = daemonSandbox;
-        };
       };
       local = mkProxyScope listenAddress;
       ci = mkProxyScope ciListenAddress;
@@ -157,7 +121,6 @@ let
       extraRestricted ? [ ],
       extraExcluded ? [ ],
       bundles ? [ ],
-      extraPrivateBuilds ? [ ],
     }:
     let
       isRestricted =
@@ -229,7 +192,7 @@ let
         name = lib.getName package;
         drv = package.drvPath;
         outputs = outputsOf package;
-      }) (uniqueByDrv (restrictedPackages ++ extraPrivateBuilds));
+      }) restrictedPackages;
     };
 in
 {

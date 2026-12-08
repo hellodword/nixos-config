@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import platform
 import selectors
+import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 import urllib.parse
@@ -472,8 +474,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
             private_builds = list(cache_config.get("privateBuilds") or [])
 
         resolved_groups = []
-        has_private_group = any(group["name"] == "private" for group in raw_groups)
-        if private_builds and not has_private_group:
+        if private_builds:
             resolved_groups.append({
                 "name": "private",
                 "vm": None,
@@ -494,54 +495,36 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
             group_name = group["name"]
             group_vm = group.get("vm")
             entries = []
-            if group_name == "private" and private_builds:
-                entries.extend(
-                    {
-                        "name": item["name"],
-                        "drv": item["drv"],
-                        "outputs": item["outputs"],
-                        "vm": False,
-                    }
-                    for item in private_builds
-                )
             for job_ref in group.get("jobs", []):
-                if isinstance(job_ref, dict) and "job" not in job_ref:
-                    entries.append({
-                        "name": job_ref["name"],
-                        "drv": job_ref["drv"],
-                        "outputs": job_ref["outputs"],
-                        "vm": bool(group_vm),
-                    })
+                if isinstance(job_ref, dict):
+                    target_name = job_ref["job"]
+                    prepares_name = job_ref.get("prepares")
                 else:
-                    if isinstance(job_ref, dict):
-                        target_name = job_ref["job"]
-                        prepares_name = job_ref.get("prepares")
-                    else:
-                        target_name = job_ref
-                        prepares_name = None
-                    if target_name not in results:
+                    target_name = job_ref
+                    prepares_name = None
+                if target_name not in results:
+                    raise RuntimeError(
+                        f"Group '{group_name}' references unknown job '{target_name}'"
+                    )
+                evaluated = results[target_name]
+                entry_item = {
+                    "name": target_name,
+                    "drv": evaluated["drvPath"],
+                    "outputs": list(evaluated["outputs"].values()),
+                    "vm": bool(group_vm),
+                }
+                if prepares_name is not None:
+                    if prepares_name not in results:
                         raise RuntimeError(
-                            f"Group '{group_name}' references unknown job '{target_name}'"
+                            f"Job '{target_name}' in group '{group_name}' prepares unknown job '{prepares_name}'"
                         )
-                    evaluated = results[target_name]
-                    entry_item = {
-                        "name": target_name,
-                        "drv": evaluated["drvPath"],
-                        "outputs": list(evaluated["outputs"].values()),
-                        "vm": bool(group_vm),
+                    prepared_eval = results[prepares_name]
+                    entry_item["prepares"] = {
+                        "name": prepares_name,
+                        "drv": prepared_eval["drvPath"],
+                        "outputs": list(prepared_eval["outputs"].values()),
                     }
-                    if prepares_name is not None:
-                        if prepares_name not in results:
-                            raise RuntimeError(
-                                f"Job '{target_name}' in group '{group_name}' prepares unknown job '{prepares_name}'"
-                            )
-                        prepared_eval = results[prepares_name]
-                        entry_item["prepares"] = {
-                            "name": prepares_name,
-                            "drv": prepared_eval["drvPath"],
-                            "outputs": list(prepared_eval["outputs"].values()),
-                        }
-                    entries.append(entry_item)
+                entries.append(entry_item)
             resolved_groups.append({
                 "name": group_name,
                 "vm": group_vm,
@@ -570,7 +553,6 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
             "groups": resolved_groups,
             "roots": roots,
             "cache": cache_config,
-            "update": metadata.get("update"),
         }
         temporary = destination.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(manifest_payload, indent=2) + "\n")
@@ -626,15 +608,15 @@ def verify_project(
     overrides = normalize_override_inputs(override_inputs)
     flake_ref = flake_ref_for(project_dir)
 
-    state_ctx = (
-        nullcontext(Path(state).resolve())
-        if state is not None
-        else tempfile.TemporaryDirectory(prefix="nix-ci-verify-")
+    temp_dir = (
+        Path(tempfile.mkdtemp(prefix="nix-ci-verify-")).resolve()
+        if state is None
+        else None
     )
-    with state_ctx as raw_state:
-        state_dir = Path(raw_state).resolve()
-        state_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = temp_dir if temp_dir is not None else Path(state).resolve()
+    state_dir.mkdir(parents=True, exist_ok=True)
 
+    try:
         check_started, check_start = utc_now(), time.monotonic()
         check_rc = 1
         try:
@@ -675,7 +657,7 @@ def verify_project(
         if not skip_vms and vm_groups:
             require_kvm_access()
 
-        skipped_kvm_drivers = False
+        skipped_groups = []
         for group in groups:
             is_vm = group.get("vm") is not None
             if is_vm and skip_vms:
@@ -683,7 +665,7 @@ def verify_project(
             entries = group.get("entries", [])
             is_driver_only = bool(entries) and all(entry.get("prepares") for entry in entries)
             if skip_vms and group.get("kvm") and is_driver_only and not kvm_available():
-                skipped_kvm_drivers = True
+                skipped_groups.append(group["name"])
                 continue
             if group.get("kvm"):
                 active_entries, _, _ = resolve_prepared_entries(entries)
@@ -696,30 +678,17 @@ def verify_project(
             )
             link_job_outputs(state_dir, manifest)
 
-        if skipped_kvm_drivers:
-            reduced = {
-                **manifest,
-                "groups": [
-                    g
-                    for g in groups
-                    if not (
-                        g.get("vm") is None
-                        and g.get("kvm")
-                        and g.get("entries")
-                        and all(e.get("prepares") for e in g["entries"])
-                    )
-                ],
-            }
-            temp_manifest = state_dir / "manifest.json"
-            original_text = temp_manifest.read_text(encoding="utf-8")
-            try:
-                temp_manifest.write_text(json.dumps(reduced, indent=2) + "\n", encoding="utf-8")
-                verify_results(state_dir, include_vms=False)
-            finally:
-                temp_manifest.write_text(original_text, encoding="utf-8")
-        else:
-            verify_results(state_dir, include_vms=not skip_vms)
+        verify_results(state_dir, include_vms=not skip_vms, skip_groups=skipped_groups)
 
         summary = render(state_dir)
         print(summary, end="", flush=True)
-        return manifest
+    except BaseException as error:
+        if temp_dir is not None:
+            note = f"Diagnostics preserved at: {temp_dir}"
+            print(note, file=sys.stderr, flush=True)
+            if isinstance(error, Exception):
+                error.add_note(note)
+        raise
+    if temp_dir is not None:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+    return manifest

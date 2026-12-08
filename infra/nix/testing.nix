@@ -11,7 +11,13 @@ let
   testingDir = builtins.path {
     path = ../testing;
     name = "infra-testing-cdp";
-    filter = path: type: type == "regular" && baseNameOf path == "vscode_cdp.py";
+    filter =
+      path: type:
+      type == "regular"
+      && builtins.elem (baseNameOf path) [
+        "runtime.py"
+        "vscode_cdp.py"
+      ];
   };
 
   mkTest =

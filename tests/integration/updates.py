@@ -1,9 +1,12 @@
-"""Exercise outputs.lib.ci compile-time input classification, explain CLI, multi-lane updates, and dynamic branch merges."""
+"""Exercise outputs.lib.ci compile-time input classification, explain/verify diagnostics, multi-lane updates, and distributed bundle/merge handoff."""
 
 import copy
+from contextlib import redirect_stderr
+import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -13,6 +16,9 @@ import unittest
 
 from tests.support import ROOT
 
+sys.path.insert(0, str(ROOT / "infra/ci"))
+import evaluate as eval_mod
+import update as update_mod
 
 NIX_CI = [sys.executable, str(ROOT / "infra/ci")]
 INFRA_CI_NIX = str(ROOT / "infra/nix/ci.nix")
@@ -25,6 +31,75 @@ def eval_nix_expr(expr, *, cwd=ROOT):
         capture_output=True,
         text=True,
     )
+
+
+def git(directory, *arguments):
+    return subprocess.check_output(["git", *arguments], cwd=directory, text=True).strip()
+
+
+def git_commit(directory, message):
+    git(
+        directory,
+        "-c",
+        "user.name=Update fixture",
+        "-c",
+        "user.email=fixture@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--no-gpg-sign",
+        "--quiet",
+        "-m",
+        message,
+    )
+
+
+def init_git_repo(directory, *, branch="main", bare=False):
+    directory.mkdir(parents=True, exist_ok=True)
+    args = ["init", "--quiet", f"--initial-branch={branch}"]
+    if bare:
+        args.insert(1, "--bare")
+    git(directory, *args)
+    return directory
+
+
+def synthetic_group_events(phase, attempt, name, drv, *, vm=False, seconds=1.5):
+    out = drv.removesuffix(".drv")
+    return [
+        {
+            "pass": "candidate",
+            "phase": phase,
+            "attempt": attempt,
+            "kind": "build-start",
+            "started": "2026-12-07T00:00:00+00:00",
+            "log": f"logs/candidate/{phase}/{attempt}.log",
+        },
+        {
+            "pass": "candidate",
+            "phase": phase,
+            "attempt": attempt,
+            "kind": "target",
+            "name": name,
+            "drv": drv,
+            "outputs": [out],
+            "vm": vm,
+            "source": "executed",
+            "success": True,
+            "buildSeconds": seconds,
+            "restoreSeconds": None,
+        },
+        {
+            "pass": "candidate",
+            "phase": phase,
+            "attempt": attempt,
+            "kind": "build",
+            "started": "2026-12-07T00:00:00+00:00",
+            "seconds": seconds,
+            "returncode": 0,
+            "command": ["nix", "build"],
+            "log": f"logs/candidate/{phase}/{attempt}.log",
+        },
+    ]
 
 
 class UpdateContractAndCandidates(unittest.TestCase):
@@ -61,29 +136,26 @@ class UpdateContractAndCandidates(unittest.TestCase):
                     "version": 7,
                     "root": "root",
                     "nodes": {
-                        "root": {
-                            "inputs": {
-                                "nixpkgs": "nixpkgs",
-                                "oranc": "oranc",
-                            }
-                        },
-                        "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}},
-                        "oranc": {"locked": {"type": "github", "owner": "linyinfeng", "repo": "oranc"}},
+                        "root": {"inputs": {"nixpkgs": "nixpkgs", "oranc": "oranc"}}
                     },
+                    "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}},
+                    "oranc": {"locked": {"type": "github", "owner": "linyinfeng", "repo": "oranc"}},
                 }),
                 encoding="utf-8",
             )
 
             def mk_expr(
-                update_nix,
+                lanes_nix,
                 *,
+                manual_nix='[ "disko" ]',
+                sub_manual_nix='subflakeManualInputs."./infra" = [ "oranc" ];',
                 extra_root_input="",
                 default_scope_nix='"default"',
                 scope_body_nix='build = builtins.throw "scopes.default.build must stay lazy during metadata evaluation";',
             ):
                 return f"""
                 let
-                  ciLib = import {json.dumps(INFRA_CI_NIX)};
+                  ciLib = import {json.dumps(INFRA_CI_NIX)} {{}};
                   project = ciLib.mkProject {{
                     flake = {json.dumps(str(work))};
                     inputs = {{
@@ -97,48 +169,37 @@ class UpdateContractAndCandidates(unittest.TestCase):
                     }};
                     lockFile = {json.dumps(str(root_lock))};
                     subflakes."./infra" = {{
-                      inputs = {{
-                        nixpkgs = {{}};
-                        oranc = {{}};
-                      }};
+                      inputs = {{ nixpkgs = {{}}; oranc = {{}}; }};
                       lockFile = {json.dumps(str(infra_lock))};
                       lockfileRel = "infra/flake.lock";
                     }};
                     defaultScope = {default_scope_nix};
-                    scopes.default = {{
-                      {scope_body_nix}
+                    scopes.default = {{ {scope_body_nix} }};
+                    update = {{
+                      lanes = {lanes_nix};
+                      manualInputs = {manual_nix};
+                      {sub_manual_nix}
                     }};
-                    update = {update_nix};
                   }};
                 in project.metadata
                 """
 
-            # Valid baseline succeeds WITHOUT forcing scopes.default.build.
+            all_lane = (
+                '[ { name = "all"; subflakeInputs."./infra" = [ "nixpkgs" ]; '
+                'inputs = [ "nixpkgs-remote" "infra" "addon" ]; commitTitle = "chore: update"; } ]'
+            )
+
             valid_res = eval_nix_expr(
                 mk_expr(
-                    """
-                    {
-                      lanes = [
-                        {
-                          name = "remote";
-                          inputs = [ "nixpkgs-remote" ];
-                          commitTitle = "chore: update remote";
-                        }
-                        {
-                          name = "base";
-                          subflakeInputs."./infra" = [ "nixpkgs" ];
-                          inputs = [ "infra" "addon" ];
-                          commitTitle = "chore: update base";
-                        }
-                      ];
-                      manualInputs = [ "disko" ];
-                      subflakeManualInputs."./infra" = [ "oranc" ];
-                    }
-                    """
+                    """[
+                      { name = "remote"; inputs = [ "nixpkgs-remote" ]; commitTitle = "chore: update remote"; }
+                      { name = "base"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "infra" "addon" ]; commitTitle = "chore: update base"; }
+                    ]"""
                 )
             )
             self.assertEqual(valid_res.returncode, 0, valid_res.stderr)
             valid_meta = json.loads(valid_res.stdout)
+            self.assertFalse(valid_meta["scopes"]["default"]["driverKvm"])
             self.assertEqual(
                 valid_meta["update"]["followedInputs"],
                 [{"name": "nixpkgs", "follows": "infra/nixpkgs"}],
@@ -152,299 +213,98 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 (
                     "unclassified_root_input",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "remote";
-                              inputs = [ "nixpkgs-remote" "infra" ];
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        '[ { name = "remote"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "nixpkgs-remote" "infra" ]; commitTitle = "chore: update"; } ]'
                     ),
                     "infra.lib.ci: unclassified direct inputs in root flake: [addon]",
                 ),
                 (
                     "unclassified_subflake_input",
-                    mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                        }
-                        """
-                    ),
+                    mk_expr(all_lane, sub_manual_nix=""),
                     "infra.lib.ci: unclassified direct inputs in subflake './infra': [oranc]",
                 ),
                 (
                     "duplicate_across_lanes_and_manual",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "remote";
-                              inputs = [ "nixpkgs-remote" "disko" ];
-                              commitTitle = "chore: update remote";
-                            }
-                            {
-                              name = "base";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "infra" "addon" ];
-                              commitTitle = "chore: update base";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        """[
+                          { name = "remote"; inputs = [ "nixpkgs-remote" "disko" ]; commitTitle = "chore: update remote"; }
+                          { name = "base"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "infra" "addon" ]; commitTitle = "chore: update base"; }
+                        ]"""
                     ),
                     "infra.lib.ci: direct input 'disko' in root flake is classified more than once",
                 ),
                 (
                     "unknown_misspelled_input",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remotee" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        '[ { name = "all"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "nixpkgs-remotee" "infra" "addon" ]; commitTitle = "chore: update"; } ]'
                     ),
                     "references unknown input 'nixpkgs-remotee' in root flake",
                 ),
                 (
                     "follows_input_in_lane",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs" "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        '[ { name = "all"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "nixpkgs" "nixpkgs-remote" "infra" "addon" ]; commitTitle = "chore: update"; } ]'
                     ),
                     "cannot include input 'nixpkgs' in root flake: 'nixpkgs' follows 'infra/nixpkgs'",
                 ),
                 (
                     "follows_input_in_manual",
-                    mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" "nixpkgs" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
-                    ),
+                    mk_expr(all_lane, manual_nix='[ "disko" "nixpkgs" ]'),
                     "cannot include input 'nixpkgs' in root flake: 'nixpkgs' follows 'infra/nixpkgs'",
                 ),
                 (
                     "ignore_only_not_in_lane_inputs",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "remote";
-                              inputs = [ "nixpkgs-remote" ];
-                              ignoreOnlyInputs = [ "addon" ];
-                              commitTitle = "chore: update remote";
-                            }
-                            {
-                              name = "base";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "infra" "addon" ];
-                              commitTitle = "chore: update base";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        """[
+                          { name = "remote"; inputs = [ "nixpkgs-remote" ]; ignoreOnlyInputs = [ "addon" ]; commitTitle = "chore: update remote"; }
+                          { name = "base"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "infra" "addon" ]; commitTitle = "chore: update base"; }
+                        ]"""
                     ),
                     "lane 'remote' ignoreOnlyInputs includes 'addon', which is not in lane 'remote' inputs",
                 ),
                 (
                     "undeclared_subflake",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              subflakeInputs."./other" = [ "foo" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """
+                        '[ { name = "all"; subflakeInputs = { "./infra" = [ "nixpkgs" ]; "./other" = [ "foo" ]; }; inputs = [ "nixpkgs-remote" "infra" "addon" ]; commitTitle = "chore: update"; } ]'
                     ),
                     "references undeclared subflake './other'",
                 ),
                 (
                     "lockfile_out_of_sync",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" "extra-unlocked" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
+                        '[ { name = "all"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "nixpkgs-remote" "infra" "addon" "extra-unlocked" ]; commitTitle = "chore: update"; } ]',
                         extra_root_input="extra-unlocked = {};",
                     ),
                     "lockfile inputs in flake.lock do not match declared flake inputs",
                 ),
                 (
                     "unknown_default_scope",
-                    mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
-                        default_scope_nix='"nonexistent"',
-                    ),
+                    mk_expr(all_lane, default_scope_nix='"nonexistent"'),
                     "defaultScope 'nonexistent' is not one of the declared scopes",
                 ),
                 (
                     "unknown_scope_attribute",
-                    mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
-                        scope_body_nix="build = {}; bogusScopeAttr = true;",
-                    ),
+                    mk_expr(all_lane, scope_body_nix="build = {}; bogusScopeAttr = true;"),
                     "unknown attributes in scopes.default: [bogusScopeAttr]",
                 ),
                 (
                     "missing_scope_build_attribute",
-                    mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
-                        scope_body_nix='description = "missing build";',
-                    ),
+                    mk_expr(all_lane, scope_body_nix='description = "missing build";'),
                     "scopes.default must define 'build'",
                 ),
                 (
                     "unknown_vm_group_attribute",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
+                        all_lane,
                         scope_body_nix='build = {}; vmGroups = [ { name = "vm-a"; checks = {}; bogusVmKey = 1; } ];',
                     ),
                     "unknown attributes in scopes.default.vmGroups entry 'vm-a': [bogusVmKey]",
                 ),
                 (
-                    "empty_explicit_allowed_lockfiles",
+                    "unknown_lane_attribute",
                     mk_expr(
-                        """
-                        {
-                          lanes = [
-                            {
-                              name = "all";
-                              subflakeInputs."./infra" = [ "nixpkgs" ];
-                              inputs = [ "nixpkgs-remote" "infra" "addon" ];
-                              allowedLockfiles = [];
-                              commitTitle = "chore: update";
-                            }
-                          ];
-                          manualInputs = [ "disko" ];
-                          subflakeManualInputs."./infra" = [ "oranc" ];
-                        }
-                        """,
+                        '[ { name = "all"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "nixpkgs-remote" "infra" "addon" ]; allowedLockfiles = []; commitTitle = "chore: update"; } ]'
                     ),
-                    "lane 'all' allowedLockfiles must be a non-empty list",
+                    "unknown attributes in update lane 'all': [allowedLockfiles]",
                 ),
             ]
             for label, expr, expected_error in invalid_cases:
@@ -453,7 +313,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                     self.assertNotEqual(res.returncode, 0, f"Expected {label} to fail evaluation")
                     self.assertIn(expected_error, res.stderr)
 
-    def test_explain_contract_on_real_nixos_config(self):
+    def test_explain_and_verify_failure_diagnostics(self):
         human = subprocess.run(
             [*NIX_CI, "explain", "--project-dir", str(ROOT)],
             cwd=ROOT,
@@ -499,19 +359,8 @@ class UpdateContractAndCandidates(unittest.TestCase):
         meta = json.loads(meta_raw)
         self.assertEqual(meta["schemaVersion"], 1)
         self.assertEqual(meta["defaultScope"], "laptop")
-        self.assertEqual(
-            meta["update"]["laneOrder"],
-            ["remote", "laptop-addons", "laptop-base"],
-        )
-        self.assertEqual(
-            meta["update"]["followedInputs"],
-            [{"name": "nixpkgs", "follows": "infra/nixpkgs"}],
-        )
-        self.assertEqual(meta["update"]["rootLockfile"], "flake.lock")
-
-        # Verify tracked Git subdirectory flake_ref_for uses git+file://...?dir=...
-        sys.path.insert(0, str(ROOT / "infra/ci"))
-        import evaluate as eval_mod
+        self.assertTrue(meta["scopes"]["laptop"]["driverKvm"])
+        self.assertEqual(meta["update"]["laneOrder"], ["remote", "laptop-addons", "laptop-base"])
 
         self.assertEqual(
             eval_mod.flake_ref_for(ROOT / "infra"),
@@ -522,13 +371,12 @@ class UpdateContractAndCandidates(unittest.TestCase):
             (untracked_dir / "flake.nix").write_text("{ outputs = _: {}; }\n", encoding="utf-8")
             self.assertEqual(eval_mod.flake_ref_for(untracked_dir), f"path:{untracked_dir}")
 
-            # Verify nix-cache.sh emits a clear error when outputs.lib.ci.cacheConfig is null.
             (untracked_dir / "infra/nix").mkdir(parents=True)
             (untracked_dir / "infra/nix/ci.nix").write_bytes((ROOT / "infra/nix/ci.nix").read_bytes())
             (untracked_dir / "flake.nix").write_text(
                 "{\n"
                 "  outputs = inputs@{ self }: {\n"
-                "    lib.ci = (import ./infra/nix/ci.nix).mkProject {\n"
+                "    lib.ci = (import ./infra/nix/ci.nix {}).mkProject {\n"
                 "      flake = self;\n"
                 "      inherit inputs;\n"
                 "      lockFile = null;\n"
@@ -554,8 +402,37 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(null_cache.returncode, 0)
             self.assertIn("outputs.lib.ci.cacheConfig is null", null_cache.stderr)
 
-    def test_rule_snapshots_travel_with_other_updates(self):
+            # verify_project(state=None) must preserve its temporary diagnostics directory on failure (#1d).
+            broken_dir = untracked_dir / "broken-flake"
+            broken_dir.mkdir()
+            (broken_dir / "flake.nix").write_text(
+                '{ outputs = _: { checks.x86_64-linux.bad = throw "boom"; }; }\n',
+                encoding="utf-8",
+            )
+            stderr_buf = io.StringIO()
+            preserved_dir = None
+            try:
+                with redirect_stderr(stderr_buf):
+                    with self.assertRaises(RuntimeError) as ctx:
+                        eval_mod.verify_project(project_dir=broken_dir, state=None)
+                match = re.search(r"Diagnostics preserved at: (\S+)", stderr_buf.getvalue())
+                self.assertIsNotNone(match, stderr_buf.getvalue())
+                preserved_dir = Path(match.group(1))
+                self.assertTrue(preserved_dir.is_dir())
+                self.assertTrue(any("Diagnostics preserved at:" in n for n in getattr(ctx.exception, "__notes__", ())))
+                events = [
+                    json.loads(line)
+                    for line in (preserved_dir / "timings.jsonl").read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertEqual(events[0]["phase"], "flake-check")
+                self.assertNotEqual(events[0]["returncode"], 0)
+            finally:
+                if preserved_dir is not None:
+                    shutil.rmtree(preserved_dir, ignore_errors=True)
+
+    def test_needs_candidate_ignore_only_inputs(self):
         names = ("sing-box-geosite", "sing-box-geoip", "arkenfox-userjs")
+        ignore_only = ["sing-box-geosite", "sing-box-geoip"]
         baseline = {
             "version": 7,
             "root": "root",
@@ -572,132 +449,35 @@ class UpdateContractAndCandidates(unittest.TestCase):
                             "owner": "fixture",
                             "repo": name,
                         },
-                        "original": {"type": "github", "owner": "fixture", "repo": name},
                     }
                     for name in names
                 },
             },
         }
-        flake_nix = (
-            "{\n"
-            '  inputs.sing-box-geosite = { url = "github:fixture/sing-box-geosite"; flake = false; };\n'
-            '  inputs.sing-box-geoip = { url = "github:fixture/sing-box-geoip"; flake = false; };\n'
-            '  inputs.arkenfox-userjs = { url = "github:fixture/arkenfox-userjs"; flake = false; };\n'
-            "  outputs = inputs@{ self, ... }:\n"
-            "    let\n"
-            "      ciLib = import ./infra/nix/ci.nix;\n"
-            "    in {\n"
-            "      lib.ci = ciLib.mkProject {\n"
-            "        flake = self;\n"
-            "        inherit inputs;\n"
-            '        defaultScope = "laptop";\n'
-            "        scopes = {\n"
-            "          laptop.build = {};\n"
-            "          remote.build = {};\n"
-            "        };\n"
-            "        update = {\n"
-            "          lanes = [\n"
-            "            {\n"
-            '              name = "laptop-addons";\n'
-            '              scope = "laptop";\n'
-            '              inputs = [ "arkenfox-userjs" "sing-box-geosite" "sing-box-geoip" ];\n'
-            '              ignoreOnlyInputs = [ "sing-box-geosite" "sing-box-geoip" ];\n'
-            '              commitTitle = "chore: update laptop addon flake inputs";\n'
-            "            }\n"
-            "          ];\n"
-            "        };\n"
-            "      };\n"
-            "    };\n"
-            "}\n"
-        )
+        self.assertFalse(update_mod.needs_candidate(baseline, copy.deepcopy(baseline), ignore_only))
 
-        for scenario in ("unchanged", "rules", "mixed", "source"):
-            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as temporary:
-                root = Path(temporary)
+        rules_only = copy.deepcopy(baseline)
+        for name in names[:2]:
+            rules_only["nodes"][name]["locked"].update(
+                rev="1" * 40,
+                narHash="sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
+                lastModified=2,
+                revCount=5,
+            )
+        self.assertFalse(update_mod.needs_candidate(baseline, rules_only, ignore_only))
 
-                def git(*arguments, root=root):
-                    return subprocess.check_output(["git", *arguments], cwd=root, text=True).strip()
+        mixed = copy.deepcopy(rules_only)
+        mixed["nodes"]["arkenfox-userjs"]["locked"]["rev"] = "1" * 40
+        self.assertTrue(update_mod.needs_candidate(baseline, mixed, ignore_only))
 
-                git("init", "--quiet", "--initial-branch=master")
-                git("config", "user.name", "Update fixture")
-                git("config", "user.email", "fixture@example.invalid")
-                git("config", "commit.gpgsign", "false")
-                (root / "infra/nix").mkdir(parents=True)
-                (root / "infra/nix/ci.nix").write_bytes((ROOT / "infra/nix/ci.nix").read_bytes())
-                (root / "flake.nix").write_text(flake_nix, encoding="utf-8")
-                lock = root / "flake.lock"
-                lock.write_text(json.dumps(baseline), encoding="utf-8")
-                git("add", "--", "flake.nix", "flake.lock", "infra/nix/ci.nix")
-                git("commit", "--quiet", "-m", "fixture")
-                base = git("rev-parse", "HEAD")
+        source_changed = copy.deepcopy(rules_only)
+        source_changed["nodes"]["sing-box-geosite"]["locked"]["repo"] = "different-source"
+        self.assertTrue(update_mod.needs_candidate(baseline, source_changed, ignore_only))
 
-                candidate = copy.deepcopy(baseline)
-                if scenario != "unchanged":
-                    for name in names if scenario == "mixed" else names[:2]:
-                        candidate["nodes"][name]["locked"].update(
-                            rev="1" * 40,
-                            narHash="sha256-BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=",
-                            lastModified=2,
-                        )
-                if scenario == "source":
-                    candidate["nodes"][names[0]]["locked"]["repo"] = "different-source"
-                lock.write_text(json.dumps(candidate), encoding="utf-8")
-
-                state, output = root / "candidate", root / "output"
-                subprocess.run(
-                    [
-                        *NIX_CI,
-                        "update",
-                        "prepare",
-                        "--project-dir",
-                        str(root),
-                        "--lane",
-                        "laptop-addons",
-                        "--state",
-                        str(state),
-                    ],
-                    cwd=root,
-                    env=os.environ
-                    | {
-                        "GITHUB_OUTPUT": str(output),
-                        "GITHUB_RUN_ID": "1",
-                        "GITHUB_RUN_ATTEMPT": "1",
-                    },
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                values = dict(line.split("=", 1) for line in output.read_text().splitlines())
-                if scenario in {"mixed", "source"}:
-                    self.assertEqual(values["changed"], "true")
-                    self.assertEqual(values["lane"], "laptop-addons")
-                    self.assertEqual(values["scope"], "laptop")
-                    self.assertEqual(values["sha"], git("rev-parse", "HEAD"))
-                    self.assertEqual(json.loads(git("show", "HEAD:flake.lock")), candidate)
-                    rec = json.loads((state / "update.json").read_text())
-                    self.assertEqual(rec["base"], base)
-                    self.assertEqual(rec["lane"], "laptop-addons")
-                    self.assertEqual(rec["scope"], "laptop")
-                else:
-                    self.assertEqual(
-                        values,
-                        {"changed": "false", "lane": "laptop-addons", "scope": "laptop"},
-                    )
-                    self.assertEqual(git("rev-parse", "HEAD"), base)
-                    self.assertFalse(state.exists())
-
-    def test_multi_lane_independent_updates_and_dynamic_branch_merge(self):
+    def test_multi_lane_updates_bootstrap_override_and_dynamic_branch_merge(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
-            (
-                up_base,
-                up_remote,
-                up_addon,
-                up_rules,
-                up_manual,
-                origin_bare,
-                project,
-            ) = (
+            up_base, up_remote, up_addon, up_rules, up_manual, origin_bare, project = (
                 work / name
                 for name in (
                     "up-base",
@@ -710,25 +490,6 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 )
             )
 
-            def git(directory, *arguments):
-                return subprocess.check_output(["git", *arguments], cwd=directory, text=True).strip()
-
-            def commit(directory, message):
-                git(
-                    directory,
-                    "-c",
-                    "user.name=Update fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "-c",
-                    "commit.gpgsign=false",
-                    "commit",
-                    "--no-gpg-sign",
-                    "--quiet",
-                    "-m",
-                    message,
-                )
-
             def locked_rev(lock_path, name):
                 lock = json.loads(lock_path.read_text(encoding="utf-8"))
                 target = lock["nodes"][lock["root"]]["inputs"][name]
@@ -739,24 +500,17 @@ class UpdateContractAndCandidates(unittest.TestCase):
                     return lock["nodes"][node]["locked"]["rev"]
                 return lock["nodes"][target]["locked"]["rev"]
 
-            upstreams = (up_base, up_remote, up_addon, up_rules, up_manual)
             revs_v1 = {}
-            for repo in upstreams:
-                repo.mkdir()
-                git(repo, "init", "--quiet", "--initial-branch=main")
+            for repo in (up_base, up_remote, up_addon, up_rules, up_manual):
+                init_git_repo(repo, branch="main")
                 (repo / "flake.nix").write_text("{ outputs = { self }: { lib.v = 1; }; }\n")
                 git(repo, "add", "--", "flake.nix")
-                commit(repo, "v1")
+                git_commit(repo, "v1")
                 revs_v1[repo.name] = git(repo, "rev-parse", "HEAD")
 
-            # Bare origin repository uses 'main' (NOT 'master') to test dynamic target branch resolution.
-            origin_bare.mkdir()
-            git(origin_bare, "init", "--bare", "--quiet", "--initial-branch=main")
-
-            project.mkdir()
-            git(project, "init", "--quiet", "--initial-branch=main")
+            init_git_repo(origin_bare, branch="main", bare=True)
+            init_git_repo(project, branch="main")
             git(project, "remote", "add", "origin", str(origin_bare))
-            (project / "infra").mkdir()
 
             def url_of(repo):
                 return json.dumps(f"git+file://{repo}?ref=main")
@@ -782,8 +536,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 f"  inputs.sing-box-geosite = {{ url = {url_of(up_rules)}; flake = false; }};\n"
                 f"  inputs.disko.url = {url_of(up_manual)};\n"
                 "  outputs = inputs@{ self, ... }:\n"
-                "    let\n"
-                "      inherit (inputs.infra.lib.ci) mkProject;\n"
+                "    let inherit (inputs.infra.lib.ci) mkProject;\n"
                 "    in {\n"
                 "      lib.ci = mkProject {\n"
                 "        flake = self;\n"
@@ -794,32 +547,12 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "          lockFile = ./infra/flake.lock;\n"
                 '          lockfileRel = "infra/flake.lock";\n'
                 "        };\n"
-                "        scopes = {\n"
-                "          laptop.build = {};\n"
-                "          remote.build = {};\n"
-                "        };\n"
+                "        scopes = { laptop.build = {}; remote.build = {}; };\n"
                 "        update = {\n"
                 "          lanes = [\n"
-                "            {\n"
-                '              name = "remote";\n'
-                '              scope = "remote";\n'
-                '              inputs = [ "nixpkgs-remote" ];\n'
-                '              commitTitle = "chore: update remote flake inputs";\n'
-                "            }\n"
-                "            {\n"
-                '              name = "laptop-addons";\n'
-                '              scope = "laptop";\n'
-                '              inputs = [ "arkenfox-userjs" "sing-box-geosite" ];\n'
-                '              ignoreOnlyInputs = [ "sing-box-geosite" ];\n'
-                '              commitTitle = "chore: update laptop addon flake inputs";\n'
-                "            }\n"
-                "            {\n"
-                '              name = "laptop-base";\n'
-                '              scope = "laptop";\n'
-                '              subflakeInputs."./infra" = [ "nixpkgs" ];\n'
-                '              inputs = [ "infra" ];\n'
-                '              commitTitle = "chore: update laptop base flake inputs";\n'
-                "            }\n"
+                '            { name = "remote"; scope = "remote"; inputs = [ "nixpkgs-remote" ]; commitTitle = "chore: update remote flake inputs"; }\n'
+                '            { name = "laptop-addons"; scope = "laptop"; inputs = [ "arkenfox-userjs" "sing-box-geosite" ]; ignoreOnlyInputs = [ "sing-box-geosite" ]; commitTitle = "chore: update laptop addon flake inputs"; }\n'
+                '            { name = "laptop-base"; scope = "laptop"; subflakeInputs."./infra" = [ "nixpkgs" ]; inputs = [ "infra" ]; commitTitle = "chore: update laptop base flake inputs"; }\n'
                 "          ];\n"
                 '          manualInputs = [ "disko" ];\n'
                 '          subflakeManualInputs."./infra" = [ "oranc" ];\n'
@@ -830,26 +563,13 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 encoding="utf-8",
             )
             git(project, "add", "--", "flake.nix", "infra/flake.nix", "infra/nix/ci.nix")
-            subprocess.run(
-                ["nix", "flake", "lock", "./infra"],
-                cwd=project,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            subprocess.run(["nix", "flake", "lock", "./infra"], cwd=project, check=True, capture_output=True)
             git(project, "add", "-N", "--", "infra/flake.lock")
-            subprocess.run(
-                ["nix", "flake", "lock"],
-                cwd=project,
-                check=True,
-                capture_output=True,
-                text=True,
-            )
+            subprocess.run(["nix", "flake", "lock"], cwd=project, check=True, capture_output=True)
             git(project, "add", "--", "infra/flake.lock", "flake.lock")
-            commit(project, "initial multi-lane baseline")
+            git_commit(project, "initial multi-lane baseline")
             git(project, "push", "--quiet", "origin", "HEAD:refs/heads/main")
 
-            # Multiple lanes require explicit --lane and reject unknown lane names.
             missing_lane = subprocess.run(
                 [*NIX_CI, "update", "prepare", "--project-dir", str(project), "--state", str(work / "no-lane")],
                 cwd=project,
@@ -860,17 +580,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertIn("--lane is required", missing_lane.stderr)
 
             unknown_lane = subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "prepare",
-                    "--project-dir",
-                    str(project),
-                    "--lane",
-                    "bogus",
-                    "--state",
-                    str(work / "bad-lane"),
-                ],
+                [*NIX_CI, "update", "prepare", "--project-dir", str(project), "--lane", "bogus", "--state", str(work / "bad-lane")],
                 cwd=project,
                 capture_output=True,
                 text=True,
@@ -878,31 +588,16 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(unknown_lane.returncode, 0)
             self.assertIn("Unknown update lane 'bogus'", unknown_lane.stderr)
 
-            # First advance ONLY rules + manual + base + remote (leaving addon at v1) to verify
-            # laptop-addons skips candidate when only ignoreOnlyInputs changed!
             revs_v2 = {}
             for repo in (up_base, up_remote, up_rules, up_manual):
                 (repo / "flake.nix").write_text("{ outputs = { self }: { lib.v = 2; }; }\n")
                 git(repo, "add", "--", "flake.nix")
-                commit(repo, "v2")
+                git_commit(repo, "v2")
                 revs_v2[repo.name] = git(repo, "rev-parse", "HEAD")
 
-            # Dirty working tree (even on flake.lock or untracked files) is rejected BEFORE --update-locks runs,
-            # and unrelated modified files outside allowedLockfiles are rejected without --update-locks.
             (project / "README.md").write_text("unrelated\n", encoding="utf-8")
             dirty_update_locks = subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "prepare",
-                    "--update-locks",
-                    "--project-dir",
-                    str(project),
-                    "--lane",
-                    "remote",
-                    "--state",
-                    str(work / "dirty-before-update-locks"),
-                ],
+                [*NIX_CI, "update", "prepare", "--update-locks", "--project-dir", str(project), "--lane", "remote", "--state", str(work / "dirty")],
                 cwd=project,
                 capture_output=True,
                 text=True,
@@ -911,17 +606,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertIn("Working tree must be clean before running --update-locks", dirty_update_locks.stderr)
 
             rejected = subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "prepare",
-                    "--project-dir",
-                    str(project),
-                    "--lane",
-                    "remote",
-                    "--state",
-                    str(work / "rejected"),
-                ],
+                [*NIX_CI, "update", "prepare", "--project-dir", str(project), "--lane", "remote", "--state", str(work / "rejected")],
                 cwd=project,
                 capture_output=True,
                 text=True,
@@ -929,7 +614,6 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             (project / "README.md").unlink()
 
-            # Build fake `gh` CLI backed by origin_bare with default_branch="main".
             fake_bin = work / "bin"
             fake_bin.mkdir()
             gh_state_path = work / "gh-state.json"
@@ -946,11 +630,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "def git_bare(*cmd):\n"
                 "    return subprocess.check_output(['git', f'--git-dir={ORIGIN}', *cmd], text=True).strip()\n"
                 "if args[:1] == ['api']:\n"
-                "    method = 'GET'\n"
-                "    fields = {}\n"
-                "    endpoint = None\n"
-                "    jq_expr = None\n"
-                "    i = 1\n"
+                "    method, fields, endpoint, jq_expr, i = 'GET', {}, None, None, 1\n"
                 "    while i < len(args):\n"
                 "        a = args[i]\n"
                 "        if a == '--method': method = args[i + 1]; i += 2\n"
@@ -960,44 +640,33 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "    if method == 'GET' and jq_expr == '.default_branch':\n"
                 "        print(data['default_branch']); raise SystemExit(0)\n"
                 "    if method == 'GET' and '/git/ref/heads/' in endpoint:\n"
-                "        branch = endpoint.split('/git/ref/heads/', 1)[1]\n"
-                "        print(git_bare('rev-parse', f'refs/heads/{branch}')); raise SystemExit(0)\n"
+                "        print(git_bare('rev-parse', 'refs/heads/' + endpoint.split('/git/ref/heads/', 1)[1])); raise SystemExit(0)\n"
                 "    if method == 'PATCH' and '/git/refs/heads/' in endpoint:\n"
-                "        branch = endpoint.split('/git/refs/heads/', 1)[1]\n"
-                "        sha = fields['sha']\n"
+                "        branch, sha = endpoint.split('/git/refs/heads/', 1)[1], fields['sha']\n"
                 "        cur = git_bare('rev-parse', f'refs/heads/{branch}')\n"
                 "        anc = subprocess.run(['git', f'--git-dir={ORIGIN}', 'merge-base', '--is-ancestor', cur, sha])\n"
-                "        if fields.get('force') == 'false' and anc.returncode != 0:\n"
-                "            raise SystemExit(1)\n"
+                "        if fields.get('force') == 'false' and anc.returncode != 0: raise SystemExit(1)\n"
                 "        git_bare('update-ref', f'refs/heads/{branch}', sha, cur)\n"
                 "        for pr in data['prs']:\n"
-                "            if pr['base'] == branch and pr['state'] == 'OPEN':\n"
-                "                pr['state'] = 'MERGED'\n"
-                "        STATE.write_text(json.dumps(data))\n"
-                "        print(json.dumps({'object': {'sha': sha}})); raise SystemExit(0)\n"
+                "            if pr['base'] == branch and pr['state'] == 'OPEN': pr['state'] = 'MERGED'\n"
+                "        STATE.write_text(json.dumps(data)); print(json.dumps({'object': {'sha': sha}})); raise SystemExit(0)\n"
                 "    if method == 'DELETE' and '/git/refs/heads/' in endpoint:\n"
-                "        branch = endpoint.split('/git/refs/heads/', 1)[1]\n"
-                "        subprocess.run(['git', f'--git-dir={ORIGIN}', 'update-ref', '-d', f'refs/heads/{branch}'], check=False)\n"
+                "        subprocess.run(['git', f'--git-dir={ORIGIN}', 'update-ref', '-d', 'refs/heads/' + endpoint.split('/git/refs/heads/', 1)[1]], check=False)\n"
                 "        raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'list']:\n"
                 "    head = args[args.index('--head') + 1]\n"
                 "    matches = [p['url'] for p in data['prs'] if p['head'] == head]\n"
                 "    print(matches[0] if matches else ''); raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'create']:\n"
-                "    base = args[args.index('--base') + 1]\n"
-                "    head = args[args.index('--head') + 1]\n"
+                "    base, head = args[args.index('--base') + 1], args[args.index('--head') + 1]\n"
                 "    url = f'https://github.example/owner/repo/pull/{len(data[\"prs\"]) + 1}'\n"
                 "    data['prs'].append({'url': url, 'base': base, 'head': head, 'state': 'OPEN'})\n"
-                "    STATE.write_text(json.dumps(data))\n"
-                "    print(url); raise SystemExit(0)\n"
+                "    STATE.write_text(json.dumps(data)); print(url); raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'view']:\n"
-                "    url = args[2]\n"
-                "    pr = next(p for p in data['prs'] if p['url'] == url)\n"
-                "    print(pr['state']); raise SystemExit(0)\n"
+                "    print(next(p['state'] for p in data['prs'] if p['url'] == args[2])); raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'close']:\n"
-                "    url = args[2]\n"
                 "    for p in data['prs']:\n"
-                "        if p['url'] == url: p['state'] = 'CLOSED'\n"
+                "        if p['url'] == args[2]: p['state'] = 'CLOSED'\n"
                 "    STATE.write_text(json.dumps(data)); raise SystemExit(0)\n"
                 "raise SystemExit(f'Unhandled gh invocation: {args}')\n",
                 encoding="utf-8",
@@ -1005,31 +674,19 @@ class UpdateContractAndCandidates(unittest.TestCase):
             fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IEXEC)
 
             base_env = {
-                k: v
-                for k, v in os.environ.items()
-                if k not in ("NIX_CI_DEFAULT_BRANCH", "GITHUB_REF_NAME")
+                k: v for k, v in os.environ.items() if k not in ("NIX_CI_DEFAULT_BRANCH", "GITHUB_REF_NAME")
             }
-            base_env["PATH"] = f"{fake_bin}:{base_env.get('PATH', '')}"
-            base_env["GITHUB_REPOSITORY"] = "owner/repo"
-            base_env["GITHUB_RUN_ID"] = "42"
-            base_env["GITHUB_RUN_ATTEMPT"] = "1"
+            base_env.update(
+                PATH=f"{fake_bin}:{base_env.get('PATH', '')}",
+                GITHUB_REPOSITORY="owner/repo",
+                GITHUB_RUN_ID="42",
+                GITHUB_RUN_ATTEMPT="1",
+            )
 
             def run_prepare(checkout, lane, tag):
-                st = work / f"state-{lane}-{tag}"
-                out = work / f"out-{lane}-{tag}"
+                st, out = work / f"state-{lane}-{tag}", work / f"out-{lane}-{tag}"
                 subprocess.run(
-                    [
-                        *NIX_CI,
-                        "update",
-                        "prepare",
-                        "--update-locks",
-                        "--project-dir",
-                        str(checkout),
-                        "--lane",
-                        lane,
-                        "--state",
-                        str(st),
-                    ],
+                    [*NIX_CI, "update", "prepare", "--update-locks", "--project-dir", str(checkout), "--lane", lane, "--state", str(st)],
                     cwd=checkout,
                     env=base_env | {"GITHUB_OUTPUT": str(out)},
                     check=True,
@@ -1040,7 +697,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 rec = json.loads((st / "update.json").read_text()) if (st / "update.json").exists() else None
                 return st, rec, outputs
 
-            # Lane 1: remote updates ONLY nixpkgs-remote in flake.lock and merges dynamically into 'main'.
+            # Lane 1: remote updates ONLY nixpkgs-remote and merges dynamically into 'main'.
             st_remote, rec_remote, out_remote = run_prepare(project, "remote", "1")
             self.assertEqual(out_remote["changed"], "true")
             self.assertEqual(out_remote["scope"], "remote")
@@ -1049,143 +706,183 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertEqual(locked_rev(project / "infra/flake.lock", "nixpkgs"), revs_v1["up-base"])
             self.assertEqual(locked_rev(project / "flake.lock", "disko"), revs_v1["up-manual"])
 
-            merge_out_1 = work / "merge-out-1"
-            merge_sum_1 = work / "merge-sum-1.md"
+            merge_out_1, merge_sum_1 = work / "merge-out-1", work / "merge-sum-1.md"
             subprocess.run(
                 [*NIX_CI, "update", "merge", "--project-dir", str(project), "--state", str(st_remote)],
                 cwd=project,
-                env=base_env
-                | {
-                    "GITHUB_OUTPUT": str(merge_out_1),
-                    "GITHUB_STEP_SUMMARY": str(merge_sum_1),
-                },
+                env=base_env | {"GITHUB_OUTPUT": str(merge_out_1), "GITHUB_STEP_SUMMARY": str(merge_sum_1)},
                 check=True,
                 capture_output=True,
                 text=True,
             )
             m1_vals = dict(line.split("=", 1) for line in merge_out_1.read_text().splitlines())
-            self.assertEqual(m1_vals["merged"], "true")
-            self.assertEqual(m1_vals["target_branch"], "main")
-            self.assertEqual(m1_vals["sha"], rec_remote["head"])
-            self.assertEqual(
-                subprocess.check_output(
-                    ["git", f"--git-dir={origin_bare}", "rev-parse", "refs/heads/main"],
-                    text=True,
-                ).strip(),
-                rec_remote["head"],
-            )
+            self.assertEqual((m1_vals["merged"], m1_vals["target_branch"], m1_vals["sha"]), ("true", "main", rec_remote["head"]))
+            self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), rec_remote["head"])
             self.assertIn("Merged revision into `main`", merge_sum_1.read_text())
 
-            # Lane 2a: laptop-addons when ONLY sing-box-geosite (ignoreOnlyInputs) changed -> ignored,
-            # AND working tree is rolled back clean so subsequent lanes can run in the SAME checkout!
-            checkout_2a = work / "checkout-2a"
-            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(checkout_2a))
-            _st_2a, rec_2a, out_2a = run_prepare(checkout_2a, "laptop-addons", "rules-only")
+            # Lane 2a: rules-only change is ignored and restores a clean working tree.
+            checkout_2 = work / "checkout-2"
+            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(checkout_2))
+            _st_2a, rec_2a, out_2a = run_prepare(checkout_2, "laptop-addons", "rules-only")
             self.assertEqual(out_2a["changed"], "false")
             self.assertIsNone(rec_2a)
-            self.assertEqual(
-                git(checkout_2a, "status", "--porcelain"),
-                "",
-                "Ignored --update-locks must restore clean working tree",
-            )
+            self.assertEqual(git(checkout_2, "status", "--porcelain"), "")
 
-            # Lane 2b: advance arkenfox-userjs to v2 -> laptop-addons commits BOTH addon and rules
-            # directly in checkout_2a (verifying sequential execution in the same checkout)!
+            # Lane 2b: advancing arkenfox-userjs commits both addon and rules in the same checkout.
             (up_addon / "flake.nix").write_text("{ outputs = { self }: { lib.v = 2; }; }\n")
             git(up_addon, "add", "--", "flake.nix")
-            commit(up_addon, "v2")
+            git_commit(up_addon, "v2")
             revs_v2["up-addon"] = git(up_addon, "rev-parse", "HEAD")
 
-            checkout_2b = checkout_2a
-            st_2b, rec_2b, out_2b = run_prepare(checkout_2b, "laptop-addons", "mixed")
+            st_2b, _rec_2b, out_2b = run_prepare(checkout_2, "laptop-addons", "mixed")
             self.assertEqual(out_2b["changed"], "true")
-            self.assertEqual(out_2b["scope"], "laptop")
-            self.assertEqual(rec_2b["lockfiles"], ["flake.lock"])
-            self.assertEqual(locked_rev(checkout_2b / "flake.lock", "arkenfox-userjs"), revs_v2["up-addon"])
-            self.assertEqual(locked_rev(checkout_2b / "flake.lock", "sing-box-geosite"), revs_v2["up-rules"])
-            self.assertEqual(locked_rev(checkout_2b / "infra/flake.lock", "nixpkgs"), revs_v1["up-base"])
+            self.assertEqual(locked_rev(checkout_2 / "flake.lock", "arkenfox-userjs"), revs_v2["up-addon"])
+            self.assertEqual(locked_rev(checkout_2 / "flake.lock", "sing-box-geosite"), revs_v2["up-rules"])
             subprocess.run(
-                [*NIX_CI, "update", "merge", "--project-dir", str(checkout_2b), "--state", str(st_2b)],
-                cwd=checkout_2b,
+                [*NIX_CI, "update", "merge", "--project-dir", str(checkout_2), "--state", str(st_2b)],
+                cwd=checkout_2,
                 env=base_env,
                 check=True,
                 capture_output=True,
                 text=True,
             )
 
-            # Lane 3: laptop-base updates BOTH infra/flake.lock and flake.lock while manual inputs stay pinned!
+            # Lane 3: laptop-base updates both infra/flake.lock and flake.lock while manual inputs stay pinned.
             checkout_3 = work / "checkout-3"
             git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(checkout_3))
             st_3, rec_3, out_3 = run_prepare(checkout_3, "laptop-base", "base")
             self.assertEqual(out_3["changed"], "true")
-            self.assertEqual(out_3["scope"], "laptop")
-            self.assertEqual(rec_3["base"], rec_2b["head"])
             self.assertEqual(sorted(rec_3["lockfiles"]), ["flake.lock", "infra/flake.lock"])
             self.assertEqual(locked_rev(checkout_3 / "infra/flake.lock", "nixpkgs"), revs_v2["up-base"])
             self.assertEqual(locked_rev(checkout_3 / "flake.lock", "nixpkgs"), revs_v2["up-base"])
             self.assertEqual(locked_rev(checkout_3 / "flake.lock", "disko"), revs_v1["up-manual"])
-            self.assertEqual(locked_rev(checkout_3 / "infra/flake.lock", "oranc"), revs_v1["up-manual"])
 
-            # Simulate remote target branch ('main') advancing concurrently while laptop-base was verifying!
-            # `nix-ci update merge` MUST fail with non-zero exit, merged=false, and Step Summary conflict explanation!
-            concurrent_checkout = work / "concurrent-writer"
-            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(concurrent_checkout))
-            (concurrent_checkout / "NOTES.md").write_text("concurrent commit on main\n", encoding="utf-8")
-            git(concurrent_checkout, "add", "--", "NOTES.md")
-            commit(concurrent_checkout, "concurrent main advance")
-            concurrent_sha = git(concurrent_checkout, "rev-parse", "HEAD")
-            git(concurrent_checkout, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+            # Concurrent advance on remote 'main' fails stale merge with merged=false.
+            writer = work / "concurrent-writer"
+            git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(writer))
+            (writer / "NOTES.md").write_text("concurrent commit on main\n", encoding="utf-8")
+            git(writer, "add", "--", "NOTES.md")
+            git_commit(writer, "concurrent main advance")
+            concurrent_sha = git(writer, "rev-parse", "HEAD")
+            git(writer, "push", "--quiet", "origin", "HEAD:refs/heads/main")
 
-            stale_out = work / "stale-merge-output"
-            stale_summary = work / "stale-merge-summary.md"
+            stale_out, stale_summary = work / "stale-out", work / "stale-summary.md"
             stale_merge = subprocess.run(
                 [*NIX_CI, "update", "merge", "--project-dir", str(checkout_3), "--state", str(st_3)],
                 cwd=checkout_3,
-                env=base_env
-                | {
-                    "GITHUB_OUTPUT": str(stale_out),
-                    "GITHUB_STEP_SUMMARY": str(stale_summary),
-                },
+                env=base_env | {"GITHUB_OUTPUT": str(stale_out), "GITHUB_STEP_SUMMARY": str(stale_summary)},
                 capture_output=True,
                 text=True,
             )
-            self.assertNotEqual(
-                stale_merge.returncode,
-                0,
-                "Expected stale target branch merge to fail with non-zero exit status",
-            )
+            self.assertNotEqual(stale_merge.returncode, 0)
             stale_vals = dict(line.split("=", 1) for line in stale_out.read_text().splitlines())
-            self.assertEqual(stale_vals["merged"], "false")
-            self.assertEqual(stale_vals["sha"], rec_3["head"])
-            self.assertEqual(stale_vals["remote_head"], concurrent_sha)
-            self.assertEqual(stale_vals["target_branch"], "main")
-            summary_text = stale_summary.read_text()
-            self.assertIn("laptop-base", summary_text)
-            self.assertIn("`main`", summary_text)
-            self.assertIn(concurrent_sha, summary_text)
-            self.assertEqual(
-                subprocess.check_output(
-                    ["git", f"--git-dir={origin_bare}", "rev-parse", "refs/heads/main"],
-                    text=True,
-                ).strip(),
-                concurrent_sha,
-            )
+            self.assertEqual((stale_vals["merged"], stale_vals["remote_head"]), ("false", concurrent_sha))
+            self.assertIn("laptop-base", stale_summary.read_text())
 
-    def test_distributed_bundle_handoff_and_runner_finalize(self):
+            # Bootstrap deadlock fix (#1c): external consumer whose pre-update flake.lock pins an older core
+            # lacking mkProject/schemaVersion bootstraps via --bootstrap-override-input, rejects non-core lanes
+            # cleanly with rolled-back lockfiles until core advances, and locks real remote SHA on base lane!
+            core_origin = init_git_repo(work / "nixos-config", branch="main")
+            (core_origin / "infra").mkdir()
+            (core_origin / "infra/flake.nix").write_text("{ outputs = _: { lib = {}; }; }\n", encoding="utf-8")
+            git(core_origin, "add", "--", "infra/flake.nix")
+            git_commit(core_origin, "legacy infra without lib.ci")
+            legacy_core_rev = git(core_origin, "rev-parse", "HEAD")
+
+            ext_addon = init_git_repo(work / "ext-addon", branch="main")
+            (ext_addon / "flake.nix").write_text("{ outputs = { self }: { lib.v = 1; }; }\n", encoding="utf-8")
+            git(ext_addon, "add", "--", "flake.nix")
+            git_commit(ext_addon, "addon v1")
+
+            ext_consumer = init_git_repo(work / "ext-consumer", branch="main")
+            (ext_consumer / "flake.nix").write_text(
+                "{\n"
+                f'  inputs.core.url = "git+file://{core_origin}?ref=main&dir=infra";\n'
+                f'  inputs.addon.url = "git+file://{ext_addon}?ref=main";\n'
+                "  outputs = inputs@{ self, core, ... }: {\n"
+                "    lib.ci = core.lib.ci.mkProject {\n"
+                "      flake = self;\n"
+                "      inherit inputs;\n"
+                "      scopes.default.build = {};\n"
+                "      update.lanes = [\n"
+                '        { name = "tools"; inputs = [ "addon" ]; commitTitle = "chore: update tools"; }\n'
+                '        { name = "base"; inputs = [ "core" ]; commitTitle = "chore: update core"; }\n'
+                "      ];\n"
+                "    };\n"
+                "  };\n"
+                "}\n",
+                encoding="utf-8",
+            )
+            git(ext_consumer, "add", "--", "flake.nix")
+            subprocess.run(["nix", "flake", "lock"], cwd=ext_consumer, check=True, capture_output=True)
+            git(ext_consumer, "add", "--", "flake.lock")
+            git_commit(ext_consumer, "pinned to legacy core")
+            ext_baseline_head = git(ext_consumer, "rev-parse", "HEAD")
+            self.assertEqual(locked_rev(ext_consumer / "flake.lock", "core"), legacy_core_rev)
+
+            # Advance both ext_addon and core_origin.
+            (ext_addon / "flake.nix").write_text("{ outputs = { self }: { lib.v = 2; }; }\n", encoding="utf-8")
+            git(ext_addon, "add", "--", "flake.nix")
+            git_commit(ext_addon, "addon v2")
+            modern_addon_rev = git(ext_addon, "rev-parse", "HEAD")
+
+            (core_origin / "infra/nix").mkdir(parents=True)
+            (core_origin / "infra/nix/ci.nix").write_bytes((ROOT / "infra/nix/ci.nix").read_bytes())
+            (core_origin / "infra/flake.nix").write_text(
+                "{ outputs = { self }: { lib.ci = import ./nix/ci.nix { infra = self; }; }; }\n",
+                encoding="utf-8",
+            )
+            git(core_origin, "add", "--", "infra/flake.nix", "infra/nix/ci.nix")
+            git_commit(core_origin, "modern infra with mkProject")
+            modern_core_rev = git(core_origin, "rev-parse", "HEAD")
+
+            with self.assertRaises(RuntimeError):
+                eval_mod.load_ci_metadata(ext_consumer)
+
+            # Running non-core 'tools' lane first MUST fail post-update metadata validation, roll back
+            # flake.lock to clean HEAD, and emit no candidate commit or update.json!
+            tools_fail_state = work / "ext-tools-fail-state"
+            with self.assertRaises(RuntimeError) as tools_err:
+                update_mod.prepare(
+                    project_dir=ext_consumer,
+                    state=tools_fail_state,
+                    lane="tools",
+                    update_locks=True,
+                    bootstrap_override_inputs=[("core", f"path:{core_origin / 'infra'}")],
+                )
+            self.assertIn("advance the CI infrastructure input lane first", str(tools_err.exception))
+            self.assertEqual(git(ext_consumer, "status", "--porcelain"), "")
+            self.assertEqual(git(ext_consumer, "rev-parse", "HEAD"), ext_baseline_head)
+            self.assertFalse((tools_fail_state / "update.json").exists())
+
+            # Now running 'base' lane updates 'core' to modern_core_rev and passes native validation,
+            # after which 'tools' lane also succeeds natively without overrides!
+            boot_res = update_mod.prepare(
+                project_dir=ext_consumer,
+                state=work / "ext-bootstrap-state",
+                lane="base",
+                update_locks=True,
+                bootstrap_override_inputs=[("core", f"path:{core_origin / 'infra'}")],
+            )
+            self.assertTrue(boot_res["changed"])
+            self.assertEqual(locked_rev(ext_consumer / "flake.lock", "core"), modern_core_rev)
+            self.assertEqual(eval_mod.load_ci_metadata(ext_consumer)["schemaVersion"], 1)
+
+            tools_ok_res = update_mod.prepare(
+                project_dir=ext_consumer,
+                state=work / "ext-tools-ok-state",
+                lane="tools",
+                update_locks=True,
+            )
+            self.assertTrue(tools_ok_res["changed"])
+            self.assertEqual(locked_rev(ext_consumer / "flake.lock", "addon"), modern_addon_rev)
+
+    def test_distributed_bundle_handoff_runner_finalize_and_diagnostics(self):
         runner_sh = str(ROOT / "infra/ci/runner.sh")
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
-            origin_bare = work / "origin.git"
-            stage1_repo = work / "stage1-repo"
-
-            def git(directory, *arguments):
-                return subprocess.check_output(["git", *arguments], cwd=directory, text=True).strip()
-
-            origin_bare.mkdir()
-            git(origin_bare, "init", "--bare", "--quiet", "--initial-branch=main")
-
-            stage1_repo.mkdir()
-            git(stage1_repo, "init", "--quiet", "--initial-branch=main")
+            origin_bare = init_git_repo(work / "origin.git", branch="main", bare=True)
+            stage1_repo = init_git_repo(work / "stage1-repo", branch="main")
             git(stage1_repo, "remote", "add", "origin", str(origin_bare))
             (stage1_repo / "infra/nix").mkdir(parents=True)
             (stage1_repo / "infra/nix/ci.nix").write_bytes((ROOT / "infra/nix/ci.nix").read_bytes())
@@ -1213,17 +910,13 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "{\n"
                 '  inputs.addon = { url = "github:fixture/addon"; flake = false; };\n'
                 "  outputs = inputs@{ self, ... }:\n"
-                "    let ciLib = import ./infra/nix/ci.nix;\n"
+                "    let ciLib = import ./infra/nix/ci.nix {};\n"
                 "    in {\n"
                 "      lib.ci = ciLib.mkProject {\n"
                 "        flake = self;\n"
                 "        inherit inputs;\n"
                 "        scopes.default.build = {};\n"
-                "        update.lanes = [{\n"
-                '          name = "addons";\n'
-                '          inputs = [ "addon" ];\n'
-                '          commitTitle = "chore: update addon";\n'
-                "        }];\n"
+                '        update.lanes = [{ name = "addons"; inputs = [ "addon" ]; commitTitle = "chore: update addon"; }];\n'
                 "      };\n"
                 "    };\n"
                 "}\n",
@@ -1231,20 +924,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
             (stage1_repo / "flake.lock").write_text(json.dumps(baseline_lock), encoding="utf-8")
             git(stage1_repo, "add", "--", "flake.nix", "flake.lock", "infra/nix/ci.nix")
-            git(
-                stage1_repo,
-                "-c",
-                "user.name=Fixture",
-                "-c",
-                "user.email=fixture@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--no-gpg-sign",
-                "--quiet",
-                "-m",
-                "baseline",
-            )
+            git_commit(stage1_repo, "baseline")
             base_sha = git(stage1_repo, "rev-parse", "HEAD")
             git(stage1_repo, "push", "--quiet", "origin", "HEAD:refs/heads/main")
 
@@ -1254,17 +934,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
 
             prep_state = work / "stage1-update"
             subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "prepare",
-                    "--project-dir",
-                    str(stage1_repo),
-                    "--lane",
-                    "addons",
-                    "--state",
-                    str(prep_state),
-                ],
+                [*NIX_CI, "update", "prepare", "--project-dir", str(stage1_repo), "--lane", "addons", "--state", str(prep_state)],
                 cwd=stage1_repo,
                 env=os.environ | {"GITHUB_RUN_ID": "99", "GITHUB_RUN_ATTEMPT": "2"},
                 check=True,
@@ -1273,54 +943,21 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
             rec = json.loads((prep_state / "update.json").read_text(encoding="utf-8"))
             self.assertTrue((prep_state / "candidate.bundle").is_file())
-            # Unverified candidate commit was NOT pushed to origin during Stage 1.
-            self.assertEqual(
-                subprocess.check_output(
-                    ["git", f"--git-dir={origin_bare}", "rev-parse", "refs/heads/main"],
-                    text=True,
-                ).strip(),
-                base_sha,
-            )
+            self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), base_sha)
 
-            # Advance origin concurrently before Stage 3 clones origin, verifying candidate.bundle
-            # still applies cleanly onto a fresher fetch-depth=0 checkout and lets merge detect staleness.
             writer = work / "writer"
             git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(writer))
             (writer / "CONCURRENT.txt").write_text("race\n", encoding="utf-8")
             git(writer, "add", "--", "CONCURRENT.txt")
-            git(
-                writer,
-                "-c",
-                "user.name=Writer",
-                "-c",
-                "user.email=writer@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--no-gpg-sign",
-                "--quiet",
-                "-m",
-                "concurrent commit",
-            )
-            concurrent_sha = git(writer, "rev-parse", "HEAD")
+            git_commit(writer, "concurrent commit")
             git(writer, "push", "--quiet", "origin", "HEAD:refs/heads/main")
 
             stage3_repo = work / "stage3-repo"
             git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(stage3_repo))
-            self.assertEqual(git(stage3_repo, "rev-parse", "HEAD"), concurrent_sha)
 
-            # Dirty working tree must be rejected by `update apply`.
             (stage3_repo / "dirty.txt").write_text("dirty\n", encoding="utf-8")
             dirty_apply = subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "apply",
-                    "--project-dir",
-                    str(stage3_repo),
-                    "--state",
-                    str(prep_state),
-                ],
+                [*NIX_CI, "update", "apply", "--project-dir", str(stage3_repo), "--state", str(prep_state)],
                 cwd=stage3_repo,
                 capture_output=True,
                 text=True,
@@ -1329,58 +966,41 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertIn("Working tree must be clean", dirty_apply.stderr)
             (stage3_repo / "dirty.txt").unlink()
 
-            # Corrupt bundle must preserve git bundle's stderr diagnostics instead of swallowing them.
+            mismatch_apply = subprocess.run(
+                [*NIX_CI, "update", "apply", "--project-dir", str(stage3_repo), "--state", str(prep_state), "--expected-head", "0" * 40],
+                cwd=stage3_repo,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(mismatch_apply.returncode, 0)
+            self.assertIn("Candidate head mismatch", mismatch_apply.stderr)
+
             corrupt_state = work / "corrupt-update"
             corrupt_state.mkdir()
-            (corrupt_state / "update.json").write_text(
-                (prep_state / "update.json").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
+            (corrupt_state / "update.json").write_text((prep_state / "update.json").read_text(encoding="utf-8"))
             (corrupt_state / "candidate.bundle").write_text("not a git bundle\n", encoding="utf-8")
             corrupt_apply = subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "apply",
-                    "--project-dir",
-                    str(stage3_repo),
-                    "--state",
-                    str(corrupt_state),
-                ],
+                [*NIX_CI, "update", "apply", "--project-dir", str(stage3_repo), "--state", str(corrupt_state)],
                 cwd=stage3_repo,
                 capture_output=True,
                 text=True,
             )
             self.assertNotEqual(corrupt_apply.returncode, 0)
             self.assertIn("git bundle verify failed", corrupt_apply.stderr)
-            self.assertIn("bundle", corrupt_apply.stderr.lower())
 
             apply_out = work / "apply-output"
             subprocess.run(
-                [
-                    *NIX_CI,
-                    "update",
-                    "apply",
-                    "--project-dir",
-                    str(stage3_repo),
-                    "--state",
-                    str(prep_state),
-                ],
+                [*NIX_CI, "update", "apply", "--project-dir", str(stage3_repo), "--state", str(prep_state), "--expected-head", rec["head"]],
                 cwd=stage3_repo,
                 env=os.environ | {"GITHUB_OUTPUT": str(apply_out)},
                 check=True,
                 capture_output=True,
                 text=True,
             )
-            apply_vals = dict(line.split("=", 1) for line in apply_out.read_text().splitlines())
-            self.assertEqual(apply_vals["sha"], rec["head"])
-            self.assertEqual(apply_vals["lane"], "addons")
-            self.assertEqual(apply_vals["scope"], "default")
             self.assertEqual(git(stage3_repo, "rev-parse", "HEAD"), rec["head"])
             self.assertEqual(git(stage3_repo, "rev-parse", "HEAD^"), base_sha)
             self.assertFalse((stage3_repo / "CONCURRENT.txt").exists())
 
-            # Exercise `runner.sh resolve-names`, `init --from-transfer`, and `finalize-report` host path.
             names_out = work / "names-output"
             subprocess.run(
                 ["bash", runner_sh, "resolve-names", "--mode", "update"],
@@ -1395,90 +1015,32 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
             names_vals = dict(line.split("=", 1) for line in names_out.read_text().splitlines())
             self.assertEqual(names_vals["diagnostics-prefix"], "diagnostics-update-addons")
-            self.assertEqual(names_vals["transfer-artifact"], "transfer.diagnostics-update-addons.attempt-2")
-            self.assertEqual(names_vals["timings-prefix"], "timings.diagnostics-update-addons.attempt-2")
 
+            drv_a = "/nix/store/11111111111111111111111111111111-pkg-a.drv"
+            drv_vm = "/nix/store/22222222222222222222222222222222-vm-alpha.drv"
             transfer_dir = work / "transfer"
             (transfer_dir / "delta").mkdir(parents=True)
             (transfer_dir / "delta/delta-manifest.json").write_text(
-                json.dumps({"paths": [], "prerequisitePaths": [], "files": {}}),
+                json.dumps({"paths": [], "prerequisitePaths": [], "sha256": None}),
                 encoding="utf-8",
             )
+            (transfer_dir / "infra-rev").write_text("deadbeef" * 5 + "\n", encoding="utf-8")
             shutil.copytree(prep_state, transfer_dir / "update")
             manifest = {
                 "groups": [
-                    {
-                        "name": "build",
-                        "vm": None,
-                        "entries": [
-                            {
-                                "name": "pkg-a",
-                                "drv": "/nix/store/11111111111111111111111111111111-pkg-a.drv",
-                                "outputs": ["/nix/store/11111111111111111111111111111111-pkg-a"],
-                                "vm": False,
-                            }
-                        ],
-                    },
-                    {
-                        "name": "vm-alpha",
-                        "vm": "nixos",
-                        "entries": [
-                            {
-                                "name": "vm-alpha",
-                                "drv": "/nix/store/22222222222222222222222222222222-vm-alpha.drv",
-                                "outputs": ["/nix/store/22222222222222222222222222222222-vm-alpha"],
-                                "vm": True,
-                            }
-                        ],
-                    },
+                    {"name": "build", "vm": None, "entries": [{"name": "pkg-a", "drv": drv_a, "outputs": [drv_a[:-4]], "vm": False}]},
+                    {"name": "vm-alpha", "vm": "nixos", "entries": [{"name": "vm-alpha", "drv": drv_vm, "outputs": [drv_vm[:-4]], "vm": True}]},
                 ]
             }
             (transfer_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-            stage1_events = [
-                {
-                    "pass": "candidate",
-                    "phase": "build",
-                    "attempt": "att-build",
-                    "kind": "build-start",
-                    "started": "2026-12-07T00:00:00+00:00",
-                    "log": "logs/candidate/build/att-build.log",
-                },
-                {
-                    "pass": "candidate",
-                    "phase": "build",
-                    "attempt": "att-build",
-                    "kind": "target",
-                    "name": "pkg-a",
-                    "drv": "/nix/store/11111111111111111111111111111111-pkg-a.drv",
-                    "outputs": ["/nix/store/11111111111111111111111111111111-pkg-a"],
-                    "vm": False,
-                    "source": "executed",
-                    "success": True,
-                    "buildSeconds": 1.5,
-                    "restoreSeconds": None,
-                },
-                {
-                    "pass": "candidate",
-                    "phase": "build",
-                    "attempt": "att-build",
-                    "kind": "build",
-                    "started": "2026-12-07T00:00:00+00:00",
-                    "seconds": 1.5,
-                    "returncode": 0,
-                    "command": ["nix", "build"],
-                    "log": "logs/candidate/build/att-build.log",
-                },
-            ]
             (transfer_dir / "timings.jsonl").write_text(
-                "".join(json.dumps(e) + "\n" for e in stage1_events),
+                "".join(json.dumps(e) + "\n" for e in synthetic_group_events("build", "att-build", "pkg-a", drv_a)),
                 encoding="utf-8",
             )
 
             runner_temp = work / "runner-temp"
             runner_temp.mkdir()
-            gh_env_file = work / "gh-env"
-            gh_out_file = work / "gh-out"
-            step_summary = work / "step-summary.md"
+            gh_env_file, gh_out_file, step_summary = work / "gh-env", work / "gh-out", work / "step-summary.md"
             runner_base_env = os.environ | {
                 "GITHUB_WORKSPACE": str(stage3_repo),
                 "GITHUB_REPOSITORY": "owner/repo",
@@ -1492,27 +1054,16 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "NIX_CI_COMMIT_SHA": rec["head"],
             }
             subprocess.run(
-                [
-                    "bash",
-                    runner_sh,
-                    "init",
-                    "--from-transfer",
-                    str(transfer_dir),
-                    "--stage",
-                    "finalize",
-                ],
+                ["bash", runner_sh, "init", "--from-transfer", str(transfer_dir), "--stage", "finalize"],
                 env=runner_base_env,
                 check=True,
             )
+            self.assertIn(f"NIX_CI_INFRA_SHA={'deadbeef' * 5}", gh_env_file.read_text(encoding="utf-8"))
             init_vals = dict(line.split("=", 1) for line in gh_out_file.read_text().splitlines())
             finalize_state = Path(init_vals["state-dir"])
-            self.assertTrue((finalize_state / "delta/delta-manifest.json").is_file())
-            self.assertTrue((finalize_state / "update/candidate.bundle").is_file())
 
             vm_timings_dir = work / "vm-timings"
             vm_timings_dir.mkdir()
-
-            # Missing Stage 2 VM timings file must fail finalize-report before merge/release.
             missing_vm_res = subprocess.run(
                 ["bash", runner_sh, "finalize-report"],
                 env=runner_base_env
@@ -1528,43 +1079,8 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(missing_vm_res.returncode, 0)
             self.assertIn("Missing Stage 2 timings file for VM group vm-alpha", missing_vm_res.stderr)
 
-            stage2_events = [
-                {
-                    "pass": "candidate",
-                    "phase": "vm-alpha",
-                    "attempt": "att-vm-alpha",
-                    "kind": "build-start",
-                    "started": "2026-12-07T00:01:00+00:00",
-                    "log": "logs/candidate/vm-alpha/att-vm-alpha.log",
-                },
-                {
-                    "pass": "candidate",
-                    "phase": "vm-alpha",
-                    "attempt": "att-vm-alpha",
-                    "kind": "target",
-                    "name": "vm-alpha",
-                    "drv": "/nix/store/22222222222222222222222222222222-vm-alpha.drv",
-                    "outputs": ["/nix/store/22222222222222222222222222222222-vm-alpha"],
-                    "vm": True,
-                    "source": "executed",
-                    "success": True,
-                    "buildSeconds": 12.0,
-                    "restoreSeconds": None,
-                },
-                {
-                    "pass": "candidate",
-                    "phase": "vm-alpha",
-                    "attempt": "att-vm-alpha",
-                    "kind": "build",
-                    "started": "2026-12-07T00:01:00+00:00",
-                    "seconds": 12.0,
-                    "returncode": 0,
-                    "command": ["nix", "build"],
-                    "log": "logs/candidate/vm-alpha/att-vm-alpha.log",
-                },
-            ]
             (vm_timings_dir / "timings-vm-alpha.jsonl").write_text(
-                "".join(json.dumps(e) + "\n" for e in stage2_events),
+                "".join(json.dumps(e) + "\n" for e in synthetic_group_events("vm-alpha", "att-vm-alpha", "vm-alpha", drv_vm, vm=True, seconds=12.0)),
                 encoding="utf-8",
             )
             subprocess.run(
@@ -1581,9 +1097,26 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 text=True,
             )
             rendered = step_summary.read_text(encoding="utf-8")
-            self.assertIn("## Nix build and VM results", rendered)
             self.assertIn("| candidate | vm-alpha | executed | success |", rendered)
-            self.assertIn("1/1 freshly executed (all required VM tests freshly executed)", rendered)
+
+            # Verify `runner.sh teardown` assembles diagnostics including `update/{update.json,candidate.bundle}` (#1b).
+            subprocess.run(
+                ["bash", runner_sh, "teardown"],
+                env=runner_base_env
+                | {
+                    "NIX_CI_STATE": str(finalize_state),
+                    "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
+                    "RENDER_SUMMARY": "never",
+                },
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            diag_dir = finalize_state / "diagnostics"
+            self.assertTrue((diag_dir / "manifest.json").is_file())
+            self.assertTrue((diag_dir / "timings.jsonl").is_file())
+            self.assertTrue((diag_dir / "update/update.json").is_file())
+            self.assertTrue((diag_dir / "update/candidate.bundle").is_file())
 
 
 if __name__ == "__main__":

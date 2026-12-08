@@ -161,9 +161,9 @@ def derivation_system_features(node):
     return set((env.get("requiredSystemFeatures") or "").split())
 
 
-def prepare_inventory(manifest_or_policy):
-    roots = manifest_or_policy.get("roots") or []
-    cache_cfg = manifest_or_policy.get("cache") or manifest_or_policy
+def prepare_inventory(manifest):
+    roots = manifest.get("roots") or []
+    cache_cfg = manifest.get("cache") or {}
     excluded_paths = cache_cfg.get("excludedPaths") or []
     excluded_drvs = cache_cfg.get("excludedDerivations") or []
     bundles_list = cache_cfg.get("bundles") or []
@@ -795,23 +795,11 @@ def _collect_uncovered_vm_input_paths(uncovered_vm_drvs):
 
 
 def _manifest_export_outputs(manifest):
-    export_targets = manifest.get("exportTargets")
-    if export_targets is not None:
-        raw = [
-            out
-            for item in export_targets
-            for out in (item.get("outputs") or [])
-        ]
-    else:
-        export_names = set(manifest.get("exportJobs") or [])
-        raw = [
-            out
-            for group in manifest.get("groups", [])
-            for entry in group.get("entries", [])
-            if entry.get("name") in export_names
-            for out in (entry.get("outputs") or [])
-        ]
-    return sorted(set(raw))
+    return sorted({
+        out
+        for item in (manifest.get("exportTargets") or [])
+        for out in (item.get("outputs") or [])
+    })
 
 
 def _topological_sort_delta_paths(delta_set, infos):
@@ -847,12 +835,8 @@ def export_delta(state, dest, *, include_groups=None, include_exports=False):
     groups = manifest.get("groups", [])
     vm_groups_by_name = {group["name"]: group for group in groups if group.get("vm") is not None}
 
-    if include_groups is None and not include_exports:
-        selected_vm_names = list(vm_groups_by_name.keys())
-        want_exports = True
-    else:
-        selected_vm_names = list(dict.fromkeys(include_groups or []))
-        want_exports = bool(include_exports)
+    selected_vm_names = list(dict.fromkeys(include_groups or []))
+    want_exports = bool(include_exports)
 
     unknown_groups = [name for name in selected_vm_names if name not in vm_groups_by_name]
     if unknown_groups:
@@ -942,7 +926,7 @@ def export_delta(state, dest, *, include_groups=None, include_exports=False):
     manifest_file.unlink(missing_ok=True)
     dest.mkdir(parents=True, exist_ok=True)
 
-    files = {}
+    sha256 = None
     if topo_delta_paths:
         store_dir.mkdir(parents=True, exist_ok=True)
         archive_path = store_dir / "delta.nar.zst"
@@ -969,23 +953,19 @@ def export_delta(state, dest, *, include_groups=None, include_exports=False):
             raise RuntimeError(f"nix-store --export failed with exit status {exp_rc}")
         if comp_rc != 0:
             raise RuntimeError(f"zstd compression failed with exit status {comp_rc}")
-
-        for item in sorted(store_dir.rglob("*")):
-            if item.is_symlink():
-                raise RuntimeError(f"Unexpected symlink in exported delta store: {item}")
-            if item.is_file():
-                rel = item.relative_to(store_dir).as_posix()
-                files[rel] = hashlib.sha256(item.read_bytes()).hexdigest()
+        if store_dir.is_symlink() or archive_path.is_symlink():
+            raise RuntimeError(f"Unexpected symlink in exported delta store: {archive_path}")
+        sha256 = hashlib.sha256(archive_path.read_bytes()).hexdigest()
 
     payload = {
         "paths": topo_delta_paths,
         "prerequisitePaths": prerequisite_paths,
-        "files": files,
+        "sha256": sha256,
     }
     atomic_json(manifest_file, payload)
     print(
         f"Exported delta manifest to {manifest_file} "
-        f"({len(topo_delta_paths)} store paths, {len(prerequisite_paths)} prerequisites, {len(files)} files)",
+        f"({len(topo_delta_paths)} store paths, {len(prerequisite_paths)} prerequisites)",
         flush=True,
     )
     return payload
@@ -1003,7 +983,7 @@ def import_delta(src, *, state=None):
 
     paths = payload.get("paths")
     prerequisite_paths = payload.get("prerequisitePaths", [])
-    expected_files = payload.get("files")
+    expected_sha = payload.get("sha256")
     if not isinstance(paths, list) or not all(
         isinstance(p, str) and p.startswith("/nix/store/") for p in paths
     ):
@@ -1012,52 +992,31 @@ def import_delta(src, *, state=None):
         isinstance(p, str) and p.startswith("/nix/store/") for p in prerequisite_paths
     ):
         raise RuntimeError("Delta manifest 'prerequisitePaths' must be a list of /nix/store/... strings")
-    if not isinstance(expected_files, dict) or not all(
-        isinstance(k, str) and isinstance(v, str) and len(v) == 64
-        for k, v in expected_files.items()
-    ):
-        raise RuntimeError("Delta manifest 'files' must map relative paths to 64-hex SHA-256 digests")
-    for rel_key in expected_files:
-        rel_parts = Path(rel_key).parts
-        if not rel_parts or Path(rel_key).is_absolute() or ".." in rel_parts:
-            raise RuntimeError(f"Invalid relative file path in delta manifest: {rel_key!r}")
 
     store_dir = src / "store"
-    actual_files = {}
     if store_dir.is_symlink():
         raise RuntimeError(f"Unexpected symlink for delta store directory: {store_dir}")
-    if store_dir.exists():
-        for entry in sorted(store_dir.rglob("*")):
-            if entry.is_symlink():
-                raise RuntimeError(f"Unexpected symlink in delta store: {entry}")
-            if entry.is_file():
-                actual_files[entry.relative_to(store_dir).as_posix()] = entry
-
-    missing = sorted(set(expected_files) - set(actual_files))
-    if missing:
-        raise RuntimeError(f"Missing files in delta store {store_dir}: {missing}")
-    unexpected = sorted(set(actual_files) - set(expected_files))
-    if unexpected:
-        raise RuntimeError(f"Unexpected files in delta store {store_dir}: {unexpected}")
-
-    for rel, expected_sha in sorted(expected_files.items()):
-        actual_sha = hashlib.sha256(actual_files[rel].read_bytes()).hexdigest()
-        if actual_sha != expected_sha.lower():
-            raise RuntimeError(
-                f"SHA-256 checksum mismatch for delta file '{rel}': "
-                f"expected {expected_sha}, got {actual_sha}"
-            )
 
     if paths:
-        if "delta.nar.zst" not in actual_files:
-            raise RuntimeError("Delta manifest lists paths to import, but delta.nar.zst is missing")
+        if not isinstance(expected_sha, str) or len(expected_sha) != 64:
+            raise RuntimeError("Delta manifest 'sha256' must be a 64-hex SHA-256 digest")
+        archive_path = store_dir / "delta.nar.zst"
+        if archive_path.is_symlink():
+            raise RuntimeError(f"Unexpected symlink for delta archive: {archive_path}")
+        if not archive_path.is_file():
+            raise RuntimeError(f"Delta archive not found: {archive_path}")
+        actual_sha = hashlib.sha256(archive_path.read_bytes()).hexdigest()
+        if actual_sha != expected_sha.lower():
+            raise RuntimeError(
+                f"SHA-256 checksum mismatch for delta.nar.zst: "
+                f"expected {expected_sha}, got {actual_sha}"
+            )
         missing_prereqs = sorted(set(prerequisite_paths) - valid_paths(prerequisite_paths))
         if missing_prereqs:
             subprocess.run(
                 ["nix", "build", "--no-link", "--max-jobs", "0", *missing_prereqs],
                 check=True,
             )
-        archive_path = actual_files["delta.nar.zst"]
         decomp = subprocess.Popen(
             ["zstd", "-d", "-c", str(archive_path)],
             stdout=subprocess.PIPE,

@@ -3,9 +3,56 @@
 from contextlib import contextmanager
 from datetime import timedelta
 import json
+import os
 from pathlib import Path
+import signal
 import subprocess
+import sys
 import time
+
+
+def wait_for(function, description, timeout=90, interval=0.5):
+    deadline = time.monotonic() + timeout
+    while True:
+        result = function()
+        if result:
+            return result
+        if time.monotonic() >= deadline:
+            raise AssertionError("Timed out: " + description)
+        time.sleep(interval)
+
+
+@contextmanager
+def cleanup_step(description):
+    primary = sys.exception()
+    try:
+        yield
+    except Exception as error:
+        if primary is None:
+            raise
+        primary.add_note(description + ": " + str(error))
+        print(description + ": " + str(error), flush=True)
+
+
+@contextmanager
+def managed_process(log_path, arguments):
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a") as log:
+        process = subprocess.Popen(arguments, stdout=log, stderr=log, start_new_session=True)
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=10)
 
 
 def collect_failure(error, captures=(), screenshots=()):

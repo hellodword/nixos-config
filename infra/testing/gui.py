@@ -219,43 +219,21 @@ class Desktop:
     def inhibit_idle(self):
         if self.idle_inhibited:
             return
-        runner = self.session_query if self.session_env else self.session_command
-        self.session = self.machine.succeed(
-            runner('printf %s "$XDG_CURRENT_DESKTOP"'), timeout=30
+        self.machine.succeed(
+            self.session_command("systemctl --user stop swayidle.service || true"),
+            timeout=30,
         )
-        if "sway" in self.session:
-            command = "systemctl --user stop swayidle.service || true"
-        else:
-            command = "systemd-run --user --collect --unit=vm-idle-inhibit vm-idle-inhibit"
-        self.machine.succeed(self.session_command(command), timeout=30)
-        if "KDE" in self.session:
-            self.machine.wait_until_succeeds(
-                f"test -f /run/user/{self.uid}/vm-idle-inhibited", timeout=30
-            )
         self.idle_inhibited = True
 
     def resume_idle(self):
         if not self.idle_inhibited:
             return
-        if "sway" in self.session:
-            command = (
-                "if systemctl --user list-unit-files swayidle.service | grep -q swayidle.service; "
-                "then systemctl --user start swayidle.service; fi"
-            )
-        else:
-            command = "systemctl --user stop vm-idle-inhibit.service"
+        command = (
+            "if systemctl --user list-unit-files swayidle.service | grep -q swayidle.service; "
+            "then systemctl --user start swayidle.service; fi"
+        )
         self.machine.succeed(self.session_command(command), timeout=30)
         self.idle_inhibited = False
-
-    @contextmanager
-    def allow_idle(self):
-        running = self.idle_inhibited
-        self.resume_idle()
-        try:
-            yield
-        finally:
-            if running:
-                self.inhibit_idle()
 
     def shutdown(self):
         self.invalidate_session_env()
@@ -293,12 +271,6 @@ class Desktop:
             self.machine.wait_for_shutdown(timeout=timedelta(seconds=10))
             self.idle_inhibited = False
 
-    def reboot(self):
-        self.resume_idle()
-        self.invalidate_session_env()
-        self.machine.succeed("systemctl reboot --no-block", timeout=timedelta(seconds=10))
-        self.machine.connected = False
-
 
 def remaining(deadline):
     value = deadline - time.monotonic()
@@ -325,11 +297,10 @@ def input_method(machine, user_command, active, deadline):
 
 
 def focused_window(machine, user_command, deadline=None):
-    query = '''case "$XDG_CURRENT_DESKTOP" in
-      *sway*) swaymsg -t get_tree | jq -c 'first(.. | objects | select(.focused? == true) | {app_id, window_properties, name, pid})' ;;
-      *KDE*) kdotool getwindowclassname "$(kdotool getactivewindow)" ;;
-    esac
-    '''
+    query = (
+        "swaymsg -t get_tree | jq -c "
+        "'first(.. | objects | select(.focused? == true) | {app_id, window_properties, name, pid})'"
+    )
     return machine.succeed(
         user_command(query),
         timeout=timedelta(seconds=remaining(deadline) if deadline else 30),
@@ -340,11 +311,7 @@ def wait_for_session(machine, session, user_command, *, target_unit=None, requir
     owner = machine if isinstance(machine, Desktop) else getattr(user_command, "__self__", None)
     if owner is not None and hasattr(owner, "invalidate_session_env"):
         owner.invalidate_session_env()
-    default_targets = {
-        "sway": "site-sway.target",
-        "KDE": "plasma-workspace.target",
-    }
-    target = target_unit if target_unit is not None else default_targets.get(session)
+    target = target_unit if target_unit is not None else ("site-sway.target" if session == "sway" else None)
     if target:
         machine.wait_until_succeeds(user_command("systemctl --user is-active " + target), timeout=180)
     machine.wait_until_succeeds(

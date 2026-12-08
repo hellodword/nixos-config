@@ -31,7 +31,6 @@ jobs:
       pre-check: |
         nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
         python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
-        python3 -sE -m tests.integration.updates
     secrets:
       signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
@@ -45,7 +44,6 @@ jobs:
       scope: laptop
       artifact-prefix: diagnostics-laptop-laptop2
       pre-check: |
-        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
         python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
         python3 -sE -m tests.integration.updates
         python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs

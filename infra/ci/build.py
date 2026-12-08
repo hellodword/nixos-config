@@ -301,7 +301,6 @@ def run_build(
     pass_name="candidate",
     jobs=None,
     kvm=False,
-    vm_mode=None,
     github_actions=False,
 ):
     """Execute one build group, stream Nix internal-json events, and classify target outcomes."""
@@ -326,7 +325,7 @@ def run_build(
         command += ["--option", "post-build-hook", str(hook.resolve())]
     if kvm:
         command += ["--option", "system-features", "nixos-test benchmark big-parallel kvm"]
-    has_vm = vm_mode is not None or any(entry.get("vm") for entry in active_entries)
+    has_vm = any(entry.get("vm") for entry in active_entries)
     if has_vm:
         command += ["--keep-failed"]
     if jobs is not None:
@@ -434,11 +433,7 @@ def run_build(
                         print(f"Build log capture failed: {error}", flush=True)
                     if has_vm:
                         try:
-                            vm_entries = [
-                                {**entry, "vm": True} if vm_mode is not None else entry
-                                for entry in active_entries
-                            ]
-                            collect_vm_evidence(vm_entries, state, context)
+                            collect_vm_evidence(active_entries, state, context)
                         except Exception as error:
                             collection_error = error
                             record(state, {**context, "kind": "evidence-error", "error": str(error)})
@@ -483,7 +478,6 @@ def run_build(
                 **context,
                 "kind": "target",
                 **entry,
-                **({"vm": True} if vm_mode is not None else {}),
                 "source": "cache restored",
                 "success": True,
                 "buildSeconds": None,
@@ -523,7 +517,6 @@ def run_build(
             **context,
             "kind": "target",
             **entry,
-            **({"vm": True} if vm_mode is not None else {}),
             "source": source,
             "success": target_success,
             "buildSeconds": sum(a.get("stop", end) - a["start"] for a in built) if built else None,
@@ -549,10 +542,13 @@ def build_group(*, state, group_name, pass_name="candidate", jobs=None, github_a
     if group is None:
         available = ", ".join(g["name"] for g in manifest.get("groups", [])) or "(none)"
         raise RuntimeError(f"Unknown build group '{group_name}'; available groups: {available}")
-    entries = group.get("entries", [])
+    is_vm = group.get("vm") is not None
+    entries = [
+        {**entry, "vm": True} if is_vm else entry
+        for entry in group.get("entries", [])
+    ]
     effective_jobs = jobs if jobs is not None else group.get("maxJobs")
     kvm = bool(group.get("kvm", False))
-    vm_mode = group.get("vm")
     run_build(
         entries,
         state=state,
@@ -560,28 +556,8 @@ def build_group(*, state, group_name, pass_name="candidate", jobs=None, github_a
         pass_name=pass_name,
         jobs=effective_jobs,
         kvm=kvm,
-        vm_mode=vm_mode,
         github_actions=github_actions,
     )
-
-
-def _clean_build_tmp(build_tmp):
-    root = Path(build_tmp)
-    if not root.is_dir():
-        return
-
-    def _force_remove(func, target, _exc):
-        try:
-            os.chmod(target, 0o700)
-        except OSError:
-            pass
-        func(target)
-
-    for child in root.iterdir():
-        if child.is_symlink() or not child.is_dir():
-            child.unlink(missing_ok=True)
-        else:
-            shutil.rmtree(child, onexc=_force_remove)
 
 
 def link_job_outputs(state, manifest=None):
@@ -618,12 +594,11 @@ def run_all_groups(
     state,
     pass_name="candidate",
     publish=False,
-    build_tmp=None,
     github_actions=False,
-    mode="all",
+    mode="non-vm",
 ):
-    """Execute manifest groups (all or non-vm), expose /ci/jobs symlinks, verify targets, and drain cache."""
-    if mode not in ("all", "non-vm"):
+    """Execute Stage 1 non-VM manifest groups, expose /ci/jobs symlinks, verify targets, and drain cache."""
+    if mode != "non-vm":
         raise ValueError(f"Unsupported run-groups mode: {mode!r}")
     state = Path(state).resolve()
     manifest = load_manifest(state)
@@ -636,40 +611,16 @@ def run_all_groups(
         except ImportError:
             from cache import checkpoint as checkpoint_fn
 
-    if mode == "non-vm":
-        non_vm_groups = [group for group in manifest.get("groups", []) if group.get("vm") is None]
-        for group in non_vm_groups:
-            build_group(
-                state=state,
-                group_name=group["name"],
-                pass_name=pass_name,
-                github_actions=github_actions,
-            )
-            link_job_outputs(state, manifest)
-        link_job_outputs(state, manifest)
-        if any(group.get("entries") for group in non_vm_groups):
-            verify_results(state, pass_name, include_vms=False)
-        if incremental_publish:
-            checkpoint_fn(state, "publish-dependencies", finish=True)
-        return
-
-    checkpointed_deps = False
-    for group in manifest.get("groups", []):
-        group_name = group["name"]
-        vm_kind = group.get("vm")
-        if vm_kind and not checkpointed_deps and incremental_publish:
-            checkpoint_fn(state, "publish-dependencies")
-            checkpointed_deps = True
+    non_vm_groups = [group for group in manifest.get("groups", []) if group.get("vm") is None]
+    for group in non_vm_groups:
         build_group(
             state=state,
-            group_name=group_name,
+            group_name=group["name"],
             pass_name=pass_name,
             github_actions=github_actions,
         )
         link_job_outputs(state, manifest)
-        if vm_kind and build_tmp is not None:
-            _clean_build_tmp(build_tmp)
-
-    verify_results(state, pass_name)
+    if any(group.get("entries") for group in non_vm_groups):
+        verify_results(state, pass_name, include_vms=False)
     if incremental_publish:
-        checkpoint_fn(state, "publish-results", finish=True)
+        checkpoint_fn(state, "publish-dependencies", finish=True)

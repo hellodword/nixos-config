@@ -204,7 +204,7 @@ def current_vm_results(manifest, events, pass_name):
     return evaluate_group_targets(manifest, events, pass_name, vm_only=True)
 
 
-def verify_results(state, pass_name="candidate", *, include_vms=True):
+def verify_results(state, pass_name="candidate", *, include_vms=True, skip_groups=()):
     state = Path(state)
     if not has_manifest(state):
         raise RuntimeError(f"CI manifest not found in {state}")
@@ -213,7 +213,12 @@ def verify_results(state, pass_name="candidate", *, include_vms=True):
     all_targets = evaluate_group_targets(manifest, events, pass_name)
     if not all_targets:
         raise RuntimeError(f"Manifest in {state} defines no required CI targets")
-    required_targets = all_targets if include_vms else [item for item in all_targets if not item["vm"]]
+    skip_set = set(skip_groups or ())
+    required_targets = [
+        item
+        for item in all_targets
+        if item["phase"] not in skip_set and (include_vms or not item["vm"])
+    ]
     if not required_targets:
         print(f"{pass_name}: no non-VM targets required (VM groups skipped)", flush=True)
         return

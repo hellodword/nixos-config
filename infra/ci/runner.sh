@@ -7,6 +7,45 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 NIX_DEFAULT_IMAGE="docker.io/nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f"
 
+resolve_workspace_env() {
+  local workspace_dir="${1:-${NIX_CI_PROJECT_DIR:-.}}"
+  case "$(uname -m)" in
+    x86_64) NIX_CI_SYSTEM="x86_64-linux" ;;
+    aarch64 | arm64) NIX_CI_SYSTEM="aarch64-linux" ;;
+    *) NIX_CI_SYSTEM="x86_64-linux" ;;
+  esac
+  if [[ -e "$workspace_dir/.git" ]]; then
+    NIX_CI_FLAKE_REF="git+file:///workspace"
+  else
+    NIX_CI_FLAKE_REF="path:/workspace"
+  fi
+  export NIX_CI_SYSTEM NIX_CI_FLAKE_REF
+}
+
+locked_infra_field() {
+  local lock_file="$1"
+  local field="$2"
+  if [[ ! -f "$lock_file" ]]; then
+    return 0
+  fi
+  jq -r --arg field "$field" '
+    . as $lock
+    | ($lock.nodes[$lock.root // "root"].inputs // {})
+    | to_entries[]
+    | select(.value | type == "string")
+    | . as $entry
+    | ($lock.nodes[$entry.value] // {}) as $node
+    | select(
+        (($node.locked.dir // $node.original.dir // "") == "infra")
+        and (
+          ((($node.locked.owner // $node.original.owner // "") == "hellodword") and (($node.locked.repo // $node.original.repo // "") == "nixos-config"))
+          or ((($node.locked.url // $node.original.url // "") | test("(^|/)nixos-config(\\.git)?$")))
+        )
+      )
+    | if $field == "key" then $entry.key else ($node.locked.rev // empty) end
+  ' "$lock_file" | head -n1
+}
+
 effective_signing_key() {
   local raw_key default_branch
   raw_key="$(printf '%s' "${ORANC_SIGNING_KEY:-}" | tr -d '[:space:]')"
@@ -93,6 +132,7 @@ cmd_init() {
   local public_substituters public_keys
 
   project_dir="$(cd -- "${GITHUB_WORKSPACE}/${INPUT_PROJECT_DIR:-.}" && pwd)"
+  resolve_workspace_env "$project_dir"
   run_tag="${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
   state="${RUNNER_TEMP}/nix-ci-${run_tag}"
   build_tmp="${RUNNER_TEMP}/nix-build-${run_tag}"
@@ -100,7 +140,11 @@ cmd_init() {
   container_name="nix-ci-${run_tag}"
   publisher_name="nix-ci-publisher-${run_tag}"
   store_volume="nix-ci-store-${run_tag}"
-  infra_sha="$(git -C "$INFRA_DIR" rev-parse HEAD 2>/dev/null || true)"
+  if [[ -n "$transfer_dir" && -f "$transfer_dir/infra-rev" ]]; then
+    infra_sha="$(cat "$transfer_dir/infra-rev")"
+  else
+    infra_sha="$(git -C "$INFRA_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
   git_remote="${GITHUB_SERVER_URL:-https://github.com}/${GITHUB_REPOSITORY}.git"
   default_branch="${NIX_CI_DEFAULT_BRANCH:-}"
   public_substituters="$(jq -er '.substituters | join(" ")' "$INFRA_DIR/nix/public-caches.json")"
@@ -150,6 +194,11 @@ GITCONFIG
     printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha"
     printf 'NIX_CI_GIT_REMOTE=%s\n' "$git_remote"
     printf 'NIX_CI_DEFAULT_BRANCH=%s\n' "$default_branch"
+    printf 'NIX_CI_SYSTEM=%s\n' "$NIX_CI_SYSTEM"
+    printf 'NIX_CI_FLAKE_REF=%s\n' "$NIX_CI_FLAKE_REF"
+    if [[ -n "${INPUT_SCOPE:-}" ]]; then
+      printf 'INPUT_SCOPE=%s\n' "$INPUT_SCOPE"
+    fi
     printf 'NIX_USER_CONF_FILES=/ci/nix.conf\n'
     printf 'ORANC_CACHE_MAX_BYTES=536870912\n'
     printf 'NIX_CONFIG<<%s\n%s\n%s\n' "$delimiter" "$nix_config" "$delimiter"
@@ -185,40 +234,41 @@ GITCONFIG
   changed=true
   if [[ "$update_mode" == true ]]; then
     : "${INPUT_LANE:?INPUT_LANE is required for init --update}"
-    local update_state host_uid host_gid base_sha lane_scope
+    local update_state host_uid host_gid lane_scope infra_input
     update_state="$state/update"
     rm -rf -- "$update_state"
     mkdir -p "$update_state"
     host_uid="$(id -u)"
     host_gid="$(id -g)"
+    infra_input="$(locked_infra_field "$project_dir/flake.lock" key)"
     INPUT_LANE="$INPUT_LANE" \
+    INFRA_INPUT="$infra_input" \
     HOST_UID="$host_uid" \
     HOST_GID="$host_gid" \
       bash "$INFRA_DIR/ci/container.sh" --rm -i \
+        --volume "$INFRA_DIR:/infra:ro" \
         --volume "$project_dir:/workspace" \
         --volume "$state:/ci:ro" \
         --volume "$update_state:/candidate" \
         --env INPUT_LANE \
+        --env INFRA_INPUT \
         --env HOST_UID \
         --env HOST_GID \
         --env GITHUB_RUN_ID \
         --env GITHUB_RUN_ATTEMPT \
         -- bash -euo pipefail <<'BASH'
 trap 'chown -R "$HOST_UID:$HOST_GID" /workspace /candidate' EXIT
-case "$(uname -m)" in
-  x86_64) system="x86_64-linux" ;;
-  aarch64|arm64) system="aarch64-linux" ;;
-  *) system="$(nix eval --impure --raw --expr builtins.currentSystem)" ;;
-esac
-if [[ -e /workspace/.git ]]; then
-  flake_ref="git+file:///workspace"
-else
-  flake_ref="path:/workspace"
+tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "path:/infra#packages.${NIX_CI_SYSTEM}.ci-tools")"
+override_args=()
+if [[ ! -f /workspace/infra/flake.nix && -n "${INFRA_INPUT:-}" ]]; then
+  if ! nix eval --no-update-lock-file --json "${NIX_CI_FLAKE_REF}#lib.ci.schemaVersion" >/dev/null 2>&1; then
+    override_args+=(--bootstrap-override-input "$INFRA_INPUT" path:/infra)
+  fi
 fi
-tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${flake_ref}#lib.ci.tools.${system}.ci-tools")"
 "$tools_root/bin/nix-ci" update \
   --state /candidate \
   --project-dir /workspace \
+  "${override_args[@]}" \
   prepare \
   --update-locks \
   --lane "$INPUT_LANE"
@@ -226,15 +276,14 @@ BASH
     if [[ -f "$update_state/update.json" ]]; then
       changed=true
       commit_sha="$(jq -er '.head' "$update_state/update.json")"
-      base_sha="$(jq -er '.base' "$update_state/update.json")"
       lane_scope="$(jq -er '.scope' "$update_state/update.json")"
-      if [[ ! -f "$update_state/candidate.bundle" ]]; then
-        git -C "$project_dir" bundle create "$update_state/candidate.bundle" "${base_sha}..HEAD" >/dev/null
-      fi
       git -C "$project_dir" bundle verify "$update_state/candidate.bundle" >/dev/null
       {
         printf 'INPUT_SCOPE=%s\n' "$lane_scope"
         printf 'NIX_CI_COMMIT_SHA=%s\n' "$commit_sha"
+        if [[ -f "$project_dir/infra/ci/runner.sh" ]]; then
+          printf 'NIX_CI_INFRA_SHA=%s\n' "$commit_sha"
+        fi
       } >> "$GITHUB_ENV"
       {
         printf 'changed=true\n'
@@ -267,6 +316,34 @@ BASH
   } >> "$GITHUB_OUTPUT"
 }
 
+cmd_sync_infra() {
+  if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+    return 0
+  fi
+  local clone_dir="$RUNNER_TEMP/nix-ci-infra"
+  local locked_rev="" checked_out=false default_ref infra_sha
+  locked_rev="$(locked_infra_field "$GITHUB_WORKSPACE/flake.lock" rev)"
+  if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
+    if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
+      && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
+      && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
+      git -C "$clone_dir" checkout --detach "$locked_rev"
+      checked_out=true
+    else
+      echo "::notice::Candidate locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
+    fi
+  fi
+  if [[ "$checked_out" != true ]]; then
+    default_ref="$(git -C "$clone_dir" for-each-ref --format='%(refname:short)' refs/heads/ | head -n1)"
+    if [[ -n "$default_ref" ]]; then
+      git -C "$clone_dir" checkout "$default_ref"
+    fi
+  fi
+  infra_sha="$(git -C "$clone_dir/infra" rev-parse HEAD 2>/dev/null || true)"
+  printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha" >> "$GITHUB_ENV"
+  exit 0
+}
+
 cmd_prepare_host() {
   local need_kvm=true
   while (($# > 0)); do
@@ -282,9 +359,33 @@ cmd_prepare_host() {
     esac
   done
 
-  local container_pid oranc_root locked_infra_rev
+  local container_pid oranc_root metadata_json
   local -a extra_docker_args=()
+  resolve_workspace_env "$NIX_CI_PROJECT_DIR"
   date -u +%FT%TZ > "$NIX_CI_STATE/started"
+  docker volume create "$NIX_CI_STORE_VOLUME" >/dev/null
+
+  if [[ "$need_kvm" == true ]]; then
+    if [[ -f "$NIX_CI_STATE/manifest.json" ]]; then
+      if ! jq -e 'any(.groups[]?; .kvm == true or .vm != null)' "$NIX_CI_STATE/manifest.json" >/dev/null; then
+        need_kvm=false
+      fi
+    else
+      metadata_json="$(
+        bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm \
+          --volume "$NIX_CI_STORE_VOLUME:/nix" \
+          --volume "$NIX_CI_PROJECT_DIR:/workspace:ro" \
+          --volume "$NIX_CI_STATE:/ci:ro" \
+          -- nix eval --no-update-lock-file --json "${NIX_CI_FLAKE_REF}#lib.ci.metadata"
+      )"
+      if jq -e --arg req_scope "${INPUT_SCOPE:-}" '
+        (.scopes[if $req_scope != "" then $req_scope else .defaultScope end]) as $s
+        | $s != null and (($s.vmGroups | length) == 0) and ($s.driverKvm != true)
+      ' <<<"$metadata_json" >/dev/null; then
+        need_kvm=false
+      fi
+    fi
+  fi
 
   if [[ "$need_kvm" == true ]]; then
     df -h / /mnt || df -h /
@@ -308,7 +409,6 @@ cmd_prepare_host() {
     extra_docker_args+=(--device /dev/kvm)
   fi
 
-  docker volume create "$NIX_CI_STORE_VOLUME" >/dev/null
   bash "$NIX_CI_INFRA_DIR/ci/container.sh" --detach --name "$NIX_CI_CONTAINER" \
     "${extra_docker_args[@]}" \
     --volume "$NIX_CI_STORE_VOLUME:/nix" \
@@ -326,26 +426,8 @@ cmd_prepare_host() {
     > "$NIX_CI_STATE/monitor.log" 2>&1 < /dev/null &
   printf '%s\n' "$!" > "$NIX_CI_STATE/monitor.pid"
 
-  docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-case "$(uname -m)" in
-  x86_64) system="x86_64-linux" ;;
-  aarch64|arm64) system="aarch64-linux" ;;
-  *) system="$(nix eval --impure --raw --expr builtins.currentSystem)" ;;
-esac
-if [[ -e /workspace/.git ]]; then
-  flake_ref="git+file:///workspace"
-else
-  flake_ref="path:/workspace"
-fi
-nix eval --no-update-lock-file --raw "${flake_ref}#lib.ci.tools.${system}.oranc.outPath" > /ci/oranc-root
-nix eval --no-update-lock-file --raw "${flake_ref}#lib.ci.metadata.infraRev" \
-  --apply 'rev: if rev == null then "" else rev' > /ci/infra-rev
-BASH
-
-  locked_infra_rev="$(cat "$NIX_CI_STATE/infra-rev")"
-  if [[ -n "$locked_infra_rev" ]]; then
-    printf 'NIX_CI_INFRA_SHA=%s\n' "$locked_infra_rev" >> "$GITHUB_ENV"
-  fi
+  docker exec "$NIX_CI_CONTAINER" bash -euo pipefail -c \
+    'nix eval --no-update-lock-file --raw "${NIX_CI_FLAKE_REF}#lib.ci.tools.${NIX_CI_SYSTEM}.oranc.outPath" > /ci/oranc-root'
 
   oranc_root="$(cat "$NIX_CI_STATE/oranc-root")"
   printf 'oranc-key=oranc-%s\n' "${oranc_root##*/}" >> "$GITHUB_OUTPUT"
@@ -354,23 +436,13 @@ BASH
 cmd_bootstrap_oranc() {
   python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase oranc -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-case "$(uname -m)" in
-  x86_64) system="x86_64-linux" ;;
-  aarch64|arm64) system="aarch64-linux" ;;
-  *) system="$(nix eval --impure --raw --expr builtins.currentSystem)" ;;
-esac
-if [[ -e /workspace/.git ]]; then
-  flake_ref="git+file:///workspace"
-else
-  flake_ref="path:/workspace"
-fi
 expected_oranc="$(cat /ci/oranc-root)"
 if compgen -G '/oranc-cache/*.narinfo' > /dev/null; then
   if ! nix copy --from file:///oranc-cache --no-check-sigs "$expected_oranc"; then
     echo '::warning::Unable to import the oranc cache; continuing with normal Nix build.'
   fi
 fi
-oranc_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${flake_ref}#lib.ci.tools.${system}.oranc")"
+oranc_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${NIX_CI_FLAKE_REF}#lib.ci.tools.${NIX_CI_SYSTEM}.oranc")"
 printf '%s\n' "$oranc_root" > /ci/oranc-root
 printf '%s\n' "$oranc_root/bin/oranc" > /ci/oranc
 nix path-info --closure-size "$oranc_root" > /ci/oranc-size
@@ -412,17 +484,7 @@ cmd_start_tools_and_proxy() {
   )
   python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase tools -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-case "$(uname -m)" in
-  x86_64) system="x86_64-linux" ;;
-  aarch64|arm64) system="aarch64-linux" ;;
-  *) system="$(nix eval --impure --raw --expr builtins.currentSystem)" ;;
-esac
-if [[ -e /workspace/.git ]]; then
-  flake_ref="git+file:///workspace"
-else
-  flake_ref="path:/workspace"
-fi
-tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${flake_ref}#lib.ci.tools.${system}.ci-tools")"
+tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${NIX_CI_FLAKE_REF}#lib.ci.tools.${NIX_CI_SYSTEM}.ci-tools")"
 printf '%s\n' "$tools_root" > /ci/tools
 export PATH="$tools_root/bin"
 export PYTHONNOUSERSITE=1
@@ -474,25 +536,8 @@ BASH
 }
 
 cmd_setup_cache() {
-  local read_only=false
-  local skip_initialize=false
-  while (($# > 0)); do
-    case "$1" in
-      --read-only)
-        read_only=true
-        shift
-        ;;
-      --skip-initialize)
-        skip_initialize=true
-        shift
-        ;;
-      *)
-        printf 'Unknown setup-cache flag: %s\n' "$1" >&2
-        exit 2
-        ;;
-    esac
-  done
-
+  local read_only="$1"
+  local skip_initialize="$2"
   local signing_key="" cache_mode publish_flag=false
   if [[ "$read_only" != true ]]; then
     signing_key="$(effective_signing_key)"
@@ -543,6 +588,40 @@ BASH
   printf 'publish=%s\n' "$publish_flag" >> "$GITHUB_OUTPUT"
 }
 
+cmd_start_runtime() {
+  local read_only=false skip_initialize=false do_import_delta=false
+  while (($# > 0)); do
+    case "$1" in
+      --read-only)
+        read_only=true
+        shift
+        ;;
+      --skip-initialize)
+        skip_initialize=true
+        shift
+        ;;
+      --import-delta)
+        do_import_delta=true
+        shift
+        ;;
+      *)
+        printf 'Unknown start-runtime flag: %s\n' "$1" >&2
+        exit 2
+        ;;
+    esac
+  done
+
+  cmd_bootstrap_oranc
+  cmd_start_tools_and_proxy
+  if [[ ! -f "$NIX_CI_STATE/manifest.json" ]]; then
+    cmd_evaluate_manifest
+  fi
+  cmd_setup_cache "$read_only" "$skip_initialize"
+  if [[ "$do_import_delta" == true ]]; then
+    cmd_import_delta
+  fi
+}
+
 start_publisher_if_enabled() {
   local signing_key cache_mode
   signing_key="$(effective_signing_key)"
@@ -578,7 +657,7 @@ cmd_run_stage1() {
     "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
-extra_args=(--mode non-vm --build-tmp /build --github-actions)
+extra_args=(--mode non-vm --github-actions)
 if [[ "$PUBLISH_CACHE" == true ]]; then
   extra_args+=(--publish)
 fi
@@ -626,6 +705,9 @@ BASH
 
   rm -rf -- "$NIX_CI_STATE/transfer"
   mkdir -p "$NIX_CI_STATE/transfer"
+  cp -R "$NIX_CI_INFRA_DIR" "$NIX_CI_STATE/transfer/infra"
+  rm -rf -- "$NIX_CI_STATE/transfer/infra/ci/__pycache__"
+  printf '%s\n' "${NIX_CI_INFRA_SHA:-}" > "$NIX_CI_STATE/transfer/infra-rev"
   cp "$NIX_CI_STATE/manifest.json" "$NIX_CI_STATE/transfer/manifest.json"
   cp "$NIX_CI_STATE/timings.jsonl" "$NIX_CI_STATE/transfer/timings.jsonl"
   if [[ -f "$NIX_CI_STATE/evaluation.jsonl" ]]; then
@@ -739,62 +821,10 @@ cmd_exec_hook() {
 }
 
 cmd_merge_candidate() {
-  if command -v gh >/dev/null 2>&1; then
-    python3 -I "$NIX_CI_INFRA_DIR/ci" update \
-      --state "$NIX_CI_STATE/update" \
-      --project-dir "$NIX_CI_PROJECT_DIR" \
-      merge
-    return 0
-  fi
-
-  local host_uid host_gid rc=0
-  local -a store_args=()
-  host_uid="$(id -u)"
-  host_gid="$(id -g)"
-  rm -f -- "$NIX_CI_STATE/merge-github-output" "$NIX_CI_STATE/merge-step-summary.md"
-  if docker volume inspect "$NIX_CI_STORE_VOLUME" >/dev/null 2>&1; then
-    store_args+=(--volume "$NIX_CI_STORE_VOLUME:/nix:ro")
-  fi
-  if ! HOST_UID="$host_uid" \
-    HOST_GID="$host_gid" \
-    bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i \
-      "${store_args[@]}" \
-      --volume "$NIX_CI_PROJECT_DIR:/workspace" \
-      --volume "$NIX_CI_STATE:/ci" \
-      --env GH_TOKEN \
-      --env GITHUB_REPOSITORY \
-      --env GITHUB_SERVER_URL \
-      --env GITHUB_RUN_ID \
-      --env NIX_CI_DEFAULT_BRANCH \
-      --env GITHUB_OUTPUT=/ci/merge-github-output \
-      --env GITHUB_STEP_SUMMARY=/ci/merge-step-summary.md \
-      --env HOST_UID \
-      --env HOST_GID \
-      -- bash -euo pipefail <<'BASH'
-trap 'chown -R "$HOST_UID:$HOST_GID" /workspace /ci/update; chown "$HOST_UID:$HOST_GID" /ci/merge-github-output /ci/merge-step-summary.md 2>/dev/null || true' EXIT
-if [[ -f /ci/tools && -x "$(cat /ci/tools)/bin/nix-ci" ]]; then
-  "$(cat /ci/tools)/bin/nix-ci" update --state /ci/update --project-dir /workspace merge
-else
-  case "$(uname -m)" in
-    x86_64) system="x86_64-linux" ;;
-    aarch64|arm64) system="aarch64-linux" ;;
-    *) system="$(nix eval --impure --raw --expr builtins.currentSystem)" ;;
-  esac
-  flake_ref="git+file:///workspace"
-  tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${flake_ref}#lib.ci.tools.${system}.ci-tools")"
-  "$tools_root/bin/nix-ci" update --state /ci/update --project-dir /workspace merge
-fi
-BASH
-  then
-    rc=$?
-  fi
-  if [[ -f "$NIX_CI_STATE/merge-github-output" ]]; then
-    cat "$NIX_CI_STATE/merge-github-output" >> "$GITHUB_OUTPUT"
-  fi
-  if [[ -f "$NIX_CI_STATE/merge-step-summary.md" ]]; then
-    cat "$NIX_CI_STATE/merge-step-summary.md" >> "$GITHUB_STEP_SUMMARY"
-  fi
-  return "$rc"
+  python3 -I "$NIX_CI_INFRA_DIR/ci" update \
+    --state "$NIX_CI_STATE/update" \
+    --project-dir "$NIX_CI_PROJECT_DIR" \
+    merge
 }
 
 cmd_export_job() {
@@ -887,6 +917,38 @@ cmd_teardown() {
   if [[ -n "${NIX_CI_STORE_VOLUME:-}" ]]; then
     docker volume rm -f "$NIX_CI_STORE_VOLUME" >/dev/null 2>&1 || true
   fi
+
+  local diag="$state/diagnostics" rel oom_file dir_name
+  rm -rf -- "$diag"
+  mkdir -p "$diag"
+  for rel in \
+    manifest.json \
+    timings.jsonl \
+    evaluation.jsonl \
+    publication-paths.jsonl \
+    published-paths.json \
+    publisher.log \
+    resources.jsonl \
+    monitor.log \
+    oranc.log; do
+    if [[ -f "$state/$rel" ]]; then
+      cp -a "$state/$rel" "$diag/$rel"
+    fi
+  done
+  for oom_file in "$state"/oom-*.log; do
+    if [[ -f "$oom_file" ]]; then
+      cp -a "$oom_file" "$diag/"
+    fi
+  done
+  if [[ -f "$state/cache/status.json" ]]; then
+    mkdir -p "$diag/cache"
+    cp -a "$state/cache/status.json" "$diag/cache/status.json"
+  fi
+  for dir_name in vm logs update; do
+    if [[ -d "$state/$dir_name" ]] && [[ -n "$(ls -A "$state/$dir_name" 2>/dev/null)" ]]; then
+      cp -a "$state/$dir_name" "$diag/$dir_name"
+    fi
+  done
 }
 
 subcommand="${1:-}"
@@ -894,14 +956,11 @@ shift || true
 case "$subcommand" in
   resolve-names) cmd_resolve_names "$@" ;;
   init) cmd_init "$@" ;;
+  sync-infra) cmd_sync_infra "$@" ;;
   prepare-host) cmd_prepare_host "$@" ;;
-  bootstrap-oranc) cmd_bootstrap_oranc "$@" ;;
   export-oranc) cmd_export_oranc "$@" ;;
-  start-tools-and-proxy) cmd_start_tools_and_proxy "$@" ;;
-  evaluate-manifest) cmd_evaluate_manifest "$@" ;;
-  setup-cache) cmd_setup_cache "$@" ;;
+  start-runtime) cmd_start_runtime "$@" ;;
   run-stage1) cmd_run_stage1 "$@" ;;
-  import-delta) cmd_import_delta "$@" ;;
   run-vm-group) cmd_run_vm_group "$@" ;;
   finalize-report) cmd_finalize_report "$@" ;;
   exec-hook) cmd_exec_hook "$@" ;;

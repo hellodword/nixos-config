@@ -28,6 +28,8 @@ exec docker run \
   --volume "$NIX_CI_STATE/gitconfig:/root/.gitconfig:ro" \
   --env NIX_USER_CONF_FILES \
   --env NIX_CONFIG \
+  --env NIX_CI_SYSTEM \
+  --env NIX_CI_FLAKE_REF \
   "${docker_args[@]}" \
   "$NIX_IMAGE" \
   "$@"

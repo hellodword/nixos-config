@@ -105,25 +105,22 @@ def build_parser():
     bld_parser = subparsers.add_parser("build", help="Build an evaluated execution group")
     add_state_argument(bld_parser, state_required=False)
     bld_parser.add_argument("--group", required=True, help="Execution group name from manifest.json")
-    bld_parser.add_argument("--pass-name", default="candidate", help="Verification pass label")
     bld_parser.add_argument("--jobs", type=int, help="Override Nix --max-jobs concurrency")
     bld_parser.add_argument("--github-actions", action="store_true", help="Emit ::error:: annotations")
 
     # 4b. run-groups
     groups_parser = subparsers.add_parser(
         "run-groups",
-        help="Execute manifest groups (all or non-vm), link /ci/jobs outputs, verify targets, and drain cache",
+        help="Execute Stage 1 non-VM manifest groups, link /ci/jobs outputs, verify targets, and drain cache",
     )
     add_state_argument(groups_parser, state_required=False)
     groups_parser.add_argument(
         "--mode",
-        choices=["all", "non-vm"],
-        default="all",
-        help="Execute all groups (default) or only Stage 1 non-VM groups",
+        choices=["non-vm"],
+        default="non-vm",
+        help="Execute Stage 1 non-VM groups",
     )
-    groups_parser.add_argument("--pass-name", default="candidate", help="Verification pass label")
     groups_parser.add_argument("--publish", action="store_true", help="Run incremental cache checkpoints")
-    groups_parser.add_argument("--build-tmp", type=Path, default=None, help="Temporary build directory cleaned after VM groups")
     groups_parser.add_argument("--github-actions", action="store_true", help="Emit ::error:: annotations")
 
     # 4c. plan-vms
@@ -132,7 +129,6 @@ def build_parser():
         help="Check VM groups against local store and substituters, record cached groups, and emit uncached matrix",
     )
     add_state_argument(plan_parser, state_required=False)
-    plan_parser.add_argument("--pass-name", default="candidate", help="Verification pass label")
     plan_parser.add_argument("--output-json", type=Path, default=None, help="Optional file path to write JSON plan")
 
     # 5. cache
@@ -186,8 +182,6 @@ def build_parser():
         add_state_argument(op_parser, state_required=False)
         if op in ("monitor", "sample"):
             op_parser.add_argument("--container-pid", type=int, default=None)
-        if op == "verify":
-            op_parser.add_argument("--pass-name", default="candidate")
 
     merge_timings_parser = report_sub.add_parser(
         "merge-timings",
@@ -224,9 +218,18 @@ def build_parser():
         help="Run nix flake update for configured lane targets before preparing candidate",
     )
     update_parser.add_argument(
-        "--target-branch",
+        "--bootstrap-override-input",
+        dest="bootstrap_override_inputs",
+        nargs=2,
+        action="append",
+        metavar=("INPUT", "REF"),
+        default=[],
+        help="Bootstrap pre-update lane discovery without exempting post-update metadata validation (repeatable)",
+    )
+    update_parser.add_argument(
+        "--expected-head",
         default=None,
-        help="Override target default branch for update merge",
+        help="Expected candidate commit SHA when applying a git bundle",
     )
 
     return parser
@@ -277,7 +280,6 @@ def main(argv=None):
         build_group(
             state=state,
             group_name=args.group,
-            pass_name=args.pass_name,
             jobs=args.jobs,
             github_actions=args.github_actions,
         )
@@ -287,9 +289,7 @@ def main(argv=None):
         state = require_state(parser, args)
         run_all_groups(
             state=state,
-            pass_name=args.pass_name,
             publish=args.publish,
-            build_tmp=args.build_tmp,
             github_actions=args.github_actions,
             mode=args.mode,
         )
@@ -299,7 +299,6 @@ def main(argv=None):
         state = require_state(parser, args)
         plan_vms(
             state=state,
-            pass_name=args.pass_name,
             output_json=args.output_json,
         )
         return 0
@@ -344,7 +343,7 @@ def main(argv=None):
             resource_sample(state, cgroup_path(args.container_pid))
             return 0
         if args.operation == "verify":
-            verify_results(state, args.pass_name)
+            verify_results(state)
             return 0
         if args.operation == "summary":
             print(render(state), end="")
@@ -367,19 +366,20 @@ def main(argv=None):
                 lane=args.lane,
                 update_locks=args.update_locks,
                 override_inputs=args.override_inputs,
+                bootstrap_override_inputs=args.bootstrap_override_inputs,
             )
             return 0
         if args.operation == "apply":
             update_apply(
                 project_dir=args.project_dir,
                 state=state,
+                expected_head=args.expected_head,
             )
             return 0
         if args.operation == "merge":
             update_merge(
                 project_dir=args.project_dir,
                 state=state,
-                target_branch=args.target_branch,
             )
             return 0
 
