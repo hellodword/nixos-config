@@ -251,7 +251,7 @@ jobs:
         env:
           EXPECTED_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
         run: |
-          python3 -I "$RUNNER_TEMP/nix-ci-transfer/infra/ci" update \
+          python3 -IB "$RUNNER_TEMP/nix-ci-transfer/infra/ci" update \
             --state "$RUNNER_TEMP/nix-ci-transfer/update" \
             --project-dir "$GITHUB_WORKSPACE" \
             apply \
@@ -354,7 +354,7 @@ jobs:
         env:
           EXPECTED_COMMIT_SHA: ${{ needs.build.outputs.commit-sha }}
         run: |
-          python3 -I "$RUNNER_TEMP/nix-ci-transfer/infra/ci" update \
+          python3 -IB "$RUNNER_TEMP/nix-ci-transfer/infra/ci" update \
             --state "$RUNNER_TEMP/nix-ci-transfer/update" \
             --project-dir "$GITHUB_WORKSPACE" \
             apply \

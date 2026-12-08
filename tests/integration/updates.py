@@ -370,10 +370,17 @@ class UpdateContractAndCandidates(unittest.TestCase):
             untracked_dir = Path(untracked_tmp).resolve()
 
             # Built nix-ci store output must remain bit-for-bit immutable even on a writable store (root CAP_DAC_OVERRIDE).
-            nix_ci_bin = shutil.which("nix-ci")
+            nix_ci_bin = shutil.which("nix-ci") if not os.access(ROOT, os.W_OK) else None
             if nix_ci_bin is None:
                 ci_tools_out = subprocess.check_output(
-                    ["nix", "build", "--no-link", "--print-out-paths", str(ROOT / "infra") + "#ci-tools"],
+                    [
+                        "nix",
+                        "build",
+                        "--no-link",
+                        "--no-write-lock-file",
+                        "--print-out-paths",
+                        str(ROOT / "infra") + "#ci-tools",
+                    ],
                     cwd=ROOT,
                     text=True,
                 ).strip()
@@ -385,11 +392,19 @@ class UpdateContractAndCandidates(unittest.TestCase):
             for entry in (writable_nix_ci, *writable_nix_ci.rglob("*")):
                 if not entry.is_symlink():
                     entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
+            wrapper_text = (writable_nix_ci / "bin/nix-ci").read_text(encoding="utf-8")
+            py_match = re.search(
+                r'^exec (\S+/bin/python3) -IB "\$self_root/libexec/infra/ci"',
+                wrapper_text,
+                re.MULTILINE,
+            )
+            self.assertIsNotNone(py_match, wrapper_text)
+            nix_ci_python = py_match.group(1)
             hash_before = subprocess.check_output(["nix", "hash", "path", str(writable_nix_ci)], text=True).strip()
             subprocess.run([str(writable_nix_ci / "bin/nix-ci"), "--help"], check=True, stdout=subprocess.DEVNULL)
             subprocess.run(
                 [
-                    sys.executable,
+                    nix_ci_python,
                     "-I",
                     "-c",
                     f"import sys; sys.path.insert(0, {str(writable_nix_ci / 'libexec/infra/ci')!r}); import cache, evaluate",

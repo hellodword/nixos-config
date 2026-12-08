@@ -491,7 +491,7 @@ export PYTHONNOUSERSITE=1
 
 RUST_LOG=oranc=info,oranc::registry=debug \
   "$(cat /ci/oranc)" server --listen 127.0.0.2:37515 < /dev/null 2>&1 | \
-  python3 -u -c '
+  python3 -IuB -c '
 import datetime, sys
 for line in sys.stdin:
     print(datetime.datetime.now(datetime.timezone.utc).isoformat() + " " + line.rstrip())
