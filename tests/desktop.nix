@@ -9,7 +9,6 @@ let
     root = ../.;
     fileset = pkgs.lib.fileset.unions [
       ./__init__.py
-      ./support.py
       ./integration/__init__.py
       ./integration/desktop.py
       ../scripts/desktop/wallpaper.py

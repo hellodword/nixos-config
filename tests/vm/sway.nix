@@ -92,74 +92,44 @@ in
   node.pkgsReadOnly = false;
   node.specialArgs = { inherit inputs; };
   nodes.sway =
-    { pkgs, lib, ... }:
+    {
+      config,
+      pkgs,
+      lib,
+      ...
+    }:
     let
       python = pkgs.python3.withPackages (p: [ p.selenium ]);
     in
     {
       imports = [
-        (import ./background.nix { scenario = "sway"; })
-        ../fixtures/vm-sops.nix
-        ../../profiles/laptop/persistence.nix
-        ../../modules/core/home.nix
-        ../../modules/core/cli.nix
-        ../../modules/network/connections.nix
-        ../../modules/desktop/workstation.nix
-        ../../modules/desktop/fonts.nix
+        (import ./sway-common.nix { scenario = "sway"; })
         ../../modules/services/android.nix
       ];
-      _module.args.userName = "desktop";
-      time.timeZone = "America/New_York";
-      boot.kernelPackages = pkgs.linuxPackages_6_18;
       virtualisation = {
         memorySize = 3072;
-        cores = 2;
-        diskSize = 2048;
         qemu.options = [
           "-cpu host"
           "-vga none -device virtio-gpu-pci,xres=1920,yres=1080"
         ];
         emptyDiskImages = [ 1024 ];
-        fileSystems."/persist" = {
-          device = "/dev/vdb";
-          fsType = "ext4";
-          autoFormat = true;
-          neededForBoot = true;
-        };
       };
       systemd.user.services.swayidle.serviceConfig.ExecStart =
         lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
       programs.firejail.enable = true;
-      home-manager.users.desktop = {
-        home.stateVersion = "22.11";
-        site.apps.firefoxOnly = true;
-      };
-      users.users.desktop = {
-        isNormalUser = true;
-        uid = 1000;
-        password = "synthetic-fixture-only";
-      };
-      site = {
-        desktop.enable = true;
-        cli.enable = true;
-        android.adb.enable = true;
-      };
-      services.displayManager.sddm.settings.Users.MaximumUid = 1000;
-      hardware.graphics.enable = true;
-      environment.variables = {
-        WLR_BACKENDS = "drm,libinput,headless";
-        WLR_HEADLESS_OUTPUTS = "0";
-        WLR_RENDERER = "pixman";
-        LIBGL_ALWAYS_SOFTWARE = "1";
-      };
+      home-manager.users.desktop.site.apps.firefoxOnly = true;
+      site.android.adb.enable = true;
+      environment.etc."site-test/firejail-profiles.json".source =
+        pkgs.writeText "firejail-profiles.json" (
+          builtins.toJSON config.home-manager.users.desktop.site.sandbox.firejailProfiles
+        );
       environment.systemPackages = [
-        pkgs.jq
         pkgs.glib
         pkgs.xdg-utils
-        pkgs.procps
         pkgs.pipewire
         pkgs.geckodriver
         (pkgs.writeShellScriptBin "firefox-e2e" ''
+          export PYTHONPATH=${inputs.infra.lib.testing.testingDir}''${PYTHONPATH:+:$PYTHONPATH}
           exec ${python}/bin/python3 ${./firefox.py} "$@"
         '')
       ];
@@ -167,7 +137,7 @@ in
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           DynamicUser = true;
-          ExecStart = "${pkgs.python3}/bin/python3 ${../fixtures/applications/website.py}";
+          ExecStart = "${pkgs.python3}/bin/python3 ${../fixtures/website.py}";
         };
       };
     };
@@ -177,11 +147,8 @@ in
     import runpy
     import shlex
     import subprocess
-    import sys
     import tempfile
     import time
-    import traceback
-    import uuid
     from datetime import timedelta
     from pathlib import Path
 
@@ -373,10 +340,7 @@ in
                         else:
                             event("english", action=index)
                             gui["input_method"](machine, machine.session_query, False, deadline)
-                            if "key" in action:
-                                machine.send_key(action["key"], delay=key_delay)
-                            else:
-                                machine.send_chars(action["text"], delay=key_delay)
+                            machine.send_chars(action["text"], delay=key_delay)
                     event("complete")
                     return True
             except Exception as error:
@@ -614,7 +578,23 @@ in
         argv = shlex.split(launch)
         assert argv[:2] == ["exec", "/run/wrappers/bin/firejail"], launch
         (firefox_profile,) = [arg for arg in argv if arg.startswith("--profile=")]
-        user(machine, shlex.join(["/run/wrappers/bin/firejail", "--quiet", firefox_profile, "--", "sh", "-ec", f"test ! -e {persist}"]))
+        user(
+            machine,
+            "${hostPkgs.python3}/bin/python3 -c "
+            + shlex.quote(
+                "import json, pathlib, subprocess\n"
+                "profiles = json.loads(pathlib.Path('/etc/site-test/firejail-profiles.json').read_text())\n"
+                "assert len(profiles) >= 11, sorted(profiles)\n"
+                f"assert {firefox_profile!r} == '--profile=' + profiles['firefox'], ({firefox_profile!r}, profiles['firefox'])\n"
+                "for name, profile in sorted(profiles.items()):\n"
+                "    result = subprocess.run(\n"
+                "        ['/run/wrappers/bin/firejail', '--quiet', f'--profile={profile}', '--',\n"
+                f"         '${hostPkgs.coreutils}/bin/test', '!', '-r', '/persist', '-a', '!', '-x', '/persist', '-a', '!', '-e', {persist!r}],\n"
+                "        capture_output=True, text=True,\n"
+                "    )\n"
+                "    assert result.returncode == 0, (name, result.returncode, result.stdout, result.stderr)\n"
+            ),
+        )
 
         user(
             machine,
@@ -670,9 +650,8 @@ in
 
     def exercise_firefox(machine):
         root = "/home/desktop/application-workspace"
-        execution = "firefox-" + uuid.uuid4().hex
-        exit_file = root + "/artifacts/" + execution + ".json"
-        unit = "application-" + execution
+        result_file = root + "/artifacts/firefox-result.json"
+        unit = "firefox-e2e"
         started = machine.succeed("date +%s", timeout=10).strip()
         user(
             machine,
@@ -680,64 +659,49 @@ in
             + " ".join(root + "/input-" + name + ".json" for name in ("request", "observed", "progress"))
             + " "
             + root
-            + "/input-complete",
-        )
-        command = (
-            "firefox-e2e; result=$?; printf "
-            + shlex.quote('{"id":"' + execution + '","status":%s}\n')
-            + ' "$result" > '
-            + exit_file
-            + ".pending; mv "
-            + exit_file
-            + ".pending "
-            + exit_file
+            + "/input-complete "
+            + result_file,
         )
 
-        def completed(result):
-            receipt = json.loads(result)
-            assert receipt["id"] == execution, "Firefox result belongs to another execution: " + result
-            if receipt["status"]:
-                status, state = machine.execute("cat " + root + "/artifacts/firefox-state.json", timeout=10)
-                detail = json.loads(state).get("failure") if status == 0 else None
-                raise AssertionError("firefox failed: " + json.dumps(detail or receipt, ensure_ascii=False))
+        def completed(raw_result):
+            receipt = json.loads(raw_result)
+            if receipt.get("result") != "passed":
+                raise AssertionError("firefox failed: " + json.dumps(receipt.get("failure") or receipt, ensure_ascii=False))
 
         poll_script = (
             "${hostPkgs.python3}/bin/python3 -c "
             + shlex.quote(
                 "import json, pathlib, subprocess\n"
-                f"exit_p = pathlib.Path({exit_file!r})\n"
+                f"res_p = pathlib.Path({result_file!r})\n"
                 f"req_p = pathlib.Path({(root + '/input-request.json')!r})\n"
                 "def read_opt(p):\n"
                 "    try:\n"
                 "        return p.read_text()\n"
                 "    except FileNotFoundError:\n"
                 "        return None\n"
-                "exit_txt = read_opt(exit_p)\n"
+                "res_txt = read_opt(res_p)\n"
                 "active = True\n"
                 "req = None\n"
-                "if exit_txt is None:\n"
+                "if res_txt is None:\n"
                 f"    proc = subprocess.run(['systemctl', '--user', 'is-active', {unit + '.service'!r}], capture_output=True, text=True)\n"
                 "    active = proc.returncode == 0\n"
                 "    state = proc.stdout.strip()\n"
                 "    if not active:\n"
-                "        exit_txt = read_opt(exit_p)\n"
+                "        res_txt = read_opt(res_p)\n"
                 "    else:\n"
                 "        raw_req = read_opt(req_p)\n"
                 "        if raw_req is not None:\n"
                 "            req = json.loads(raw_req)\n"
                 "else:\n"
                 "    state = 'done'\n"
-                "print(json.dumps({'exit': exit_txt, 'active': active, 'state': state, 'request': req}))\n"
+                "print(json.dumps({'result': res_txt, 'active': active, 'state': state, 'request': req}))\n"
             )
         )
 
         try:
             machine.succeed(
                 machine.session_command(
-                    "systemd-run --user --collect --property=RemainAfterExit=yes --property=TimeoutStopSec=15s --property=RuntimeMaxSec=360s --unit="
-                    + unit
-                    + " sh -c "
-                    + shlex.quote(command),
+                    f"systemd-run --user --collect --property=RemainAfterExit=yes --property=TimeoutStopSec=15s --property=RuntimeMaxSec=360s --unit={unit} firefox-e2e",
                     timeout=60,
                 ),
                 timeout=timedelta(seconds=70),
@@ -747,11 +711,11 @@ in
             while time.monotonic() < deadline:
                 poll_out = machine.succeed(machine.session_query(poll_script), timeout=min(30, max(1, deadline - time.monotonic())))
                 snapshot = json.loads(poll_out)
-                if snapshot["exit"] is not None:
-                    completed(snapshot["exit"])
+                if snapshot["result"] is not None:
+                    completed(snapshot["result"])
                     return
                 if not snapshot["active"]:
-                    status, result = machine.execute("test -f " + exit_file + " && cat " + exit_file, timeout=10)
+                    status, result = machine.execute("test -f " + result_file + " && cat " + result_file, timeout=10)
                     if status == 0:
                         completed(result)
                         return
@@ -784,29 +748,22 @@ in
             runtime["collect_failure"](
                 error,
                 [
-                    (machine, execution + "-journal", "journalctl -b --no-pager -o short-precise --since=@" + started + " _UID=1000 + COREDUMP_UID=1000"),
-                    (machine, execution + "-processes", "ps -u desktop -o pid,ppid,stat,etimes,cgroup,args"),
+                    (machine, unit + "-journal", "journalctl -b --no-pager -o short-precise --since=@" + started + " _UID=1000 + COREDUMP_UID=1000"),
+                    (machine, unit + "-processes", "ps -u desktop -o pid,ppid,stat,etimes,cgroup,args"),
                 ],
                 [machine],
             )
             raise
         finally:
-            original = sys.exception()
-            try:
+            with runtime["cleanup_step"]("Firefox cleanup"):
                 status, loaded = machine.execute(
-                    machine.session_query("systemctl --user show " + shlex.quote(unit + ".service") + " -p LoadState --value"),
+                    machine.session_query(f"systemctl --user show {unit}.service -p LoadState --value"),
                     timeout=10,
                 )
                 if loaded.strip() != "not-found":
                     assert status == 0, "Reading Firefox unit: " + loaded
-                    user(machine, "systemctl --user stop " + shlex.quote(unit + ".service"), timeout=30)
-            except Exception as error:
-                if original is not None:
-                    original.add_note("Firefox cleanup: " + str(error))
-                else:
-                    raise
+                    user(machine, f"systemctl --user stop {unit}.service", timeout=30)
 
-    failures = []
     machine = gui["Desktop"](sway)
     try:
         machine.start()
@@ -858,8 +815,6 @@ in
                 action()
                 machine.screenshot(machine.name + "-" + name)
     except Exception as error:
-        failures.append((machine.name, str(error)))
-        traceback.print_exc()
         runtime["collect_failure"](
             error,
             [
@@ -868,19 +823,14 @@ in
             ],
             [machine],
         )
+        raise
     finally:
-        try:
-            machine.resume_idle()
-        except Exception as error:
-            failures.append((machine.name, "idle control: " + str(error)))
-        try:
-            machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "sway-artifacts-" + machine.name)
-        except Exception as error:
-            failures.append((machine.name, "evidence: " + str(error)))
-        try:
+        if machine.booted and machine.connected:
+            with runtime["cleanup_step"]("idle control"):
+                machine.resume_idle()
+            with runtime["cleanup_step"]("evidence"):
+                machine.copy_from_machine("/home/desktop/application-workspace/artifacts", "sway-artifacts-" + machine.name)
+        with runtime["cleanup_step"]("shutdown"):
             machine.shutdown()
-        except Exception as error:
-            failures.append((machine.name, "shutdown: " + str(error)))
-    assert not failures, failures
   '';
 }

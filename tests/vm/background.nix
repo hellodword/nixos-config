@@ -2,6 +2,7 @@
 {
   config,
   lib,
+  pkgs,
   ...
 }:
 let
@@ -83,6 +84,6 @@ in
         && wallpaper
       )
       {
-        unitConfig.ConditionPathExists = "%t/vm-background/wallpaper-schedule";
+        serviceConfig.ExecStart = lib.mkForce "${pkgs.coreutils}/bin/true";
       };
 }

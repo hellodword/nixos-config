@@ -713,6 +713,30 @@ source "$launcher" "$@"
         declared = Arguments(argv)
         self.assertEqual(declared.env["TERMINFO_DIRS"], str(Path(declared.env["XDG_CACHE_HOME"]) / "terminfo"))
 
+        _, _, argv = self.record(config["recordedDevTools"]["actionlint"])
+        actionlint = Arguments(argv)
+        self.assertNotIn(("--share-net",), actionlint.options)
+        self.assertIsNotNone(shutil.which("shellcheck", path=actionlint.env["PATH"]))
+
+        _, _, argv = self.record(config["recordedDevTools"]["singBox"], "check")
+        sing_box = Arguments(argv)
+        sing_box.index("--share-net")
+        self.assertLess(
+            sing_box.index("--tmpfs", self.repo / "tmp"),
+            sing_box.index("--bind", self.repo / "tmp/devtools/network", self.repo / "tmp/devtools/network"),
+        )
+
+        _, _, argv = self.record(config["recordedDevTools"]["oranc"], "--help")
+        oranc = Arguments(argv)
+        oranc.index("--share-net")
+        oranc.index("--ro-bind", "/nix/store", "/nix/store")
+        oranc.index("--bind", self.repo / "tmp/devtools/cache", self.repo / "tmp/devtools/cache")
+
+        _, _, argv = self.record(config["recordedDevTools"]["nixfmt"], "--check", "ordinary")
+        nixfmt = Arguments(argv[:-2])
+        self.assertNotIn(("--share-net",), nixfmt.options)
+        nixfmt.index("--bind", self.home / "dev", self.home / "dev")
+
         for parent, cwd in ((private, private / "sub"), (self.repo / "tmp", self.repo / "tmp/vps/subscriptions/sub")):
             with self.subTest(cwd=cwd):
                 cwd.mkdir(parents=True)
@@ -905,6 +929,11 @@ source "$@"
                     self.assertEqual(argv.decode().removesuffix("\0").split("\0"), expected)
 
     def test_production_firejail_packages(self):
+        all_profiles = {name: Path(path) for name, path in config["firejailProfiles"].items()}
+        self.assertGreaterEqual(len(all_profiles), 11, sorted(all_profiles))
+        for name, profile_path in all_profiles.items():
+            self.assertTrue(profile_path.is_file(), (name, profile_path))
+            self.assertIn(f"blacklist {config['persistRoot']}", profile_path.read_text(), name)
         root = Path(config["userPackages"])
         kdeconnect = ("kdeconnectd", "kdeconnect-app", "kdeconnect-cli", "kdeconnect-indicator")
         remmina = ("remmina", "remmina-file-wrapper")
@@ -920,12 +949,11 @@ source "$@"
             profile_flags = [arg for arg in argv if arg.startswith("--profile=")]
             self.assertEqual(len(profile_flags), 1, (wrapped, argv))
             profile_path = Path(profile_flags[0].removeprefix("--profile="))
-            self.assertTrue(profile_path.is_file(), (wrapped, profile_path))
-            self.assertIn(f"blacklist {config['persistRoot']}", profile_path.read_text())
+            self.assertIn(profile_path, all_profiles.values(), (wrapped, profile_path))
             profiles[wrapped] = profile_path
         self.assertEqual(profiles["soffice"], profiles["libreoffice"])
         self.assertEqual(profiles["remmina-file-wrapper"], profiles["remmina"])
-        self.assertTrue(profiles["kdeconnectd"].name.endswith("-kdeconnect.profile"), profiles["kdeconnectd"])
+        self.assertEqual(profiles["kdeconnectd"], all_profiles["kdeconnect"])
         for name in kdeconnect:
             self.assertEqual(profiles[name], profiles["kdeconnectd"], name)
         for entry, *entry_binaries in (
@@ -1152,6 +1180,27 @@ subprocess.Popen = signal_after_spawn
                 proc.stdin.close()
                 proc.wait(timeout=10)
             self.assertEqual(proc.returncode, 0)
+
+        workflow = self.repo / ".github/workflows/ci.yml"
+        workflow.parent.mkdir(parents=True)
+        workflow.write_text(
+            "name: ci\non: push\njobs:\n  lint:\n    runs-on: ubuntu-latest\n"
+            "    steps:\n      - run: printf '%s\\n' ok\n"
+        )
+        net_dir = self.repo / "tmp/devtools/network"
+        net_dir.mkdir(parents=True)
+        (net_dir / "config.json").write_text('{"log":{"level":"warn"}}\n')
+        (self.repo / "sample.nix").write_text("{ }\n")
+        invoke([config["realDevTools"]["actionlint"]], cwd=self.repo, env=self.env, timeout=20)
+        invoke(
+            [config["realDevTools"]["singBox"], "check", "-c", "tmp/devtools/network/config.json"],
+            cwd=self.repo,
+            env=self.env,
+            timeout=20,
+        )
+        oranc_help = invoke([config["realDevTools"]["oranc"], "--help"], cwd=self.repo, env=self.env, text=True, timeout=20)
+        self.assertIn("oranc", oranc_help.lower())
+        invoke([config["realDevTools"]["nixfmt"], "--check", "sample.nix"], cwd=self.repo, env=self.env, timeout=20)
 
 
 class Devc(unittest.TestCase):

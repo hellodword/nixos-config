@@ -103,6 +103,10 @@ rec {
         pkgs = recordedPkgs;
         system = pkgs.stdenv.hostPlatform.system;
       };
+      realDevToolsSet = import ./dev-tools.nix {
+        inherit inputs pkgs;
+        system = pkgs.stdenv.hostPlatform.system;
+      };
       cliPackages =
         (import ../home/cli-packages.nix {
           pkgs = recordedPkgs // {
@@ -235,6 +239,7 @@ rec {
         builtins.toJSON {
           inherit fixture profile storeFile;
           persistRoot = laptop.config.site.storage.persistRoot;
+          firejailProfiles = laptop.config.home-manager.users.${userName}.site.sandbox.firejailProfiles;
           userPackages = pkgs.buildEnv {
             name = "sandbox-user-packages";
             paths = builtins.filter (
@@ -282,6 +287,18 @@ rec {
                 project = false;
               }
             );
+          };
+          realDevTools = {
+            actionlint = pkgs.lib.getExe realDevToolsSet.actionlint;
+            nixfmt = pkgs.lib.getExe realDevToolsSet.nixfmt;
+            oranc = pkgs.lib.getExe realDevToolsSet.oranc;
+            singBox = pkgs.lib.getExe realDevToolsSet.sing-box;
+          };
+          recordedDevTools = {
+            actionlint = pkgs.lib.getExe devTools.actionlint;
+            nixfmt = pkgs.lib.getExe devTools.nixfmt;
+            oranc = pkgs.lib.getExe devTools.oranc;
+            singBox = pkgs.lib.getExe devTools.sing-box;
           };
           recorded = wrappers recordedPkgs;
           privateEtc = firejail true;

@@ -16,12 +16,27 @@ let
   # Retire per package only after inspecting the built binary (`strings ... | grep Chrome/`)
   # confirms Chrome >= 158.0.8106.0 (or an explicit nixpkgs backport) and verifying Fcitx5
   # input on Sway under normal and CPU-contention runs.
+  immodulesCache =
+    pkgs.runCommand "gtk3-fcitx5-immodules.cache"
+      {
+        preferLocalBuild = true;
+        allowSubstitutes = false;
+        nativeBuildInputs = [ (lib.getDev pkgs.buildPackages.gtk3) ];
+        disallowedReferences = [
+          (lib.getDev pkgs.gtk3)
+          (lib.getDev pkgs.buildPackages.gtk3)
+        ];
+      }
+      ''
+        GTK_PATH=${pkgs.fcitx5-gtk}/lib/gtk-3.0 gtk-query-immodules-3.0 > "$out"
+        grep -q '^"fcitx" ' "$out"
+      '';
   run = lib.escapeShellArg ''
     case ":''${XDG_CURRENT_DESKTOP:-}:" in
       *:sway:*)
         unset NIXOS_OZONE_WL
         export GTK_IM_MODULE=fcitx
-        export GTK_IM_MODULE_FILE=/run/current-system/sw/etc/gtk-3.0/immodules.cache
+        export GTK_IM_MODULE_FILE=${immodulesCache}
         set -- --ozone-platform=x11 "$@"
         ;;
     esac

@@ -1,16 +1,13 @@
 """Exercise Firefox Wayland rendering, Fcitx5 Chinese input, and power-menu guard."""
 
-from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
 import re
 import shutil
-import signal
-import subprocess
-import sys
 import time
 
+from runtime import cleanup_step, managed_process, wait_for
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.firefox.options import Options
@@ -24,57 +21,16 @@ STARTED = time.monotonic()
 RUN = {"application": "firefox", "phases": []}
 
 
-def wait_for(function, description, timeout=90, interval=0.5):
-    deadline = time.monotonic() + timeout
-    while True:
-        result = function()
-        if result:
-            return result
-        if time.monotonic() >= deadline:
-            raise AssertionError("Timed out: " + description)
-        time.sleep(interval)
-
-
-@contextmanager
-def cleanup_step(description):
-    primary = sys.exception()
-    try:
-        yield
-    except Exception as error:
-        if primary is None:
-            raise
-        primary.add_note(description + ": " + str(error))
-        print(description + ": " + str(error), flush=True)
-
-
-@contextmanager
-def managed_process(log_path, arguments):
-    log_path = Path(log_path)
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    with log_path.open("a") as log:
-        process = subprocess.Popen(arguments, stdout=log, stderr=log, start_new_session=True)
-        try:
-            yield process
-        finally:
-            if process.poll() is None:
-                try:
-                    os.killpg(process.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                try:
-                    process.wait(timeout=30)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=10)
+def write_atomic_json(path, payload):
+    pending = path.with_suffix(path.suffix + ".pending")
+    pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    pending.replace(path)
 
 
 def phase(name, **details):
     RUN.update(details, phase=name, seconds=time.monotonic() - STARTED)
     RUN["phases"].append({"phase": name, "seconds": RUN["seconds"]})
-    path = ARTIFACTS / "firefox-state.json"
-    pending = path.with_suffix(".pending")
-    pending.write_text(json.dumps(RUN, ensure_ascii=False, indent=2) + "\n")
-    pending.replace(path)
+    write_atomic_json(ARTIFACTS / "firefox-state.json", RUN)
     print(
         json.dumps(
             {"application": "firefox", "phase": name, "seconds": RUN["seconds"], **details},
@@ -92,12 +48,10 @@ def failure(error):
 
 
 def input_observer(evaluate, expected="你好"):
-    """Observe real IME delivery in a DOM input or a native EditContext."""
+    """Observe real IME composition and commit delivery in a DOM input."""
     evaluate(
         """element => {
-        const context = element.editContext;
         const state = { composing: false, committed: '', events: [] };
-        const text = () => context ? context.text : (element.value ?? element.textContent);
         const receive = event => {
             if (event.type === 'compositionstart') {
                 state.composing = true;
@@ -105,22 +59,20 @@ def input_observer(evaluate, expected="你好"):
             }
             if (event.type === 'compositionend') {
                 state.composing = false;
-                state.committed = event.data || text();
+                state.committed = event.data || element.value;
             }
             if (event.type === 'input' && !event.isComposing && event.data) {
                 state.committed += event.data;
             }
-            state.events.push({type: event.type, data: event.data ?? event.text ?? '',
+            state.events.push({type: event.type, data: event.data ?? '',
                                time: performance.now(), composing: event.isComposing});
             state.events = state.events.slice(-20);
         };
-        for (const target of context ? [element, context] : [element]) {
-            for (const event of ['compositionstart', 'compositionupdate', 'compositionend', 'input', 'textupdate']) {
-                target.addEventListener(event, receive);
-            }
+        for (const event of ['compositionstart', 'compositionupdate', 'compositionend', 'input']) {
+            element.addEventListener(event, receive);
         }
-        element.applicationInput = () => ({...state, text: text(),
-            nativeEditContext: Boolean(context), connected: element.isConnected,
+        element.applicationInput = () => ({...state, text: element.value,
+            connected: element.isConnected,
             focused: document.hasFocus() && document.activeElement === element});
     }"""
     )
@@ -247,9 +199,7 @@ def main():
         raise
     finally:
         phase("finished")
-        (ARTIFACTS / "firefox-result.json").write_text(
-            json.dumps(RUN, ensure_ascii=False, indent=2) + "\n"
-        )
+        write_atomic_json(ARTIFACTS / "firefox-result.json", RUN)
     print(json.dumps({"application": "firefox", "result": "passed"}))
 
 

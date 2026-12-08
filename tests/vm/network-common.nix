@@ -77,13 +77,10 @@ in
 {
   inherit
     python
-    certificates
     cert
     tlsCA
     key
     fixture
-    hyConfig
-    upstreams
     ;
 
   mkDefaults =
@@ -101,9 +98,9 @@ in
       networking.extraHosts = extraHosts;
       security.pki.certificateFiles = [ tlsCA ] ++ extraCertificateFiles;
       environment.systemPackages = [
+        pkgs.conntrack-tools
         pkgs.curl
         pkgs.dig
-        pkgs.netcat-openbsd
         pkgs.nftables
         pkgs.wireguard-tools
         python
@@ -112,13 +109,18 @@ in
     };
 
   baseClient = {
-    virtualisation.vlans = [
-      1
-      3
-    ];
-    networking.firewall.interfaces.eth2 = {
-      allowedTCPPorts = [ 18080 ];
-      allowedUDPPorts = [ 18081 ];
+    virtualisation = {
+      vlans = [
+        1
+        3
+      ];
+      emptyDiskImages = lib.mkDefault [ 512 ];
+      fileSystems."/persist" = {
+        device = "/dev/vdb";
+        fsType = "ext4";
+        autoFormat = true;
+        neededForBoot = true;
+      };
     };
     networking.interfaces.eth2 = {
       ipv4.addresses = lib.mkForce [ ];
@@ -126,10 +128,12 @@ in
     };
     imports = [
       ../fixtures/vm-sops.nix
+      ../../profiles/laptop/persistence.nix
       ../../modules/network
       ../../modules/network/connections.nix
     ];
     _module.args.userName = "desktop";
+    services.tailscale.enable = true;
     site.connections.enable = true;
     site.network.localAccess.enable = true;
     systemd.services.host-observer = {
@@ -186,20 +190,17 @@ in
     };
     site.network = {
       enable = true;
-      dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
+      ipv6.mode = "underlay";
       purposeRouting.enable = true;
       exclude = {
         dns = [ "tls://dns.test.nix:24003" ];
         bootstrap = [ "192.168.1.20" ];
       };
       providerFile = "/run/provider.json";
-      runtimeRouteDirectory = "/var/lib/network-policy/route.d";
-      runtimeConnectionDirectory = "/var/lib/network-policy/connection.d";
       directNetworks = [
         "192.0.2.30/32"
         "2001:db8:1::30/128"
       ];
-      blockedNetworks = [ "198.51.100.31/32" ];
       dnsPolicy = {
         caStore = "${tlsCA}";
         groups = {
@@ -208,30 +209,10 @@ in
         };
       };
       routeFragments = {
-        "20-private.json".rules = [
-          {
-            domain_suffix = [
-              "home.arpa"
-              "lan"
-              "ts.net"
-            ];
-            outbound = "private";
-          }
-        ];
+        "20-private.json".rules = [ ];
         "40-fixture.json".rules = [
           {
-            domain = "special.example.test";
-            outbound = "proxy";
-          }
-          {
-            domain = "api.other.test";
-            outbound = "direct";
-          }
-          {
-            domain_suffix = [
-              "direct.test"
-              "example.test"
-            ];
+            domain_suffix = "direct.test";
             outbound = "direct";
           }
           {
@@ -241,10 +222,6 @@ in
         ];
       };
     };
-    systemd.tmpfiles.rules = [
-      "d /var/lib/network-policy 0700 root root -"
-      "f /var/lib/network-policy/fakeip-exclude.jsonc 0600 root root - {}"
-    ];
     systemd.services.continuous = {
       wantedBy = [ "sysinit.target" ];
       after = [ "local-fs.target" ];
@@ -269,6 +246,16 @@ in
       interface = "eth1";
     };
     networking.interfaces.eth1 = {
+      ipv4.addresses = lib.mkForce [
+        {
+          address = "192.168.1.20";
+          prefixLength = 24;
+        }
+        {
+          address = "203.0.113.20";
+          prefixLength = 32;
+        }
+      ];
       ipv4.routes =
         map
           (address: {
@@ -329,7 +316,6 @@ in
             "192.168.1.30"
             "192.0.2.30"
             "198.51.100.30"
-            "198.51.100.31"
           ]
       );
       ipv6.addresses = lib.mkForce (

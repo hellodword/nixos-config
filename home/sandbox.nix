@@ -62,18 +62,9 @@ let
         "antigravity/brain/*/.user_uploaded"
       ]
   );
-  browserProfile = profile "firefox" desktopBus;
-  firefox = wrap {
-    package = config.programs.firefox.finalPackage;
-    binaries = [ "firefox" ];
-    profile = browserProfile;
-  };
-  chrome = wrap {
-    package = pkgs.google-chrome;
-    arguments = [ "--password-store=gnome-libsecret" ];
-    binaries = [ "google-chrome" ];
-    optionalBinaries = [ "google-chrome-stable" ];
-    profile = profile "google-chrome" (
+  generatedProfiles = {
+    firefox = profile "firefox" desktopBus;
+    google-chrome = profile "google-chrome" (
       desktopBus
       + keyring
       + ''
@@ -93,6 +84,166 @@ let
         whitelist ''${HOME}/.cache/google-chrome-direct
       ''
     );
+    kdeconnect = pkgs.writeText "kdeconnect.profile" (common ''
+      ${desktopBus}
+      dbus-user.own org.kde.kdeconnect.*
+      dbus-user.own org.kde.kdeconnect-indicator
+      dbus-user.talk org.kde.StatusNotifierWatcher
+      dbus-system none
+      caps.drop all
+      nonewprivs
+      noroot
+      seccomp
+      private-dev
+      private-tmp
+      private-etc @tls-ca,@x11,hosts,resolv.conf,nsswitch.conf,passwd,group,machine-id,localtime
+      restrict-namespaces
+      protocol unix,inet,inet6,netlink
+      rmenv SSH_AUTH_SOCK
+      noblacklist ''${HOME}/.config/kdeconnect
+      mkdir ''${HOME}/.config/kdeconnect
+      mkdir ''${DOWNLOADS}
+      mkdir ''${HOME}/share
+      whitelist ''${HOME}/.config/kdeconnect
+      whitelist ''${DOWNLOADS}
+      whitelist ''${HOME}/share
+      include ${profiles}/whitelist-common.inc
+      include ${profiles}/whitelist-runuser-common.inc
+      include ${profiles}/whitelist-var-common.inc
+      include ${profiles}/disable-common.inc
+      include ${profiles}/disable-programs.inc
+      blacklist ''${HOME}/.ssh
+      blacklist ''${HOME}/.gnupg
+      blacklist ''${HOME}/.codex
+      blacklist ''${HOME}/dev
+      blacklist /var/run/docker.sock
+      blacklist /run/docker.sock
+    '');
+    bitwarden = profile "bitwarden" (desktopBus + keyring);
+    bitwarden-cli = pkgs.writeText "bitwarden-cli.profile" ''
+      blacklist ${nixosConfig.site.storage.persistRoot}
+      noblacklist ''${HOME}/.config/Bitwarden CLI
+      mkdir ''${HOME}/.config/Bitwarden CLI
+      whitelist ''${HOME}/.config/Bitwarden CLI
+      whitelist ''${DOWNLOADS}
+      include ${profiles}/whitelist-common.inc
+      include ${profiles}/disable-common.inc
+      caps.drop all
+      nonewprivs
+      noroot
+      seccomp
+      private-dev
+      private-tmp
+      private-etc @tls-ca
+      restrict-namespaces
+      protocol unix,inet,inet6
+      dbus-user none
+      dbus-system none
+    '';
+    mpv = profile "mpv" (
+      desktopBus
+      + ''
+        mkdir ''${HOME}/dev
+        mkdir ''${HOME}/share
+        whitelist ''${HOME}/dev
+        read-only ''${HOME}/dev
+        whitelist ''${HOME}/share
+      ''
+    );
+    feh = profile "feh" ''
+      noblacklist ''${HOME}/.gemini
+      mkdir ''${HOME}/dev
+      mkdir ''${HOME}/share
+      mkdir ''${HOME}/.codex/generated_images
+      whitelist ''${HOME}/dev
+      read-only ''${HOME}/dev
+      whitelist ''${HOME}/share
+      whitelist ''${HOME}/.codex/generated_images
+      read-only ''${HOME}/.codex/generated_images
+      ${geminiImageRules}
+      read-only ''${HOME}/.gemini
+      whitelist ''${HOME}/.config/feh
+      whitelist ''${PICTURES}
+      whitelist ''${DOWNLOADS}
+      whitelist ''${DOCUMENTS}
+      include ${profiles}/whitelist-common.inc
+    '';
+    sqlitebrowser = profile "sqlitebrowser" desktopBus;
+    libreoffice = profile "libreoffice" ''
+      ${desktopBus}
+      rmenv SSH_AUTH_SOCK
+      net none
+      protocol unix
+      ignore protocol
+      ignore netfilter
+      ignore noblacklist ''${HOME}/.gnupg
+      blacklist ''${HOME}/.gnupg
+      blacklist ''${HOME}/.ssh
+      blacklist ''${HOME}/.codex
+      mkdir ''${HOME}/.config/libreoffice
+      mkdir ''${HOME}/share
+      mkdir ''${HOME}/dev
+      whitelist ''${HOME}/.config/libreoffice
+      whitelist ''${DOCUMENTS}
+      whitelist ''${DOWNLOADS}
+      whitelist ''${PICTURES}
+      whitelist ''${DESKTOP}
+      whitelist ''${HOME}/share
+      whitelist ''${HOME}/dev
+      read-only ''${HOME}/dev
+      blacklist ''${HOME}/dev/workspace/*/.secrets
+      blacklist ''${HOME}/dev/workspace/*/keys.txt
+      include ${profiles}/whitelist-common.inc
+      include ${profiles}/whitelist-runuser-common.inc
+    '';
+    anytype = pkgs.writeText "anytype.profile" (
+      common (
+        desktopBus
+        + keyring
+        + ''
+
+          noblacklist ''${HOME}/.config/anytype
+          mkdir ''${HOME}/.config/anytype
+          whitelist ''${HOME}/.config/anytype
+          whitelist ''${DOCUMENTS}
+          whitelist ''${DOWNLOADS}
+          include ${profiles}/electron-common-hardened.inc.profile
+          include ${profiles}/electron-common.profile
+        ''
+      )
+    );
+    remmina = profile "remmina" (
+      desktopBus
+      + keyring
+      + ''
+
+        dbus-user.own org.remmina.Remmina
+        dbus-user.talk org.kde.StatusNotifierWatcher
+        mkdir ''${HOME}/.config/remmina
+        mkdir ''${HOME}/.local/share/remmina
+        mkdir ''${HOME}/.config/freerdp
+        noblacklist ''${HOME}/.config/freerdp
+        whitelist ''${HOME}/.config/remmina
+        whitelist ''${HOME}/.local/share/remmina
+        whitelist ''${HOME}/.config/freerdp
+        whitelist ''${HOME}/.ssh
+        read-only ''${HOME}/.ssh
+        whitelist ''${DOWNLOADS}
+        include ${profiles}/whitelist-common.inc
+      ''
+    );
+  };
+  firefox = wrap {
+    package = config.programs.firefox.finalPackage;
+    binaries = [ "firefox" ];
+    profile = generatedProfiles.firefox;
+  };
+  chrome = wrap {
+    package = pkgs.google-chrome;
+    arguments = [ "--password-store=gnome-libsecret" ];
+    binaries = [ "google-chrome" ];
+    optionalBinaries = [ "google-chrome-stable" ];
+    profile = generatedProfiles.google-chrome;
   };
   directBrowser =
     name: command:
@@ -125,28 +276,14 @@ let
         exit "$status"
       }
     '';
-  cliProfile = pkgs.writeText "bitwarden-cli.profile" ''
-    blacklist ${nixosConfig.site.storage.persistRoot}
-    noblacklist ''${HOME}/.config/Bitwarden CLI
-    mkdir ''${HOME}/.config/Bitwarden CLI
-    whitelist ''${HOME}/.config/Bitwarden CLI
-    whitelist ''${DOWNLOADS}
-    include ${profiles}/whitelist-common.inc
-    include ${profiles}/disable-common.inc
-    caps.drop all
-    nonewprivs
-    noroot
-    seccomp
-    private-dev
-    private-tmp
-    private-etc @tls-ca
-    restrict-namespaces
-    protocol unix,inet,inet6
-    dbus-user none
-    dbus-system none
-  '';
 in
 {
+  options.site.sandbox.firejailProfiles = lib.mkOption {
+    type = lib.types.attrsOf lib.types.package;
+    internal = true;
+    readOnly = true;
+    default = generatedProfiles;
+  };
   config = lib.mkIf (firefoxEnabled || productivity) {
     assertions = [
       {
@@ -169,41 +306,7 @@ in
           # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
           optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
           optionalLibexecBinaries = [ "kdeconnectd" ];
-          profile = pkgs.writeText "kdeconnect.profile" (common ''
-            ${desktopBus}
-            dbus-user.own org.kde.kdeconnect.*
-            dbus-user.own org.kde.kdeconnect-indicator
-            dbus-user.talk org.kde.StatusNotifierWatcher
-            dbus-system none
-            caps.drop all
-            nonewprivs
-            noroot
-            seccomp
-            private-dev
-            private-tmp
-            private-etc @tls-ca,@x11,hosts,resolv.conf,nsswitch.conf,passwd,group,machine-id,localtime
-            restrict-namespaces
-            protocol unix,inet,inet6,netlink
-            rmenv SSH_AUTH_SOCK
-            noblacklist ''${HOME}/.config/kdeconnect
-            mkdir ''${HOME}/.config/kdeconnect
-            mkdir ''${DOWNLOADS}
-            mkdir ''${HOME}/share
-            whitelist ''${HOME}/.config/kdeconnect
-            whitelist ''${DOWNLOADS}
-            whitelist ''${HOME}/share
-            include ${profiles}/whitelist-common.inc
-            include ${profiles}/whitelist-runuser-common.inc
-            include ${profiles}/whitelist-var-common.inc
-            include ${profiles}/disable-common.inc
-            include ${profiles}/disable-programs.inc
-            blacklist ''${HOME}/.ssh
-            blacklist ''${HOME}/.gnupg
-            blacklist ''${HOME}/.codex
-            blacklist ''${HOME}/dev
-            blacklist /var/run/docker.sock
-            blacklist /run/docker.sock
-          '');
+          profile = generatedProfiles.kdeconnect;
         })
         (wrap {
           package = swayXwayland {
@@ -212,12 +315,12 @@ in
           };
           arguments = [ "--password-store=gnome-libsecret" ];
           binaries = [ "bitwarden" ];
-          profile = profile "bitwarden" (desktopBus + keyring);
+          profile = generatedProfiles.bitwarden;
         })
         (wrap {
           package = pkgs.bitwarden-cli;
           binaries = [ "bw" ];
-          profile = cliProfile;
+          profile = generatedProfiles.bitwarden-cli;
         })
         (wrap {
           package = config.programs.mpv.finalPackage;
@@ -226,43 +329,17 @@ in
             "umpv"
             "mpv_identify.sh"
           ];
-          profile = profile "mpv" (
-            desktopBus
-            + ''
-              mkdir ''${HOME}/dev
-              mkdir ''${HOME}/share
-              whitelist ''${HOME}/dev
-              read-only ''${HOME}/dev
-              whitelist ''${HOME}/share
-            ''
-          );
+          profile = generatedProfiles.mpv;
         })
         (wrap {
           package = pkgs.feh;
           binaries = [ "feh" ];
-          profile = profile "feh" ''
-            noblacklist ''${HOME}/.gemini
-            mkdir ''${HOME}/dev
-            mkdir ''${HOME}/share
-            mkdir ''${HOME}/.codex/generated_images
-            whitelist ''${HOME}/dev
-            read-only ''${HOME}/dev
-            whitelist ''${HOME}/share
-            whitelist ''${HOME}/.codex/generated_images
-            read-only ''${HOME}/.codex/generated_images
-            ${geminiImageRules}
-            read-only ''${HOME}/.gemini
-            whitelist ''${HOME}/.config/feh
-            whitelist ''${PICTURES}
-            whitelist ''${DOWNLOADS}
-            whitelist ''${DOCUMENTS}
-            include ${profiles}/whitelist-common.inc
-          '';
+          profile = generatedProfiles.feh;
         })
         (wrap {
           package = pkgs.sqlitebrowser;
           binaries = [ "sqlitebrowser" ];
-          profile = profile "sqlitebrowser" desktopBus;
+          profile = generatedProfiles.sqlitebrowser;
         })
       ]
       ++ lib.optionals (apps && (nixosConfig.site.network.enable or false)) [
@@ -291,79 +368,19 @@ in
             "lomath"
             "lobase"
           ];
-          profile = profile "libreoffice" ''
-            ${desktopBus}
-            rmenv SSH_AUTH_SOCK
-            net none
-            protocol unix
-            ignore protocol
-            ignore netfilter
-            ignore noblacklist ''${HOME}/.gnupg
-            blacklist ''${HOME}/.gnupg
-            blacklist ''${HOME}/.ssh
-            blacklist ''${HOME}/.codex
-            mkdir ''${HOME}/.config/libreoffice
-            mkdir ''${HOME}/share
-            mkdir ''${HOME}/dev
-            whitelist ''${HOME}/.config/libreoffice
-            whitelist ''${DOCUMENTS}
-            whitelist ''${DOWNLOADS}
-            whitelist ''${PICTURES}
-            whitelist ''${DESKTOP}
-            whitelist ''${HOME}/share
-            whitelist ''${HOME}/dev
-            read-only ''${HOME}/dev
-            blacklist ''${HOME}/dev/workspace/*/.secrets
-            blacklist ''${HOME}/dev/workspace/*/keys.txt
-            include ${profiles}/whitelist-common.inc
-            include ${profiles}/whitelist-runuser-common.inc
-          '';
+          profile = generatedProfiles.libreoffice;
         })
         (wrap {
           package = pkgs.anytype;
           binaries = [ "anytype" ];
           arguments = [ "--password-store=gnome-libsecret" ];
-          profile = pkgs.writeText "anytype.profile" (
-            common (
-              desktopBus
-              + keyring
-              + ''
-
-                noblacklist ''${HOME}/.config/anytype
-                mkdir ''${HOME}/.config/anytype
-                whitelist ''${HOME}/.config/anytype
-                whitelist ''${DOCUMENTS}
-                whitelist ''${DOWNLOADS}
-                include ${profiles}/electron-common-hardened.inc.profile
-                include ${profiles}/electron-common.profile
-              ''
-            )
-          );
+          profile = generatedProfiles.anytype;
         })
         (wrap {
           package = pkgs.remmina;
           binaries = [ "remmina" ];
           optionalBinaries = [ "remmina-file-wrapper" ];
-          profile = profile "remmina" (
-            desktopBus
-            + keyring
-            + ''
-
-              dbus-user.own org.remmina.Remmina
-              dbus-user.talk org.kde.StatusNotifierWatcher
-              mkdir ''${HOME}/.config/remmina
-              mkdir ''${HOME}/.local/share/remmina
-              mkdir ''${HOME}/.config/freerdp
-              noblacklist ''${HOME}/.config/freerdp
-              whitelist ''${HOME}/.config/remmina
-              whitelist ''${HOME}/.local/share/remmina
-              whitelist ''${HOME}/.config/freerdp
-              whitelist ''${HOME}/.ssh
-              read-only ''${HOME}/.ssh
-              whitelist ''${DOWNLOADS}
-              include ${profiles}/whitelist-common.inc
-            ''
-          );
+          profile = generatedProfiles.remmina;
         })
       ];
   };

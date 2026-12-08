@@ -77,22 +77,31 @@ in
     extraCertificateFiles = [ notification.ca ];
     extraPackages = [
       pkgs.gnupg
+      pkgs.netcat-openbsd
       pkgs.zstd
     ];
   };
   nodes = {
     client = {
       virtualisation.memorySize = lib.mkForce 3072;
+      virtualisation.emptyDiskImages = [ 2048 ];
       imports = [
         common.baseClient
-        ../../profiles/laptop/persistence.nix
         ../../modules/services/containers.nix
         ../../modules/services/notifications.nix
         ../../modules/services/cache.nix
         notification.credentials
       ];
       site.containers.enable = true;
-      site.network.ipv6.mode = "off";
+      site.network = {
+        dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
+        runtimeRouteDirectory = "/var/lib/network-policy/route.d";
+        runtimeConnectionDirectory = "/var/lib/network-policy/connection.d";
+      };
+      systemd.tmpfiles.rules = [
+        "d /var/lib/network-policy 0700 root root -"
+        "f /var/lib/network-policy/fakeip-exclude.jsonc 0600 root root - {}"
+      ];
       site.cache = caches.project // {
         enable = true;
       };
@@ -106,13 +115,6 @@ in
           ExecStart = "${common.python}/bin/python3 ${./network_common.py} --lan-probe 1716";
         };
       };
-      virtualisation.emptyDiskImages = [ 2048 ];
-      virtualisation.fileSystems."/persist" = {
-        device = "/dev/vdb";
-        fsType = "ext4";
-        autoFormat = true;
-        neededForBoot = true;
-      };
       services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
       systemd.services.chronyd.wantedBy = lib.mkOverride 40 [ "multi-user.target" ];
       virtualisation.docker.daemon.settings = {
@@ -123,12 +125,6 @@ in
     };
     upstream = {
       imports = [ common.baseUpstream ];
-      networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        {
-          address = "192.168.1.20";
-          prefixLength = 24;
-        }
-      ];
     };
     target = {
       imports = [
@@ -147,6 +143,11 @@ in
           ntsservercert ${common.cert}
           ntsserverkey ${common.key}
         '';
+      };
+      systemd.services.lan-discovery-recorder = {
+        wantedBy = [ "multi-user.target" ];
+        after = [ "network.target" ];
+        serviceConfig.ExecStart = "${common.python}/bin/python3 ${./network_common.py} --lan-probe 1716 --record-only /run/target-kdeconnect.jsonl";
       };
       systemd.services.notification-fixture.serviceConfig.ExecStart =
         notification.command + " --address 198.51.100.30";
@@ -167,6 +168,7 @@ in
     import json
     import runpy
     import shlex
+    import time
 
     runtime = runpy.run_path("${inputs.infra.lib.testing.runtimePy}")
     helpers = runpy.run_path("${./network_common.py}")
@@ -176,102 +178,94 @@ in
     make_provider = helpers["make_provider"]
     format_provider_text = helpers["format_provider_text"]
 
-    with runtime["scenario"]([client, target, upstream], lambda: [
-        (client, "network-state", "systemctl --failed --no-pager; ip rule; ip -6 rule; nft list ruleset; cat /run/continuous/*.json"),
-        (client, "network-journal", "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager"),
-        (client, "udp-state", "ss -uanp; ${pkgs.conntrack-tools}/bin/conntrack -L -p udp --dst 192.0.2.30"),
-        (target, "observations", "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl"),
-        (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
-    ]):
-        compose_command = "docker compose -p network-workflow -f ${compose}"
-        compose_exec = compose_command + " exec -T --interactive=false app"
+    compose_command = "docker compose -p network-workflow -f ${compose}"
+    compose_exec = compose_command + " exec -T --interactive=false app"
 
-        def container_request(node, command):
-            try:
-                node.wait_until_succeeds("timeout -k 2 15 sh -c " + shlex.quote(command), timeout=60)
-            except Exception as error:
-                runtime["collect_failure"](error, [
-                    (node, "container-services", "journalctl -u site-container-network -u systemd-resolved -n 80 --no-pager"),
-                    (node, "container-routes", "ip -4 rule show; ip -6 rule show; ip -4 route show table all; ip -6 route show table all; ip -j address"),
-                    (node, "container-firewall", "nft list ruleset"),
-                    (node, "container-dns", "docker exec ordinary cat /etc/resolv.conf; docker network ls"),
-                    (node, "container-ipv6", compose_exec + " ip -6 route; " + compose_exec + " ip -6 neigh"),
-                ])
-                raise
+    def container_request(node, command):
+        try:
+            node.wait_until_succeeds("timeout -k 2 15 sh -c " + shlex.quote(command), timeout=60)
+        except Exception as error:
+            runtime["collect_failure"](error, [
+                (node, "container-services", "journalctl -u site-container-network -u systemd-resolved -n 80 --no-pager"),
+                (node, "container-routes", "ip -4 rule show; ip -6 rule show; ip -4 route show table all; ip -6 route show table all; ip -j address"),
+                (node, "container-firewall", "nft list ruleset"),
+                (node, "container-dns", "docker exec ordinary cat /etc/resolv.conf; docker network ls"),
+                (node, "container-ipv6", compose_exec + " ip -6 route; " + compose_exec + " ip -6 neigh"),
+            ])
+            raise
 
-        def container_start(node):
-            node.wait_for_unit("site-container-network.service")
-            node.succeed("docker load -i ${containerImage}", timeout=120)
-            node.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
-            node.succeed(compose_command + " up -d", timeout=60)
+    def container_start():
+        client.wait_for_unit("site-container-network.service")
+        client.succeed("docker load -i ${containerImage}", timeout=120)
+        client.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
+        client.succeed(compose_command + " up -d", timeout=60)
 
-        def container_web(node, proxy_source, ipv6=False, lockdown_client=False):
-            names = ("web.direct.test", "web.proxy.test") if lockdown_client else ("www.example.cn", "www.example.org")
-            sources = ("192.168.1.10" if lockdown_client else proxy_source, proxy_source)
-            checks = [
-                command + " sh -c " + shlex.quote(
-                    f'observed=$(curl -4 --noproxy "*" --max-time 6 -sSf http://{name}:18080/container) && test "$observed" = {source}'
-                )
-                for command in ("docker exec ordinary", compose_exec)
-                for name, source in zip(names, sources)
-            ]
-            if ipv6:
-                checks.append(
-                    compose_exec + " sh -c " + shlex.quote(
-                        'observed=$(curl -6 --noproxy "*" --max-time 6 -sSf "http://[2001:db8:2::30]:18080/container") && test "$observed" = 2001:db8:10::20'
-                    )
-                )
-            container_request(
-                node,
-                'pids=""; '
-                + " ".join(f'({check}) & pids="$pids $!";' for check in checks)
-                + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"',
+    def container_web(*, ipv6=False):
+        checks = [
+            command + " sh -c " + shlex.quote(
+                f'observed=$(curl -4 --noproxy "*" --max-time 6 -sSf http://{name}:18080/container) && test "$observed" = {source}'
             )
-
-        def container_blocked_checks():
-            client.wait_until_succeeds(
-                "test \"$(docker inspect -f '{{.State.Running}}' ordinary 2>/dev/null)\" = true && "
-                f"app_id=$({compose_command} ps -q app) && test -n \"$app_id\" && "
-                "test \"$(docker inspect -f '{{.State.Running}}' \"$app_id\" 2>/dev/null)\" = true",
-                timeout=60,
+            for command in ("docker exec ordinary", compose_exec)
+            for name, source in (("web.direct.test", "192.168.1.10"), ("web.proxy.test", "192.168.1.20"))
+        ]
+        if ipv6:
+            checks.append(
+                compose_exec + " sh -c " + shlex.quote(
+                    'observed=$(curl -6 --noproxy "*" --max-time 6 -sSf "http://[2001:db8:2::30]:18080/container") && test "$observed" = 2001:db8:10::20'
+                )
             )
-            return [
-                f"! {command} curl --max-time 4 -sSf http://198.51.100.30:18080/container-blocked"
-                for command in ("docker exec ordinary", compose_exec)
-            ]
-
-        harness = helpers["NetworkHarness"](
-            client=client,
-            target=target,
-            upstream=upstream,
-            runtime=runtime,
-            ca_cert="${common.tlsCA}",
-            container_healthy=lambda: container_web(client, "192.168.1.20", ipv6=True, lockdown_client=True),
-            container_blocked=container_blocked_checks,
-            command_runner=container_request,
+        container_request(
+            client,
+            'pids=""; '
+            + " ".join(f'({check}) & pids="$pids $!";' for check in checks)
+            + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"',
         )
 
-        def container_local(node, address="192.168.1.10", lockdown_client=False):
-            container_request(node, compose_exec + " curl --max-time 6 -fsS http://web:8080 | grep -Fx 'container service'")
+    def container_blocked_checks():
+        client.wait_until_succeeds(
+            "test \"$(docker inspect -f '{{.State.Running}}' ordinary 2>/dev/null)\" = true && "
+            f"app_id=$({compose_command} ps -q app) && test -n \"$app_id\" && "
+            "test \"$(docker inspect -f '{{.State.Running}}' \"$app_id\" 2>/dev/null)\" = true",
+            timeout=60,
+        )
+        return [
+            f"! {command} curl --max-time 4 -sSf http://198.51.100.30:18080/container-blocked"
+            for command in ("docker exec ordinary", compose_exec)
+        ]
+
+    harness = helpers["NetworkHarness"](
+        client=client,
+        target=target,
+        upstream=upstream,
+        runtime=runtime,
+        ca_cert="${common.tlsCA}",
+        container_healthy=lambda: container_web(ipv6=True),
+        container_blocked=container_blocked_checks,
+        command_runner=container_request,
+    )
+
+    with runtime["scenario"](harness.guests(), harness.default_captures):
+        def container_local(address="192.168.1.10"):
+            container_request(client, compose_exec + " curl --max-time 6 -fsS http://web:8080 | grep -Fx 'container service'")
             for host in ("127.0.0.1", address):
-                container_request(node, "curl --max-time 6 -fsS http://" + host + ":18084 | grep -Fx 'container service'")
-            gateway = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.Gateway}}'").strip()
-            source = node.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.IPAddress}}'").strip()
-            container_request(node, f"docker exec ordinary curl --max-time 6 -fsS http://{gateway}:18080/host | grep -Fx {source}")
+                container_request(client, "curl --max-time 6 -fsS http://" + host + ":18084 | grep -Fx 'container service'")
+            gateway = client.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.Gateway}}'").strip()
+            source = client.succeed("docker inspect ordinary --format '{{.NetworkSettings.Networks.bridge.IPAddress}}'").strip()
+            container_request(client, f"docker exec ordinary curl --max-time 6 -fsS http://{gateway}:18080/host | grep -Fx {source}")
             container_request(
-                node,
+                client,
                 udp_probe_cmd(gateway, 18081, source, netns_pid_cmd="docker inspect -f '{{.State.Pid}}' ordinary"),
             )
-            custom = node.succeed(compose_command + " ps -q app").strip()
-            network = json.loads(node.succeed("docker inspect " + custom))[0]["NetworkSettings"]["Networks"]
+            custom = client.succeed(compose_command + " ps -q app").strip()
+            network = json.loads(client.succeed("docker inspect " + custom))[0]["NetworkSettings"]["Networks"]
             custom_network = next(iter(network.values()))
             for command, endpoint, expected in (
                 (compose_exec, custom_network["Gateway"], custom_network["IPAddress"]),
                 ("docker exec ordinary", address, source),
             ):
-                container_request(node, f"{command} curl --max-time 6 -fsS http://{endpoint}:18080/host | grep -Fx {expected}")
+                container_request(client, f"{command} curl --max-time 6 -fsS http://{endpoint}:18080/host | grep -Fx {expected}")
             container_request(
-                node,
+                client,
                 udp_probe_cmd(
                     custom_network["Gateway"],
                     18081,
@@ -279,12 +273,11 @@ in
                     netns_pid_cmd="docker inspect -f '{{.State.Pid}}' " + shlex.quote(custom),
                 ),
             )
-            name = "web.proxy.test" if lockdown_client else "www.example.org"
-            harness.intercepted_dns(node, name, ["", "docker exec ordinary ", compose_exec + " "], use_fake_ip=lockdown_client)
+            harness.intercepted_dns(client, "web.proxy.test", ["", "docker exec ordinary ", compose_exec + " "])
 
-        def shared_cache(node, cache_nar_hash):
-            node.wait_for_unit("oranc.service")
-            narinfo = node.succeed("curl --max-time 15 -fsS ${cacheURI}/${
+        def shared_cache(cache_nar_hash):
+            client.wait_for_unit("oranc.service")
+            narinfo = client.succeed("curl --max-time 15 -fsS ${cacheURI}/${
               builtins.substring 0 32 (builtins.baseNameOf cachePayload)
             }.narinfo")
             fields = dict(line.split(": ", 1) for line in narinfo.splitlines() if ": " in line)
@@ -293,30 +286,30 @@ in
             for prefix in ("", "docker exec ordinary ", compose_exec + " "):
                 command = "set -eu; curl --max-time 15 -fsS " + shlex.quote(nar_url) + " -o /tmp/cache-payload.nar.zst; "
                 command += "zstd -dc /tmp/cache-payload.nar.zst | sha256sum | cut -d' ' -f1 | grep -Fx " + cache_nar_hash
-                container_request(node, prefix + "sh -c " + shlex.quote(command))
+                container_request(client, prefix + "sh -c " + shlex.quote(command))
 
-            node.wait_for_unit("harmonia.socket")
-            node.wait_for_unit("harmonia.service")
-            cache_info = node.succeed("curl --max-time 5 -fsS ${caches.hostStore.uri}/nix-cache-info")
+            client.wait_for_unit("harmonia.socket")
+            client.wait_for_unit("harmonia.service")
+            cache_info = client.succeed("curl --max-time 5 -fsS ${caches.hostStore.uri}/nix-cache-info")
             info_fields = dict(line.split(": ", 1) for line in cache_info.splitlines() if ": " in line)
             assert info_fields.get("StoreDir") == "/nix/store" and info_fields.get("Priority") == "${toString caches.hostStore.priority}", info_fields
-            system_path = node.succeed("readlink -f /run/current-system").strip()
+            system_path = client.succeed("readlink -f /run/current-system").strip()
             system_hash = system_path.removeprefix("/nix/store/")[:32]
-            store_narinfo = node.succeed(f"curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo")
+            store_narinfo = client.succeed(f"curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo")
             store_fields = dict(line.split(": ", 1) for line in store_narinfo.splitlines() if ": " in line)
             assert store_fields["StorePath"] == system_path, store_fields
             store_nar_url = "${caches.hostStore.uri}/" + store_fields["URL"]
             for prefix in ("", "docker exec ordinary ", compose_exec + " "):
                 command = "set -eu; curl --max-time 15 -fsS -H 'Accept-Encoding: zstd' " + shlex.quote(store_nar_url) + " -o /tmp/host-store.nar.zst; "
                 command += "test -s /tmp/host-store.nar.zst"
-                container_request(node, prefix + "sh -c " + shlex.quote(command))
+                container_request(client, prefix + "sh -c " + shlex.quote(command))
 
             target.succeed("ip route replace ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
             try:
                 target.fail("curl --max-time 2 -fsS ${caches.hostStore.uri}/nix-cache-info")
             finally:
                 target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
-            node.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
+            client.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
 
         def local_access():
             target.succeed("curl --noproxy '*' --max-time 6 -fsS http://192.168.1.10:18080/lan | grep -Fx 192.168.1.30")
@@ -328,7 +321,7 @@ in
                 target.fail(f"curl --interface 192.0.2.30 --noproxy '*' --max-time 2 -fsS http://192.168.1.10:{port}/public")
             target.fail("curl --interface 192.0.2.30 --proxy socks5h://192.168.1.10:10800 --max-time 2 -fsS http://web.proxy.test:18080/public")
 
-            # Lightweight TCP/UDP firewall & broadcast probe on KDE Connect's 1714-1764 range.
+            # Lightweight TCP/UDP firewall & verified broadcast delivery on KDE Connect's 1714-1764 range.
             target.succeed("curl --noproxy '*' --max-time 6 -fsS http://192.168.1.10:1716/kdeconnect | grep -Fx 192.168.1.30")
             target.succeed(udp_probe_cmd("192.168.1.10", 1716, "192.168.1.30", payload="kdeconnect-unicast"))
             target.succeed(
@@ -341,30 +334,55 @@ in
                     broadcast=True,
                 )
             )
+            token = f"kdeconnect-discover-{time.monotonic_ns()}"
             harness.user(
-                "python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
-                "s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); "
-                "assert s.sendto(b\"kdeconnect-discover\", (\"255.255.255.255\", 1716)) == 19'"
+                "python3 -c "
+                + shlex.quote(
+                    "import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); "
+                    "s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); "
+                    f"assert s.sendto({token.encode()!r}, ('255.255.255.255', 1716)) == {len(token)}"
+                )
             )
-            target.fail("curl --interface 192.0.2.30 --noproxy '*' --max-time 2 -fsS http://192.168.1.10:1716/public")
-            target.fail(udp_probe_cmd("192.168.1.10", 1716, "192.0.2.30", payload="kdeconnect-public", source_ip="192.0.2.30"))
+            target.wait_until_succeeds(
+                "python3 -c "
+                + shlex.quote(
+                    "import json; from pathlib import Path; "
+                    "p = Path('/run/target-kdeconnect.jsonl'); "
+                    "rows = [json.loads(line) for line in p.read_text().splitlines()] if p.exists() else []; "
+                    f"assert any(r['peer'] == '192.168.1.10' and r['dst'] == '255.255.255.255' and r['data'] == {token!r} for r in rows), rows"
+                ),
+                timeout=15,
+            )
+            for wan_node, wan_ip in ((target, "192.0.2.30"), (upstream, "203.0.113.20")):
+                wan_node.fail(f"curl --interface {wan_ip} --noproxy '*' --max-time 2 -fsS http://192.168.1.10:1716/public")
+                wan_node.fail(udp_probe_cmd("192.168.1.10", 1716, wan_ip, payload="kdeconnect-public", source_ip=wan_ip))
+
+        def assert_bark_delivered(message):
+            notification_events = [
+                json.loads(line)
+                for line in target.succeed("cat /run/notification-fixture/events.jsonl").splitlines()
+            ]
+            delivered = [
+                event
+                for event in notification_events
+                if event["status"] == 200
+                and event["body"].get("aps", {}).get("alert", {}).get("body") == message
+            ]
+            assert delivered and all(event["peer"] == "192.168.1.20" for event in delivered), (message, delivered)
 
         def local_ipv4_healthy():
             client.wait_until_succeeds("network-ipv6 status", timeout=60)
             harness.ipv4_only_node_healthy(client)
             if harness.containers_active:
-                container_web(client, "192.168.1.20", ipv6=False, lockdown_client=True)
+                container_web(ipv6=False)
                 client.fail(compose_exec + " curl -6 --noproxy '*' --max-time 4 -fsS 'http://[2001:db8:2::30]:18080/container'")
             harness.traffic_checkpoint("ipv4")
 
-        target.start()
-        upstream.start()
-        target.wait_for_unit("observer.service")
-        target.wait_for_open_port(18082, addr="2001:db8:2::30")
-        upstream.wait_for_unit("proxy.service")
-        upstream.wait_for_open_port(24001)
+        harness.start_infrastructure()
         target.wait_for_unit("docker-registry.service")
         target.wait_for_unit("notification-fixture.service")
+        target.wait_for_unit("lan-discovery-recorder.service")
+        target.wait_until_succeeds("ss -Hlun 'sport = :1716' | grep -q .", timeout=30)
 
         target.succeed("umask 077; nix key generate-secret --key-name network-cache-test > /run/cache-signing-key")
         publisher = (
@@ -376,12 +394,11 @@ in
         target.succeed(publisher + " <<'PATHS'\n${cachePayload}\nPATHS")
         cache_nar_hash = target.succeed("nix hash path --type sha256 --base16 ${cachePayload}").strip()
 
-        client.start()
-        client.wait_for_unit("site-network-routing.service")
+        harness.start_client()
         client.wait_for_unit("lan-discovery-probe.service")
         client.wait_for_open_port(1716)
-        harness.verify_base_security()
-        harness.ready_underlay()
+        client.wait_for_unit("tailscaled.service")
+        client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
 
         with subtest("cold boot waits for credentials and ignores an addressless physical default"):
             client.wait_for_unit("multi-user.target")
@@ -410,12 +427,12 @@ in
             "network-dns-log --name cache.nixos.org | grep '40-purpose-'"
         )
 
-        container_start(client)
+        container_start()
         runpy.run_path("${./network_exclude.py}")["run"](client, target)
         harness.containers_active = True
-        container_web(client, "192.168.1.20", ipv6=True, lockdown_client=True)
-        container_local(client, lockdown_client=True)
-        shared_cache(client, cache_nar_hash)
+        container_web(ipv6=True)
+        container_local()
+        shared_cache(cache_nar_hash)
         local_access()
 
         explicit_proxy(client, "127.0.0.1")
@@ -433,13 +450,15 @@ in
             "-o StrictHostKeyChecking=accept-new -o 'ProxyCommand=nc -x 127.0.0.1:10800 %h %p' "
             "root@198.51.100.30 printf proxy-ssh | grep -Fx proxy-ssh"
         )
-        harness.intercepted_dns(client, "web.proxy.test", ["", compose_exec + " "], dual=True, use_fake_ip=True)
+        harness.intercepted_dns(client, "web.proxy.test", ["", compose_exec + " "], dual=True)
         assert client.succeed(
             "curl -6 --noproxy '*' --cacert ${common.tlsCA} --max-time 10 -fsS https://proxy.test.nix:18087/dual"
         ).strip() in {"192.168.1.20", "2001:db8:10::20"}
 
         client.wait_for_unit("docker-site-apprise.service")
         client.wait_for_unit("docker-site-bark.service")
+        client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 首次启动通知'", timeout=180)
+        assert_bark_delivered("首次启动通知")
         client.succeed("systemctl stop site-notification-network.service")
         notification_network = client.succeed("docker network inspect -f '{{.Id}}' site-notifications")
         client.succeed("docker network create disposable-workflow; systemctl start docker-prune.service", timeout=120)
@@ -447,38 +466,71 @@ in
         assert client.succeed("docker network inspect -f '{{.Id}}' site-notifications") == notification_network
         client.succeed("systemctl start site-notification-network.service", timeout=120)
         client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 分流出口通知'", timeout=180)
-        notification_events = [
-            json.loads(line)
-            for line in target.succeed("cat /run/notification-fixture/events.jsonl").splitlines()
-        ]
-        delivered = [
-            event
-            for event in notification_events
-            if event["status"] == 200
-            and event["body"].get("aps", {}).get("alert", {}).get("body") == "分流出口通知"
-        ]
-        assert delivered and all(event["peer"] == "192.168.1.20" for event in delivered), delivered
+        assert_bark_delivered("分流出口通知")
 
-        with subtest("Docker bridges follow network-ipv6 mode transitions"):
+        with subtest("Docker bridges and unauthenticated Tailscale follow network-ipv6 mode transitions"):
             harness.traffic_checkpoint("transition")
             client.succeed(
-                "network-ipv6 off",
-                "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1",
+                "network-ipv6 underlay",
+                "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
+                "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
                 "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 1",
             )
             local_ipv4_healthy()
             harness.traffic_checkpoint("transition")
-            client.succeed("network-ipv6 on")
+            client.succeed(
+                "network-ipv6 off",
+                "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1",
+                "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
+                "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 1",
+            )
+            local_ipv4_healthy()
+            harness.traffic_checkpoint("transition")
+            client.succeed(
+                "network-ipv6 on",
+                "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
+                "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 0",
+                "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 0",
+            )
             harness.healthy()
 
         harness.traffic_checkpoint("transition")
         client.succeed("systemctl restart docker")
         harness.healthy()
-        container_local(client, lockdown_client=True)
+        container_local()
         local_access()
         client.succeed(compose_command + " down; " + compose_command + " up -d", timeout=60)
-        container_local(client, lockdown_client=True)
-        container_web(client, "192.168.1.20", ipv6=True, lockdown_client=True)
+        container_local()
+        container_web(ipv6=True)
+        shared_cache(cache_nar_hash)
+        client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 容器服务恢复'", timeout=90)
+        assert_bark_delivered("容器服务恢复")
+
+        with subtest("Tailscale crash or stop never disrupts host, container, DNS, or notification traffic"):
+            client.succeed(
+                "mkdir -p /run/systemd/system/tailscaled.service.d; "
+                "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/tailscaled.service.d/crash-test.conf; "
+                "systemctl daemon-reload"
+            )
+            try:
+                client.succeed("systemctl kill -s SIGKILL --kill-whom=main tailscaled")
+                client.wait_until_succeeds("test $(systemctl show tailscaled -p ActiveState --value) = failed", timeout=30)
+                client.succeed("systemctl is-active sing-box")
+                harness.healthy()
+                harness.intercepted_dns(client, "web.proxy.test", ["", "docker exec ordinary ", compose_exec + " "], dual=True)
+                client.succeed("systemctl stop tailscaled")
+                harness.healthy()
+                container_local()
+                client.wait_until_succeeds("su -s /bin/sh sender -c 'bark Tailscale异常隔离'", timeout=90)
+                assert_bark_delivered("Tailscale异常隔离")
+            finally:
+                client.succeed(
+                    "rm -f /run/systemd/system/tailscaled.service.d/crash-test.conf; "
+                    "systemctl daemon-reload; systemctl reset-failed tailscaled; systemctl start tailscaled"
+                )
+                client.wait_for_unit("tailscaled.service")
+                client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
+            harness.healthy()
 
         with subtest("live policy hot-update, invalid rejection, and atomic activation rollback"):
             client.succeed("network-policy check")
@@ -518,11 +570,61 @@ in
             assert client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID") == dns_pids
 
             client.succeed(
-                "rm -f /var/lib/network-policy/route.d/05-local.json /var/lib/network-policy/connection.d/03-work.jsonc; "
+                "mv /var/lib/network-policy/connection.d/03-work.jsonc /var/lib/network-policy/connection.d/60-work.jsonc; "
+                "network-policy apply"
+            )
+            harness.healthy()
+            assert harness.http("live.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
+            client.succeed("rm /var/lib/network-policy/connection.d/60-work.jsonc; network-policy apply")
+
+            reject_override = {"rules": [{"domain": "live.policy.example", "action": "reject"}]}
+            client.succeed(
+                "printf '%s' " + shlex.quote(json.dumps(reject_override)) + " > /var/lib/network-policy/route.d/05-local.json; "
+                "network-policy apply"
+            )
+            harness.healthy()
+            harness.user("dig live.policy.example | grep NXDOMAIN")
+
+            provider["outbounds"][0]["tag"] = "synthetic"
+            provider_text = format_provider_text(provider)
+            client.succeed(
+                "rm -f /var/lib/network-policy/route.d/05-local.json; "
+                "echo " + provider_text + " > /run/provider.json; "
                 "network-policy apply"
             )
             dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
             harness.healthy()
+
+            same_ip_split = {
+                "rules": [
+                    {"domain": "foo.proxy.test", "outbound": "direct"},
+                    {"domain": "bar.proxy.test", "outbound": "synthetic"},
+                ]
+            }
+            client.succeed(
+                "printf '%s' " + shlex.quote(json.dumps(same_ip_split)) + " > /var/lib/network-policy/connection.d/04-fakeip.json; "
+                "network-policy apply"
+            )
+            harness.healthy()
+            for name in ("foo.proxy.test", "bar.proxy.test"):
+                harness.user(f"dig @127.0.0.1 -p 5300 +short {name} A | grep -Fx 198.51.100.30")
+            for kind in ("A", "AAAA"):
+                first, second = (fake_address(client, name, kind) for name in ("foo.proxy.test", "bar.proxy.test"))
+                assert first != second
+                harness.opaque_egress(first, {"192.168.1.10", "2001:db8:10::10"})
+                harness.opaque_egress(second, {"192.168.1.20", "2001:db8:10::20"})
+            client.succeed("rm /var/lib/network-policy/connection.d/04-fakeip.json; network-policy apply")
+
+            exclusions = {"domain": ["real.proxy.test"], "domain_suffix": ["native.proxy.test"]}
+            client.succeed(
+                "printf '%s' " + shlex.quote(json.dumps(exclusions)) + " > /var/lib/network-policy/fakeip-exclude.jsonc; "
+                "network-policy apply"
+            )
+            harness.healthy()
+            for name in ("real.proxy.test", "app.native.proxy.test"):
+                harness.user(f"dig +short {name} A | grep -Fx 198.51.100.30")
+                assert harness.http(name) in {"192.168.1.20", "2001:db8:10::20"}
+            dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
 
             harness.user("dig blocked.test | grep NXDOMAIN")
             harness.http("blocked.test", True)
@@ -583,12 +685,12 @@ in
             client.succeed("echo " + provider_text + " > /run/provider.json")
             harness.healthy()
 
-        # Journal namespace isolation and fast Mullvad log rotation.
+        # Journal namespace isolation and same-day maxsize 16M Mullvad log rotation.
         client.succeed("printf '%s\\n' backup-history-fixture | systemd-cat -t backup-history-fixture")
         harness.user("dig @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
         client.wait_until_succeeds(
             "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-            "network-dns-log --name direct.test | grep '40-fixture.json/rules/2'"
+            "network-dns-log --name direct.test | grep '40-fixture.json/rules/0'"
         )
         client.wait_until_succeeds("journalctl --namespace=network -u site-dns-race-cn -o cat --no-pager | grep direct.test")
         client.succeed(
@@ -608,12 +710,10 @@ in
         client.succeed("journalctl --namespace=network -u sing-box -o cat --no-pager | grep DEBUG")
         client.succeed("journalctl -u mullvad-daemon -o cat --no-pager | grep DEBUG")
         pids = client.succeed("systemctl show mullvad-daemon sing-box site-dns -p MainPID")
+        client.succeed("systemctl start site-network-logrotate && test ! -e /var/log/mullvad-vpn/daemon.log.1.gz")
         client.succeed(
-            "install -d -m 0755 /var/lib/logrotate && "
-            "install -m 0600 /dev/null /var/lib/logrotate/site-network.status && "
-            "printf 'logrotate state -- version 2\\n\"/var/log/mullvad-vpn/daemon.log\" 2020-1-1-0:0:0\\n' > /var/lib/logrotate/site-network.status && "
             "python3 -c 'from pathlib import Path; p=Path(\"/var/log/mullvad-vpn/daemon.log\"); "
-            "p.open(\"a\").write(\"[2026-01-01 00:00:00.000][mullvad_daemon][INFO] rotation-fixture\\n\" * 256)'"
+            "p.open(\"a\").write(\"rotation-fixture\\n\" * 1200000)'"
         )
         client.succeed("systemctl start site-network-logrotate; gzip -t /var/log/mullvad-vpn/daemon.log.1.gz")
         harness.healthy()
@@ -722,7 +822,11 @@ in
             client.wait_for_unit("multi-user.target")
             client.wait_for_unit("lan-discovery-probe.service")
             client.wait_for_open_port(1716)
+            client.wait_for_unit("tailscaled.service")
+            client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
             client.wait_for_unit("site-network-exclude-dns.service")
+            boot_status = client.wait_until_succeeds("network-ipv6 status", timeout=60)
+            assert "IPv6 packet guard: underlay" in boot_status, boot_status
             assert harness.user("network-exclude dig +time=3 +tries=1 +short web.proxy.test A").strip() == "198.51.100.30"
             client.succeed(
                 "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
@@ -739,7 +843,7 @@ in
             client.succeed("network-ipv6 on")
             harness.healthy()
             client.succeed("network-ipv6 status")
-            container_local(client, lockdown_client=True)
+            container_local()
             if preserve_fakeip:
                 harness.opaque_egress(persistent_fake4, {"192.168.1.10", "2001:db8:10::10"})
                 harness.opaque_egress(persistent_fake6, {"192.168.1.10", "2001:db8:10::10"})

@@ -20,9 +20,11 @@ in
     client = {
       virtualisation.memorySize = lib.mkForce 2048;
       imports = [ common.baseClient ];
-      site.network.ipv6.mode = "underlay";
+      networking.firewall.interfaces.eth2 = {
+        allowedTCPPorts = [ 18080 ];
+        allowedUDPPorts = [ 18081 ];
+      };
       services.tailscale = {
-        enable = true;
         relayServerPort = 41642;
         useRoutingFeatures = "both";
         extraSetFlags = [
@@ -80,16 +82,6 @@ in
       boot.kernel.sysctl."net.ipv4.ip_local_reserved_ports" = "51830";
       boot.kernel.sysctl."net.ipv4.ip_forward" = 1;
       boot.kernel.sysctl."net.ipv6.conf.all.forwarding" = 1;
-      networking.interfaces.eth1.ipv4.addresses = lib.mkForce [
-        {
-          address = "192.168.1.20";
-          prefixLength = 24;
-        }
-        {
-          address = "203.0.113.20";
-          prefixLength = 32;
-        }
-      ];
       networking.interfaces.eth2 = {
         ipv4.addresses = lib.mkForce [
           {
@@ -213,41 +205,26 @@ in
     make_provider = helpers["make_provider"]
     format_provider_text = helpers["format_provider_text"]
 
-    with runtime["scenario"]([client, peer, target, upstream], lambda: [
-        (client, "network-state", "systemctl --failed --no-pager; ip rule; ip -6 rule; nft list ruleset; cat /run/continuous/*.json"),
-        (client, "network-journal", "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager"),
-        (client, "udp-state", "ss -uanp; ${pkgs.conntrack-tools}/bin/conntrack -L -p udp --dst 192.0.2.30"),
-        (peer, "traffic", "systemctl status exit-continuous --no-pager; cat /run/continuous/*.json"),
-        (target, "observations", "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl"),
-        (upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
-    ]):
-        harness = helpers["NetworkHarness"](
-            client=client,
-            peer=peer,
-            target=target,
-            upstream=upstream,
-            runtime=runtime,
-            ca_cert="${common.tlsCA}",
-        )
+    harness = helpers["NetworkHarness"](
+        client=client,
+        peer=peer,
+        target=target,
+        upstream=upstream,
+        runtime=runtime,
+        ca_cert="${common.tlsCA}",
+    )
 
-        target.start()
-        upstream.start()
-        target.wait_for_unit("observer.service")
-        target.wait_for_open_port(18082, addr="2001:db8:2::30")
-        upstream.wait_for_unit("proxy.service")
-        upstream.wait_for_open_port(24001)
+    with runtime["scenario"](harness.guests(), harness.default_captures):
+        harness.start_infrastructure()
         target.wait_for_unit("headscale.service")
         target.wait_for_open_port(443, addr="192.168.1.30")
 
         peer.start()
         peer.wait_for_unit("tailscaled.service")
-        client.start()
-        client.wait_for_unit("site-network-routing.service")
-        harness.verify_base_security()
-        harness.ready_underlay()
+        harness.start_client()
 
         provider = make_provider("${common.tlsCA}")
-        harness.apply_initial_provider(provider, expected_boot_guard="underlay")
+        harness.apply_initial_provider(provider)
         harness.healthy()
 
         # Real control, STUN, NAT traversal, and DERP relay traffic share this fixture.
@@ -301,8 +278,9 @@ in
         client.succeed("ip -4 route get " + peer4 + " | grep 'dev tailscale0'")
         client.succeed("ip -6 route get " + peer6 + " | grep 'dev tailscale0'")
 
-        def tailnet():
-            for host in (peer4, "[" + peer6 + "]"):
+        def tailnet(*, ipv6=True):
+            hosts = (peer4, "[" + peer6 + "]") if ipv6 else (peer4,)
+            for host in hosts:
                 assert (
                     harness.user("curl --noproxy '*' --max-time 8 -sSf http://" + host + ":18083/tailnet.txt").strip()
                     == "tailnet peer"
@@ -342,11 +320,11 @@ in
                 assert peer.succeed(f"curl -4 --noproxy '*' --max-time 8 -sSf http://{name}:18080/exit-domain").strip() == source
             client.wait_until_succeeds(
                 "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-                "network-dns-log --name exit.direct.test | grep '40-fixture.json/rules/2'"
+                "network-dns-log --name exit.direct.test | grep '40-fixture.json/rules/0'"
             )
 
         exit_dns()
-        harness.intercepted_dns(peer, "exit.proxy.test", [""], dual=True, use_fake_ip=True)
+        harness.intercepted_dns(peer, "exit.proxy.test", [""], dual=True)
 
         # Force DERP relay fallback by dropping peer UDP 41641 while keeping control/STUN alive.
         client.succeed(
@@ -375,9 +353,9 @@ in
             for machine in (client, peer):
                 harness.ipv4_only_node_healthy(machine)
             direct_ready(endpoint)
-            assert harness.user("curl --noproxy '*' --max-time 8 -sSf http://" + peer4 + ":18083/tailnet.txt").strip() == "tailnet peer"
+            tailnet(ipv6=False)
             exit_dns()
-            harness.intercepted_dns(peer, "exit.proxy.test", [""], use_fake_ip=True)
+            harness.intercepted_dns(peer, "exit.proxy.test", [""])
             harness.traffic_checkpoint("ipv4")
 
         def hotplug_reconnect():
@@ -455,6 +433,11 @@ in
             client.succeed("network-lockdown disconnect")
             try:
                 client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
+                harness.proxy_inactive()
+                direct_ready()
+                tailnet(ipv6=False)
+                peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
+                harness.blocked()
                 client.fail("ip -6 route get 2001:db8:20::20")
                 harness.opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
             finally:
@@ -492,6 +475,33 @@ in
         finally:
             upstream.succeed("systemctl start proxy")
         harness.healthy()
+
+        with subtest("Core daemon interruption blocks client and Exit Node WAN while keeping direct Tailnet alive"):
+            client.succeed("systemctl stop sing-box")
+            try:
+                direct_ready()
+                tailnet()
+                harness.blocked()
+            finally:
+                client.succeed("systemctl --no-block start sing-box")
+                client.succeed("systemctl --no-block restart site-network-connect sing-box")
+            harness.healthy()
+
+            client.succeed(
+                "mkdir -p /run/systemd/system/mullvad-daemon.service.d; "
+                "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/mullvad-daemon.service.d/crash-test.conf; "
+                "systemctl daemon-reload"
+            )
+            try:
+                client.succeed("systemctl kill -s SIGKILL --kill-whom=main mullvad-daemon")
+                client.succeed("ip link delete wg0-mullvad || test ! -e /sys/class/net/wg0-mullvad")
+                direct_ready()
+                tailnet()
+                harness.blocked()
+            finally:
+                client.succeed("rm -f /run/systemd/system/mullvad-daemon.service.d/crash-test.conf; systemctl daemon-reload")
+                client.succeed("systemctl restart mullvad-daemon site-network-connect")
+            harness.healthy()
 
         # Explicit WireGuard (foo) and OpenVPN (bar) system interface endpoints coexist with ordinary routing.
         client_key = client.succeed("wg genkey").strip()
@@ -584,6 +594,34 @@ in
         harness.traffic_checkpoint("transition")
         client.succeed("network-ipv6 on")
         harness.healthy()
+
+        with subtest("Cold reboot without provider.json resets ipv6 to underlay while preserving Tailnet rescue and Lockdown"):
+            harness.traffic_checkpoint("power-transition")
+            runtime["release_guest"](client)
+            client.start()
+            client.wait_for_unit("multi-user.target")
+            client.wait_for_unit("tailscaled.service")
+            client.succeed("test ! -e /run/provider.json")
+            boot_status = client.wait_until_succeeds("network-ipv6 status", timeout=60)
+            assert "IPv6 packet guard: underlay" in boot_status, boot_status
+            client.succeed(
+                "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
+                "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
+            )
+            harness.proxy_inactive()
+            harness.ready_underlay()
+            direct_ready()
+            tailnet(ipv6=False)
+            peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
+            harness.blocked()
+
+            client.succeed("install -m600 /dev/null /run/provider.json; echo " + valid_provider_text + " > /run/provider.json; network-policy apply")
+            ipv4_healthy()
+            harness.traffic_checkpoint("transition")
+            client.succeed("network-ipv6 on")
+            harness.healthy()
+            direct_ready()
+            tailnet()
 
         harness.audit_final_observations(expected_flow_count=16)
   '';

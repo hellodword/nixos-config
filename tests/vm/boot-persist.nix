@@ -35,25 +35,13 @@ in
   node.specialArgs = { inherit inputs; };
   nodes.sway = {
     imports = [
-      (import ./background.nix { scenario = "boot-persist"; })
-      ../fixtures/vm-sops.nix
+      (import ./sway-common.nix { scenario = "boot-persist"; })
       ../../profiles/laptop/boot.nix
-      ../../profiles/laptop/persistence.nix
-      ../../modules/core/home.nix
-      ../../modules/core/cli.nix
       ../../modules/network/connections.nix
-      ../../modules/desktop/workstation.nix
-      ../../modules/desktop/fonts.nix
       ../../modules/services/virtualbox.nix
     ];
-    _module.args = {
-      userName = "desktop";
-    };
-    time.timeZone = "America/New_York";
     virtualisation = {
       memorySize = 2048;
-      cores = 2;
-      diskSize = 2048;
       qemu.options = [ "-vga none -device virtio-gpu-pci" ];
       # /dev/vdb backs /persist across reboots. /dev/vdc holds the LUKS root.
       emptyDiskImages = [
@@ -63,14 +51,7 @@ in
       useBootLoader = true;
       mountHostNixStore = true;
       useEFIBoot = true;
-      fileSystems."/persist" = {
-        device = "/dev/vdb";
-        fsType = "ext4";
-        autoFormat = true;
-        neededForBoot = true;
-      };
     };
-    boot.kernelPackages = swayKernelPackages;
     boot.loader.systemd-boot.enable = true;
     # Keep the test driver's serial logs while displaying the graphical
     # passphrase prompt on the VM's framebuffer.
@@ -84,22 +65,12 @@ in
       virtualisation.rootDevice = "/dev/mapper/cryptroot";
     };
     site.virtualbox.enable = true;
-    home-manager.users.desktop.home.stateVersion = "22.11";
-    users.users.desktop = {
-      isNormalUser = true;
-      uid = 1000;
-      password = "synthetic-fixture-only";
-    };
-    site.desktop.enable = true;
     site.connections.enable = true;
     boot.kernelModules = [ "mac80211_hwsim" ];
     # qemu-vm disables wireless with mkVMOverride. NetworkManager uses the
     # real supplicant D-Bus backend against the simulated radio driver.
     networking.wireless.enable = lib.mkOverride 0 true;
-    site.cli = {
-      enable = true;
-      identityFile = identitySource;
-    };
+    site.cli.identityFile = identitySource;
     systemd.services.site-identity.unitConfig.ConditionPathExists = identitySource;
     environment.persistence."/persist".users.desktop.directories = [
       ".local/state/identity-fixture"
@@ -129,19 +100,8 @@ in
       WIFI_SSID=synthetic-baseline
       WIFI_PASSWORD=synthetic-passphrase
     '';
-    hardware.graphics.enable = true;
-    services.displayManager.sddm.settings.Users.MaximumUid = 1000;
-    environment.variables = {
-      WLR_BACKENDS = "drm,libinput,headless";
-      WLR_HEADLESS_OUTPUTS = "0";
-      WLR_RENDERER = "pixman";
-      LIBGL_ALWAYS_SOFTWARE = "1";
-    };
     environment.systemPackages = [
-      pkgs.jq
       pkgs.libsecret
-      pkgs.glib
-      pkgs.procps
       pkgs.kdePackages.kconfig
       pkgs.cryptsetup
       pkgs.sbctl
@@ -154,7 +114,6 @@ in
     import runpy
     import shlex
     import time
-    import traceback
     from datetime import timedelta
 
 
@@ -397,7 +356,6 @@ in
         power_menu["confirm"](machine, user, visible, "Power off", shortcut=True)
         machine.wait_for_shutdown(timeout=timedelta(seconds=120))
 
-    failures = []
     machine = gui["Desktop"](sway)
     try:
         with subtest("Boot and persistence"):
@@ -405,31 +363,29 @@ in
             exercise_persistence(machine)
             encrypted_boot(machine)
     except Exception as error:
-        traceback.print_exc()
-        failures.append((machine.name, str(error)))
-        captures = [
-            (machine, "home", "journalctl -b -u home-manager-desktop.service -n 80 --no-pager"),
-            (machine, "session", "journalctl _UID=1000 -n 100 --no-pager"),
-            (
-                machine,
-                "identity",
-                "journalctl -b -u site-identity -u sshd -n 80 --no-pager; "
-                + machine.session_query(
-                    "systemctl --user status site-gpg-ssh-identities.service site-gpg-ssh-identities.path; "
-                    "journalctl --user -u site-gpg-ssh-identities.service -n 80 --no-pager"
+        runtime["collect_failure"](
+            error,
+            [
+                (machine, "home", "journalctl -b -u home-manager-desktop.service -n 80 --no-pager"),
+                (machine, "session", "journalctl _UID=1000 -n 100 --no-pager"),
+                (
+                    machine,
+                    "identity",
+                    "journalctl -b -u site-identity -u sshd -n 80 --no-pager; "
+                    + machine.session_query(
+                        "systemctl --user status site-gpg-ssh-identities.service site-gpg-ssh-identities.path; "
+                        "journalctl --user -u site-gpg-ssh-identities.service -n 80 --no-pager"
+                    ),
                 ),
-            ),
-        ]
-        runtime["collect_failure"](error, captures, [machine])
+            ],
+            [machine],
+        )
+        raise
     finally:
-        try:
-            machine.resume_idle()
-        except Exception as error:
-            failures.append((machine.name, "idle control: " + str(error)))
-        try:
+        if machine.booted and machine.connected:
+            with runtime["cleanup_step"]("idle control"):
+                machine.resume_idle()
+        with runtime["cleanup_step"]("shutdown"):
             machine.shutdown()
-        except Exception as error:
-            failures.append((machine.name, "shutdown: " + str(error)))
-    assert not failures, failures
   '';
 }

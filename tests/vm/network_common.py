@@ -111,6 +111,59 @@ class NetworkHarness:
         self.obs_by_phase: dict[str, Counter[tuple[str, str, str, str]]] = {}
         self.obs_sync_file = Path(target.shared_dir) / "obs-sync.json"
 
+    def guests(self):
+        if self.peer is not None:
+            return [self.client, self.peer, self.target, self.upstream]
+        return [self.client, self.target, self.upstream]
+
+    def default_captures(self):
+        captures = [
+            (
+                self.client,
+                "network-state",
+                "systemctl --failed --no-pager; ip rule; ip -6 rule; nft list ruleset; cat /run/continuous/*.json",
+            ),
+            (
+                self.client,
+                "network-journal",
+                "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager",
+            ),
+            (self.client, "udp-state", "ss -uanp; conntrack -L -p udp --dst 192.0.2.30"),
+        ]
+        if self.peer is not None:
+            captures.append(
+                (
+                    self.peer,
+                    "traffic",
+                    "systemctl status exit-continuous --no-pager; cat /run/continuous/*.json",
+                )
+            )
+        captures.extend(
+            [
+                (
+                    self.target,
+                    "observations",
+                    "flock --shared /run/observations.jsonl tail -n 2000 /run/observations.jsonl",
+                ),
+                (self.upstream, "proxy", "journalctl -b -u proxy -n 100 --no-pager"),
+            ]
+        )
+        return captures
+
+    def start_infrastructure(self):
+        self.target.start()
+        self.upstream.start()
+        self.target.wait_for_unit("observer.service")
+        self.target.wait_for_open_port(18082, addr="2001:db8:2::30")
+        self.upstream.wait_for_unit("proxy.service")
+        self.upstream.wait_for_open_port(24001)
+
+    def start_client(self):
+        self.client.start()
+        self.client.wait_for_unit("site-network-routing.service")
+        self.verify_base_security()
+        self.ready_underlay()
+
     def run_checked(self, node, command):
         if self.command_runner is not None and node is self.client:
             self.command_runner(node, command)
@@ -149,8 +202,8 @@ class NetworkHarness:
     def http(self, host, fail=False):
         return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check", fail)
 
-    def intercepted_dns(self, node, name, prefixes, dual=False, use_fake_ip=False):
-        expected = fake_address(node, name) if use_fake_ip else "198.51.100.30"
+    def intercepted_dns(self, node, name, prefixes, *, dual=False):
+        expected = fake_address(node, name)
         servers = ["203.0.113.53"] + (["2001:db8:ffff::53"] if dual else [])
         for prefix in prefixes:
             for server in servers:
@@ -160,7 +213,7 @@ class NetworkHarness:
                         f"{prefix}dig @{server} {transport} +time=3 +tries=1 +short {name} A | grep -Fx {expected}",
                     )
 
-    def apply_initial_provider(self, provider, *, expected_boot_guard="active"):
+    def apply_initial_provider(self, provider):
         provider_text = format_provider_text(provider)
         self.client.succeed(
             "install -m600 /dev/null /run/provider.json; echo " + provider_text + " > /run/provider.json"
@@ -172,13 +225,13 @@ class NetworkHarness:
         self.client.succeed("test $(stat -c %a /run/sing-box/config.json) = 600")
         self.client.fail("su -s /bin/sh desktop -c 'network-lockdown disconnect'")
         boot_status = self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
-        assert f"IPv6 packet guard: {expected_boot_guard}" in boot_status, boot_status
+        assert "IPv6 packet guard: underlay" in boot_status, boot_status
         assert self.client.succeed("dig +short web.proxy.test AAAA").strip() == ""
         self.client.succeed(
             f"curl --noproxy '*' --cacert {shlex.quote(self.ca_cert)} --max-time 10 -fsS "
             "https://proxy.test.nix:18087/boot | grep -Fx 192.168.1.20"
         )
-        self.intercepted_dns(self.client, "web.proxy.test", [""], use_fake_ip=True)
+        self.intercepted_dns(self.client, "web.proxy.test", [""])
         self.client.succeed("network-ipv6 on")
         return provider_text
 
@@ -478,6 +531,29 @@ class NetworkHarness:
         )
 
 
+def _record_lan_probe(port: int, output: Path):
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.setsockopt(socket.IPPROTO_IP, 8, 1)  # IP_PKTINFO
+        sock.bind(("0.0.0.0", port))
+        while True:
+            data, ancdata, _flags, addr = sock.recvmsg(2048, 256)
+            dst = next(
+                (
+                    socket.inet_ntoa(cmsg_data[8:12])
+                    for level, kind, cmsg_data in ancdata
+                    if (level, kind) == (socket.IPPROTO_IP, 8)
+                ),
+                None,
+            )
+            record = {"peer": addr[0], "dst": dst, "data": data.decode(errors="replace")}
+            with output.open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record) + "\n")
+                handle.flush()
+
+
 def _serve_lan_probe(port: int):
     class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         allow_reuse_address = True
@@ -522,4 +598,9 @@ def _serve_lan_probe(port: int):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--lan-probe", type=int, required=True)
-    _serve_lan_probe(parser.parse_args().lan_probe)
+    parser.add_argument("--record-only", type=Path)
+    parsed = parser.parse_args()
+    if parsed.record_only is not None:
+        _record_lan_probe(parsed.lan_probe, parsed.record_only)
+    else:
+        _serve_lan_probe(parsed.lan_probe)
