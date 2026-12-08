@@ -132,6 +132,7 @@ def publishing(state, inventory, *, secret, **settings):
 def checkpoint(state, phase, *, finish=False):
     run([
         sys.executable,
+        "-B",
         str(ROOT / "infra/ci"),
         "cache",
         "checkpoint",
@@ -911,6 +912,7 @@ def _run_suite(args):
                     + f"trusted-public-keys = {' '.join(trusted_public_keys)}\n"
                     + "extra-trusted-public-keys =\n"
                     + "require-sigs = true\n"
+                    + "fallback = true\n"
                     + "narinfo-cache-negative-ttl = 0\n"
                 )
 
@@ -1401,7 +1403,7 @@ def _run_suite(args):
                           pkgs = nixpkgs.legacyPackages.x86_64-linux;
                           ciLib = import ./infra/nix/ci.nix {{}};
                           defs = import ./common-defs.nix {{ inherit pkgs; }};
-                          inherit (defs) prefix child publicLocal sharedOci source restricted bundle driver root;
+                          inherit (defs) prefix mkItem child publicLocal sharedOci source restricted bundle driver root;
                           deltaBundle = pkgs.runCommand "${{prefix}}-delta-bundle" {{}} ''
                             printf '%s' "delta-bundle-refs:${{restricted}}:${{publicLocal}}" > $out
                           '';
@@ -1422,8 +1424,9 @@ def _run_suite(args):
                             printf 'untrusted-vm-pass' > $out
                           '') // {{ driver = untrustedDriver; }};
                           exportArtifact = pkgs.runCommand "${{prefix}}-export-oci" {{}} ''
-                            printf '%s' "unsigned-oci-bundle-payload:${{sharedOci}}:${{child}}" > $out
+                            printf '%s' "unsigned-oci-bundle-payload:${{restricted}}:${{sharedOci}}:${{child}}" > $out
                           '';
+                          exportCli = mkItem "export-cli" "redistributable-publish-cli:${{child}}";
                           cacheConfig = {mk_test_cache_config_expr(addr_attr="ciListenAddress")};
                         in {{
                           lib.ci = ciLib.mkProject {{
@@ -1434,8 +1437,9 @@ def _run_suite(args):
                               build = {{
                                 inherit child;
                                 export-oci = exportArtifact;
+                                export-cli = exportCli;
                               }};
-                              exportJobs = [ "export-oci" ];
+                              exportJobs = [ "export-oci" "export-cli" ];
                               vmGroups = [
                                 {{ name = "vm-cached"; checks.cached-vm = cachedVm; }}
                                 {{ name = "vm-untrusted"; checks.untrusted-vm = untrustedVm; }}
@@ -1445,7 +1449,13 @@ def _run_suite(args):
                                 excludedPaths = [ (toString source) (toString restricted) ];
                                 excludedDerivations = [ restricted.drvPath ];
                                 bundles = [ bundle.drvPath deltaBundle.drvPath exportArtifact.drvPath ];
-                                privateBuilds = [];
+                                privateBuilds = [
+                                  {{
+                                    name = "restricted";
+                                    drv = restricted.drvPath;
+                                    outputs = [ (toString restricted) ];
+                                  }}
+                                ];
                               }};
                             }};
                             update = {{
@@ -1465,29 +1475,41 @@ def _run_suite(args):
                 assert not (prepares_project / ".git").exists()
                 assert prepares_manifest["flakeRef"].startswith("path:")
                 assert prepares_manifest["scope"] == "default"
-                assert prepares_manifest["exportJobs"] == ["export-oci"]
-                export_oci_path = prepares_manifest["exportTargets"][0]["outputs"][0]
-                uncached_driver_path = next(
-                    e["outputs"][0]
+                assert prepares_manifest["exportJobs"] == ["export-oci", "export-cli"]
+                export_targets_by_name = {
+                    item["name"]: item for item in prepares_manifest["exportTargets"]
+                }
+                export_oci_drv = export_targets_by_name["export-oci"]["drv"]
+                export_oci_path = export_targets_by_name["export-oci"]["outputs"][0]
+                export_cli_drv = export_targets_by_name["export-cli"]["drv"]
+                export_cli_path = export_targets_by_name["export-cli"]["outputs"][0]
+                uncached_driver_entry = next(
+                    e
                     for g in prepares_manifest["groups"]
                     if g["name"] == "dependencies"
                     for e in g["entries"]
                     if e["name"] == "uncached-vm-driver"
                 )
-                uncached_vm_path = next(
-                    e["outputs"][0]
+                uncached_driver_drv = uncached_driver_entry["drv"]
+                uncached_driver_path = uncached_driver_entry["outputs"][0]
+                uncached_vm_entry = next(
+                    e
                     for g in prepares_manifest["groups"]
                     if g["name"] == "vm-uncached"
                     for e in g["entries"]
                     if e["name"] == "uncached-vm"
                 )
-                untrusted_driver_path = next(
-                    e["outputs"][0]
+                uncached_vm_drv = uncached_vm_entry["drv"]
+                uncached_vm_path = uncached_vm_entry["outputs"][0]
+                untrusted_driver_entry = next(
+                    e
                     for g in prepares_manifest["groups"]
                     if g["name"] == "dependencies"
                     for e in g["entries"]
                     if e["name"] == "untrusted-vm-driver"
                 )
+                untrusted_driver_drv = untrusted_driver_entry["drv"]
+                untrusted_driver_path = untrusted_driver_entry["outputs"][0]
                 untrusted_vm_entry = next(
                     e
                     for g in prepares_manifest["groups"]
@@ -1495,7 +1517,65 @@ def _run_suite(args):
                     for e in g["entries"]
                     if e["name"] == "untrusted-vm"
                 )
+                untrusted_vm_drv = untrusted_vm_entry["drv"]
                 untrusted_vm_path = untrusted_vm_entry["outputs"][0]
+                delta_bundle_drv = next(
+                    b
+                    for b in prepares_manifest["cache"]["bundles"]
+                    if b.endswith("-delta-bundle.drv")
+                )
+                delta_bundle_node = next(
+                    iter(
+                        json.loads(run(["nix", "derivation", "show", delta_bundle_drv]))[
+                            "derivations"
+                        ].values()
+                    )
+                )
+                delta_bundle_path = "/nix/store/" + delta_bundle_node["outputs"]["out"]["path"]
+
+                def assert_absent_from_cache(uri, paths, public_key):
+                    for store_path in paths:
+                        probe_res = subprocess.run(
+                            [
+                                "nix",
+                                "store",
+                                "verify",
+                                "--store",
+                                uri,
+                                "--sigs-needed",
+                                "1",
+                                "--option",
+                                "narinfo-cache-negative-ttl",
+                                "0",
+                                "--option",
+                                "trusted-public-keys",
+                                public_key,
+                                "--option",
+                                "extra-trusted-public-keys",
+                                "",
+                                store_path,
+                            ],
+                            capture_output=True,
+                            text=True,
+                        )
+                        assert probe_res.returncode != 0, (
+                            f"Excluded path was unexpectedly published to {uri}: {store_path}"
+                        )
+
+                def evict_synthetic_store_paths(targets):
+                    existing_targets = sorted(valid_paths(targets))
+                    if not existing_targets:
+                        return
+                    referrers = (
+                        run(["nix-store", "--query", "--referrers-closure", *existing_targets])
+                        .decode()
+                        .splitlines()
+                    )
+                    evict_closure = sorted({
+                        p for p in (*existing_targets, *referrers) if f"-{work.name}-" in p
+                    })
+                    if evict_closure:
+                        run(["nix-store", "--delete", *evict_closure])
 
                 # Upload untrusted-vm to target_uri signed ONLY with rotated_old_secret (NOT trusted!),
                 # then delete untrusted-vm and untrusted-vm-driver from /nix/store so `--dry-run` sees
@@ -1517,34 +1597,66 @@ def _run_suite(args):
                     )
                 run(["nix-store", "--delete", untrusted_vm_path, untrusted_driver_path])
 
-                # 4c. Multi-runner Stage 1 (`run-groups --mode non-vm`) + `plan-vms` +
-                #     `export-delta` / `import-delta` (with SHA-256 tamper rejection) +
-                #     Stage 2 VM execution + `report merge-timings` + `report verify`.
+                # 4c. Multi-runner Stage 1 (`run-groups --mode non-vm` + live publisher) + `plan-vms` +
+                #     .drv-less Stage 2 (`nix-ci instantiate --group` + scoped `Publisher`) +
+                #     .drv-less Stage 3 (`nix-ci prepare-exports` direct substitution vs targeted build) +
+                #     `report merge-timings` + `report verify`.
                 stage1_state = work / "multi-runner-stage1"
-                evaluate.evaluate_manifest(project_dir=prepares_project, state=stage1_state)
+                stage1_manifest = evaluate.evaluate_manifest(
+                    project_dir=prepares_project,
+                    state=stage1_state,
+                )
+                stage1_cfg = cache.build_publisher_configuration(stage1_manifest, no_ssl=True)
+                assert export_cli_path in stage1_cfg["inventory"]["outputs"]
+                assert {
+                    export_oci_path,
+                    delta_bundle_path,
+                    fixture["restricted"]["path"],
+                    fixture["source"]["path"],
+                } <= set(stage1_cfg["inventory"]["excluded"])
+                stage1_inv = {
+                    "outputs": [
+                        p for p in stage1_cfg["inventory"]["outputs"] if f"-{work.name}-" in p
+                    ],
+                    "derivations": [
+                        d for d in stage1_cfg["inventory"]["derivations"] if f"-{work.name}-" in d
+                    ],
+                    "excluded": stage1_cfg["inventory"]["excluded"],
+                }
+                stage1_pub_settings = {k: v for k, v in stage1_cfg.items() if k != "inventory"}
+
                 with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
-                    # Record child as already published in Stage 1 so export-delta excludes it too.
-                    (stage1_state / "published-paths.json").write_text(
-                        json.dumps([fixture["child"]["path"], uncached_driver_path]) + "\n"
-                    )
-                    build.run_all_groups(state=stage1_state, mode="non-vm")
+                    with publishing(
+                        stage1_state,
+                        stage1_inv,
+                        secret=secret,
+                        **stage1_pub_settings,
+                    ):
+                        build.run_all_groups(state=stage1_state, publish=True, mode="non-vm")
+
                     # Both cached-vm's driver AND untrusted-vm's driver were bypassed by `--dry-run` initially:
                     assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
-                    assert valid_paths([uncached_driver_path, export_oci_path]) == {
+                    assert valid_paths([uncached_driver_path, export_oci_path, export_cli_path]) == {
                         uncached_driver_path,
                         export_oci_path,
+                        export_cli_path,
                     }
                     assert (stage1_state / "jobs/export-oci").resolve() == Path(export_oci_path).resolve()
+                    assert (stage1_state / "jobs/export-cli").resolve() == Path(export_cli_path).resolve()
                     assert valid_paths([uncached_vm_path, untrusted_vm_path]) == set()
+
+                    # Redistributable export-cli and child are in target_uri; excluded bundles/restricted are NOT!
+                    verify(target_uri, [export_cli_path, fixture["child"]["path"]], public)
+                    assert_absent_from_cache(
+                        target_uri,
+                        [export_oci_path, delta_bundle_path, fixture["restricted"]["path"]],
+                        public,
+                    )
 
                     plan_out = work / "plan-github-output"
                     plan_json = work / "vm-plan.json"
                     with patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}):
                         vm_plan = build.plan_vms(state=stage1_state, output_json=plan_json)
-                    # `plan_vms` verifies signatures via `--max-jobs 0`:
-                    # - vm-cached succeeds signature check -> realized, jobs/cached-vm linked, cachedGroups!
-                    # - vm-untrusted FAILS signature check -> placed in uncachedGroups, AND its bypassed
-                    #   untrusted-vm-driver is automatically built so Stage 2 has it!
                     assert vm_plan == {
                         "uncachedGroups": ["vm-untrusted", "vm-uncached"],
                         "cachedGroups": ["vm-cached"],
@@ -1562,175 +1674,251 @@ def _run_suite(args):
                     assert json.loads(plan_kv["vm-groups"]) == ["vm-untrusted", "vm-uncached"]
                     assert plan_kv["has-vms"] == "true"
 
-                    delta_bundle_path = next(
-                        p
-                        for p in run(["nix", "path-info", "--recursive", uncached_driver_path])
-                        .decode()
-                        .splitlines()
-                        if p.endswith("-delta-bundle")
-                    )
-
-                    # - publicLocal & sharedOci have valid trusted Ed25519 signatures -> EXCLUDED (prerequisitePaths)
-                    # - child & uncachedDriver are in published-paths.json -> EXCLUDED (child in prerequisitePaths)
-                    # - source is a build-time-only input (not in runtime closure) -> EXCLUDED
-                    # - restricted, deltaBundle, export-oci are runtime-needed unsigned/excluded paths -> INCLUDED!
-                    delta_dir = work / "delta-archive"
-                    delta_payload = cache.export_delta(
-                        stage1_state,
-                        delta_dir,
-                        include_groups=["vm-uncached"],
-                        include_exports=True,
-                    )
-                    expected_delta = sorted([
-                        fixture["restricted"]["path"],
-                        delta_bundle_path,
-                        export_oci_path,
-                    ])
-                    assert sorted(delta_payload["paths"]) == expected_delta, {
-                        "actual": delta_payload["paths"],
-                        "expected": expected_delta,
-                    }
-                    # Topological sort: `restricted` MUST appear before `deltaBundle` which references it!
-                    assert delta_payload["paths"].index(fixture["restricted"]["path"]) < delta_payload[
-                        "paths"
-                    ].index(delta_bundle_path), delta_payload["paths"]
-                    expected_prereqs = sorted([
-                        fixture["child"]["path"],
-                        fixture["publicLocal"]["path"],
-                        fixture["sharedOci"]["path"],
-                    ])
-                    assert delta_payload["prerequisitePaths"] == expected_prereqs, delta_payload
-                    assert isinstance(delta_payload["sha256"], str) and len(delta_payload["sha256"]) == 64
-
-                    # Decompress delta.nar.zst and verify cached prerequisite payloads are NOT embedded in the stream!
-                    decompressed_stream = run(["zstd", "-d", "-c", str(delta_dir / "store/delta.nar.zst")])
-                    assert b"known public file cache signature" not in decompressed_stream
-                    assert b"secondary OCI upstream cache hit" not in decompressed_stream
-
-                    for excluded_from_delta in (
-                        fixture["source"]["path"],
-                        fixture["publicLocal"]["path"],
-                        fixture["sharedOci"]["path"],
-                        fixture["child"]["path"],
+                    # Simulate fresh Stage 2 runner /nix/store with ZERO Stage 1 .drv files or local outputs!
+                    stage2_evict_list = [
+                        uncached_vm_drv,
+                        uncached_driver_drv,
+                        untrusted_vm_drv,
+                        untrusted_driver_drv,
+                        export_oci_drv,
+                        export_cli_drv,
+                        delta_bundle_drv,
+                        fixture["restricted"]["drv"],
+                        fixture["child"]["drv"],
+                        fixture["sharedOci"]["drv"],
+                        fixture["publicLocal"]["drv"],
+                        uncached_vm_path,
                         uncached_driver_path,
-                    ):
-                        assert excluded_from_delta not in delta_payload["paths"]
-
-                    # Corrupt 1 byte in delta.nar.zst -> SHA-256 mismatch RuntimeError
-                    tampered_corrupt = work / "delta-tamper-corrupt"
-                    shutil.copytree(delta_dir, tampered_corrupt)
-                    corrupt_target = tampered_corrupt / "store/delta.nar.zst"
-                    raw_bytes = bytearray(corrupt_target.read_bytes())
-                    raw_bytes[0] ^= 0xFF
-                    corrupt_target.write_bytes(bytes(raw_bytes))
-                    try:
-                        cache.import_delta(tampered_corrupt)
-                    except RuntimeError as err:
-                        assert "sha-256 checksum mismatch" in str(err).lower(), err
-                    else:
-                        raise AssertionError("import_delta accepted a corrupted delta.nar.zst")
-
-                    # Delete BOTH prerequisites AND delta paths from /nix/store to prove `nix-ci cache import-delta --state`
-                    # substitutes prerequisites from caches, imports delta.nar.zst, and symlinks <state>/jobs/export-oci!
-                    export_oci_bytes = Path(export_oci_path).read_bytes()
-                    delta_bundle_bytes = Path(delta_bundle_path).read_bytes()
-                    clean_delete = sorted(
+                        untrusted_vm_path,
+                        untrusted_driver_path,
+                        export_oci_path,
+                        export_cli_path,
+                        delta_bundle_path,
+                        fixture["restricted"]["path"],
+                        fixture["child"]["path"],
+                        fixture["sharedOci"]["path"],
+                        fixture["publicLocal"]["path"],
+                    ]
+                    evict_synthetic_store_paths(stage2_evict_list)
+                    assert (
                         valid_paths([
-                            fixture["root"]["path"],
+                            uncached_vm_drv,
+                            uncached_driver_drv,
+                            untrusted_vm_drv,
+                            untrusted_driver_drv,
+                            export_oci_drv,
+                            export_cli_drv,
+                            delta_bundle_drv,
+                            fixture["restricted"]["drv"],
+                            uncached_vm_path,
                             uncached_driver_path,
-                            *expected_delta,
-                            *expected_prereqs,
-                        ])
-                    )
-                    run(["nix-store", "--delete", *clean_delete])
-                    assert valid_paths([*expected_delta, *expected_prereqs]) == set()
-
-                    stage3_delta_state = work / "stage3-delta-state"
-                    stage3_delta_state.mkdir()
-                    shutil.copyfile(stage1_state / "manifest.json", stage3_delta_state / "manifest.json")
-                    run([
-                        sys.executable,
-                        str(ROOT / "infra/ci"),
-                        "cache",
-                        "import-delta",
-                        "--src",
-                        str(delta_dir),
-                        "--state",
-                        str(stage3_delta_state),
-                    ])
-                    assert valid_paths([*expected_delta, *expected_prereqs]) == set([
-                        *expected_delta,
-                        *expected_prereqs,
-                    ])
-                    assert Path(export_oci_path).read_bytes() == export_oci_bytes
-                    assert Path(delta_bundle_path).read_bytes() == delta_bundle_bytes
-                    assert (stage3_delta_state / "jobs/export-oci").resolve() == Path(
-                        export_oci_path
-                    ).resolve()
-
-                    # Verify empty delta roundtrip when export-oci WAS published to oranc on Stage 1:
-                    # `nix-ci cache import-delta --state` on a clean Stage 3 runner must substitute
-                    # `export-oci` from oranc and create `<state>/jobs/export-oci`!
-                    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-                        run(
-                            [
-                                "oranc",
-                                "push",
-                                "--registry",
-                                f"127.0.0.1:{registry_port}",
-                                "--repository",
-                                "synthetic/cache-test",
-                                "--no-ssl",
-                                "--no-closure",
-                            ],
-                            input=(export_oci_path + "\n").encode(),
-                        )
-                    empty_delta_dir = work / "empty-delta"
-                    (stage1_state / "published-paths.json").write_text(
-                        json.dumps([
+                            untrusted_vm_path,
+                            untrusted_driver_path,
+                            export_oci_path,
+                            export_cli_path,
+                            delta_bundle_path,
+                            fixture["restricted"]["path"],
                             fixture["child"]["path"],
-                            uncached_driver_path,
-                            *expected_delta,
+                            fixture["sharedOci"]["path"],
+                            fixture["publicLocal"]["path"],
                         ])
-                        + "\n"
+                        == set()
                     )
-                    empty_payload = cache.export_delta(
-                        stage1_state,
-                        empty_delta_dir,
-                        include_groups=["vm-uncached"],
-                        include_exports=True,
-                    )
-                    assert empty_payload == {"paths": [], "prerequisitePaths": [], "sha256": None}
-                    run(["nix-store", "--delete", export_oci_path])
-                    assert valid_paths([export_oci_path]) == set()
-                    stage3_empty_state = work / "stage3-empty-delta-state"
-                    stage3_empty_state.mkdir()
-                    shutil.copyfile(stage1_state / "manifest.json", stage3_empty_state / "manifest.json")
-                    run([
-                        sys.executable,
-                        str(ROOT / "infra/ci"),
-                        "cache",
-                        "import-delta",
-                        "--src",
-                        str(empty_delta_dir),
-                        "--state",
-                        str(stage3_empty_state),
-                    ])
-                    assert valid_paths([export_oci_path]) == {export_oci_path}
-                    assert (stage3_empty_state / "jobs/export-oci").resolve() == Path(
-                        export_oci_path
-                    ).resolve()
 
-                    # Stage 2 runners execute vm-untrusted and vm-uncached in isolated state dirs, then Stage 3 merges timings!
-                    stage2_untrusted = work / "multi-runner-stage2-vm-untrusted"
-                    stage2_untrusted.mkdir()
-                    shutil.copyfile(stage1_state / "manifest.json", stage2_untrusted / "manifest.json")
-                    build.build_group(state=stage2_untrusted, group_name="vm-untrusted")
+                    # Reproduces the missing-.drv failure if publisher starts before `nix-ci instantiate`:
+                    try:
+                        cache.build_publisher_configuration(
+                            stage1_manifest,
+                            group_name="vm-uncached",
+                            no_ssl=True,
+                        )
+                    except subprocess.CalledProcessError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "build_publisher_configuration unexpectedly succeeded on missing .drv"
+                        )
 
+                    # Stage 2 runner 1: `vm-uncached` targeted instantiation + scoped publisher + VM build.
                     stage2_state = work / "multi-runner-stage2-vm-uncached"
                     stage2_state.mkdir()
                     shutil.copyfile(stage1_state / "manifest.json", stage2_state / "manifest.json")
-                    build.build_group(state=stage2_state, group_name="vm-uncached")
+                    run([
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "infra/ci"),
+                        "instantiate",
+                        "--state",
+                        str(stage2_state),
+                        "--project-dir",
+                        str(prepares_project),
+                        "--group",
+                        "vm-uncached",
+                    ])
+                    assert valid_paths([uncached_vm_drv]) == {uncached_vm_drv}
+                    assert valid_paths([untrusted_vm_drv, export_oci_drv, export_cli_drv]) == set()
+
+                    stage2_cfg = cache.build_publisher_configuration(
+                        report.load_manifest(stage2_state),
+                        group_name="vm-uncached",
+                        no_ssl=True,
+                    )
+                    assert uncached_vm_path in stage2_cfg["inventory"]["outputs"]
+                    assert {
+                        delta_bundle_path,
+                        fixture["restricted"]["path"],
+                    } <= set(stage2_cfg["inventory"]["excluded"])
+                    stage2_inv = {
+                        "outputs": [
+                            p for p in stage2_cfg["inventory"]["outputs"] if f"-{work.name}-" in p
+                        ],
+                        "derivations": [
+                            d
+                            for d in stage2_cfg["inventory"]["derivations"]
+                            if f"-{work.name}-" in d
+                        ],
+                        "excluded": stage2_cfg["inventory"]["excluded"],
+                    }
+                    stage2_pub_settings = {k: v for k, v in stage2_cfg.items() if k != "inventory"}
+                    with publishing(
+                        stage2_state,
+                        stage2_inv,
+                        secret=secret,
+                        **stage2_pub_settings,
+                    ):
+                        build.build_group(state=stage2_state, group_name="vm-uncached")
+                        checkpoint(stage2_state, "publish-vm-uncached", finish=True)
+
+                    assert Path(uncached_vm_path).read_text() == "uncached-vm-pass"
+                    verify(target_uri, [uncached_vm_path], public)
+                    assert_absent_from_cache(
+                        target_uri,
+                        [delta_bundle_path, fixture["restricted"]["path"], export_oci_path],
+                        public,
+                    )
+
+                    # Stage 2 runner 2: `vm-untrusted` targeted instantiation (falling back to manifest projectDir) + VM build.
+                    stage2_untrusted = work / "multi-runner-stage2-vm-untrusted"
+                    stage2_untrusted.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage2_untrusted / "manifest.json")
+                    assert valid_paths([untrusted_vm_drv]) == set()
+                    run([
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "infra/ci"),
+                        "instantiate",
+                        "--state",
+                        str(stage2_untrusted),
+                        "--group",
+                        "vm-untrusted",
+                    ])
+                    assert valid_paths([untrusted_vm_drv]) == {untrusted_vm_drv}
+                    assert valid_paths([export_oci_drv, export_cli_drv]) == set()
+                    build.build_group(state=stage2_untrusted, group_name="vm-untrusted")
+                    assert Path(untrusted_vm_path).read_text() == "untrusted-vm-pass"
+
+                    # Verify `nix-ci instantiate --group private` re-instantiates deleted privateBuilds .drv files.
+                    evict_synthetic_store_paths([fixture["restricted"]["drv"]])
+                    assert valid_paths([fixture["restricted"]["drv"]]) == set()
+                    run([
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "infra/ci"),
+                        "instantiate",
+                        "--state",
+                        str(stage2_state),
+                        "--group",
+                        "private",
+                    ])
+                    assert valid_paths([fixture["restricted"]["drv"]]) == {
+                        fixture["restricted"]["drv"]
+                    }
+
+                    # Simulate fresh Stage 3 `finalize` runner /nix/store with ZERO export .drvs or outputs!
+                    evict_synthetic_store_paths([
+                        export_oci_drv,
+                        export_oci_path,
+                        export_cli_drv,
+                        export_cli_path,
+                        delta_bundle_drv,
+                        delta_bundle_path,
+                        fixture["restricted"]["drv"],
+                        fixture["restricted"]["path"],
+                        fixture["child"]["drv"],
+                        fixture["child"]["path"],
+                        fixture["sharedOci"]["path"],
+                    ])
+                    assert (
+                        valid_paths([
+                            export_oci_drv,
+                            export_oci_path,
+                            export_cli_drv,
+                            export_cli_path,
+                            fixture["restricted"]["path"],
+                            fixture["child"]["path"],
+                        ])
+                        == set()
+                    )
+
+                    stage3_state = work / "stage3-finalize-state"
+                    stage3_state.mkdir()
+                    shutil.copyfile(stage1_state / "manifest.json", stage3_state / "manifest.json")
+                    run([
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "infra/ci"),
+                        "prepare-exports",
+                        "--state",
+                        str(stage3_state),
+                        "--project-dir",
+                        str(prepares_project),
+                    ])
+                    assert valid_paths([export_oci_path, export_cli_path]) == {
+                        export_oci_path,
+                        export_cli_path,
+                    }
+                    assert (stage3_state / "jobs/export-oci").resolve() == Path(
+                        export_oci_path
+                    ).resolve()
+                    assert (stage3_state / "jobs/export-cli").resolve() == Path(
+                        export_cli_path
+                    ).resolve()
+                    # Cached FOSS `export-cli` was substituted directly via `--max-jobs 0` without instantiating
+                    # its .drv, whereas excluded `export-oci` was instantiated and built on demand!
+                    assert valid_paths([export_cli_drv]) == set()
+                    assert valid_paths([export_oci_drv]) == {export_oci_drv}
+
+                    # Explicit `nix-ci instantiate --exports` instantiates the remaining `export-cli` .drv.
+                    run([
+                        sys.executable,
+                        "-B",
+                        str(ROOT / "infra/ci"),
+                        "instantiate",
+                        "--state",
+                        str(stage3_state),
+                        "--exports",
+                    ])
+                    assert valid_paths([export_oci_drv, export_cli_drv]) == {
+                        export_oci_drv,
+                        export_cli_drv,
+                    }
+
+                    # Minimal manifest containing only `exportTargets` still links `<state>/jobs/<name>`.
+                    minimal_export_state = work / "minimal-export-links"
+                    minimal_export_state.mkdir()
+                    (minimal_export_state / "manifest.json").write_text(
+                        json.dumps({
+                            "groups": [],
+                            "exportTargets": stage1_manifest["exportTargets"],
+                        })
+                    )
+                    build.link_job_outputs(minimal_export_state)
+                    assert (minimal_export_state / "jobs/export-oci").resolve() == Path(
+                        export_oci_path
+                    ).resolve()
+                    assert (minimal_export_state / "jobs/export-cli").resolve() == Path(
+                        export_cli_path
+                    ).resolve()
 
                     # Before merge_timings, Stage 1 verify_results must fail because uncached VMs are missing!
                     try:
@@ -1775,6 +1963,7 @@ def _run_suite(args):
                     )
                 assert (prepares_project / "flake.lock").read_bytes() == prep_lock_before
                 assert (verify_state / "jobs/export-oci").exists()
+                assert (verify_state / "jobs/export-cli").exists()
 
                 # 5. Authenticated recovery & interrupted NAR fallback.
                 authenticated_recovery(
@@ -2006,7 +2195,7 @@ def _run_suite(args):
                 "incremental selective publication after substitution",
                 "clean store multi-cache restore and zero duplicate upload on rerun",
                 "authenticated cache read and interrupted NAR fallback without credential leakage",
-                "multi-runner Stage 1 non-VM build, plan-vms cached skip, export-delta/import-delta SHA-256 tamper rejection, and distributed merge-timings",
+                "multi-runner Stage 1 non-VM build, plan-vms cached skip, .drv-less Stage 2 instantiate + scoped publisher, Stage 3 prepare-exports direct cache substitution, and distributed merge-timings",
             ],
         })
     )

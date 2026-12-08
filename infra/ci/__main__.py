@@ -10,13 +10,13 @@ sys.dont_write_bytecode = True
 # Allow execution both as `python3 -m infra.ci` and `python3 /path/to/infra/ci`.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from build import build_group, plan_vms, run_all_groups
-    from evaluate import evaluate_manifest, explain_project, verify_project
+    from build import build_group, plan_vms, prepare_exports, run_all_groups
+    from evaluate import evaluate_manifest, explain_project, instantiate_targets, verify_project
     from report import cgroup_path, merge_timings, monitor, render, resource_sample, run_phase, verify_results
     from update import apply_bundle as update_apply, merge as update_merge, prepare as update_prepare
 else:
-    from .build import build_group, plan_vms, run_all_groups
-    from .evaluate import evaluate_manifest, explain_project, verify_project
+    from .build import build_group, plan_vms, prepare_exports, run_all_groups
+    from .evaluate import evaluate_manifest, explain_project, instantiate_targets, verify_project
     from .report import cgroup_path, merge_timings, monitor, render, resource_sample, run_phase, verify_results
     from .update import apply_bundle as update_apply, merge as update_merge, prepare as update_prepare
 
@@ -31,12 +31,17 @@ def add_state_argument(parser, *, state_required=False):
     )
 
 
-def add_project_arguments(parser, *, include_scope=True):
+def add_project_arguments(parser, *, include_scope=True, default_project_dir=Path(".")):
+    default_help = (
+        "Consumer repository directory (default: current directory)"
+        if default_project_dir is not None
+        else "Consumer repository directory (default: projectDir from manifest.json)"
+    )
     parser.add_argument(
         "--project-dir",
         type=Path,
-        default=Path("."),
-        help="Consumer repository directory (default: current directory)",
+        default=default_project_dir,
+        help=default_help,
     )
     if include_scope:
         parser.add_argument(
@@ -58,7 +63,7 @@ def add_project_arguments(parser, *, include_scope=True):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="nix-ci",
-        description="Inspect lib.ci contracts, verify scopes, build groups, manage signed/delta caches, render reports, and run multi-lane flake updates.",
+        description="Inspect lib.ci contracts, verify scopes, instantiate and build groups, manage signed caches, render reports, and run multi-lane flake updates.",
     )
     add_state_argument(parser, state_required=False)
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
@@ -103,6 +108,25 @@ def build_parser():
     add_state_argument(eval_parser, state_required=False)
     add_project_arguments(eval_parser, include_scope=True)
 
+    # 3b. instantiate
+    inst_parser = subparsers.add_parser(
+        "instantiate",
+        help="Instantiate derivations in /nix/store for a single manifest group or declared exportJobs",
+    )
+    add_state_argument(inst_parser, state_required=False)
+    add_project_arguments(inst_parser, include_scope=False, default_project_dir=None)
+    inst_target = inst_parser.add_mutually_exclusive_group(required=True)
+    inst_target.add_argument(
+        "--group",
+        default=None,
+        help="Execution group name from manifest.json to instantiate",
+    )
+    inst_target.add_argument(
+        "--exports",
+        action="store_true",
+        help="Instantiate declared scope exportJobs from manifest.json",
+    )
+
     # 4. build
     bld_parser = subparsers.add_parser("build", help="Build an evaluated execution group")
     add_state_argument(bld_parser, state_required=False)
@@ -133,10 +157,18 @@ def build_parser():
     add_state_argument(plan_parser, state_required=False)
     plan_parser.add_argument("--output-json", type=Path, default=None, help="Optional file path to write JSON plan")
 
+    # 4d. prepare-exports
+    prep_exp_parser = subparsers.add_parser(
+        "prepare-exports",
+        help="Substitute cached exportJobs directly, build only uncached export targets, and link <state>/jobs/<name>",
+    )
+    add_state_argument(prep_exp_parser, state_required=False)
+    add_project_arguments(prep_exp_parser, include_scope=False, default_project_dir=None)
+
     # 5. cache
     cache_parser = subparsers.add_parser(
         "cache",
-        help="Configure substituters, publish signed OCI cache paths, or export/import store deltas",
+        help="Configure substituters and publish signed OCI cache paths",
     )
     add_state_argument(cache_parser, state_required=False)
     cache_parser.add_argument(
@@ -147,28 +179,17 @@ def build_parser():
             "serve",
             "checkpoint",
             "stop",
-            "export-delta",
-            "import-delta",
         ],
-        help="Cache client, publication lifecycle, or intra-run delta operation",
+        help="Cache client or publication lifecycle operation",
     )
     cache_parser.add_argument("--phase", default="publication", help="Checkpoint or publication phase label")
     cache_parser.add_argument("--finish", action="store_true", help="Exit incremental publisher after checkpoint")
     cache_parser.add_argument("--no-ssl", action="store_true", help="Use plaintext HTTP when pushing to a local test registry")
     cache_parser.add_argument("--publish", action="store_true", help="Require target substituter availability")
-    cache_parser.add_argument("--dest", type=Path, default=None, help="Destination directory for export-delta")
-    cache_parser.add_argument("--src", type=Path, default=None, help="Source directory for import-delta")
     cache_parser.add_argument(
-        "--include-group",
-        dest="include_groups",
-        action="append",
+        "--group",
         default=None,
-        help="Uncached VM group whose prepared driver closure to include in export-delta (repeatable)",
-    )
-    cache_parser.add_argument(
-        "--include-exports",
-        action="store_true",
-        help="Include declared scope exportJobs outputs in export-delta",
+        help="Scope publisher inventory to a single manifest execution group",
     )
 
     # 6. report
@@ -277,6 +298,17 @@ def main(argv=None):
         )
         return 0
 
+    if args.subcommand == "instantiate":
+        state = require_state(parser, args)
+        instantiate_targets(
+            state=state,
+            project_dir=args.project_dir,
+            group_name=args.group,
+            exports=args.exports,
+            override_inputs=args.override_inputs,
+        )
+        return 0
+
     if args.subcommand == "build":
         state = require_state(parser, args)
         build_group(
@@ -305,23 +337,21 @@ def main(argv=None):
         )
         return 0
 
+    if args.subcommand == "prepare-exports":
+        state = require_state(parser, args)
+        prepare_exports(
+            state=state,
+            project_dir=args.project_dir,
+            override_inputs=args.override_inputs,
+        )
+        return 0
+
     if args.subcommand == "cache":
         if __package__ in (None, ""):
             from cache import run_cache_command
         else:
             from .cache import run_cache_command
-        if args.operation == "import-delta":
-            if args.src is None:
-                parser.error("cache import-delta requires --src")
-            run_cache_command(
-                operation="import-delta",
-                src=args.src,
-                state=getattr(args, "state", None),
-            )
-            return 0
         state = require_state(parser, args)
-        if args.operation == "export-delta" and args.dest is None:
-            parser.error("cache export-delta requires --dest")
         run_cache_command(
             operation=args.operation,
             state=state,
@@ -329,10 +359,7 @@ def main(argv=None):
             finish=args.finish,
             no_ssl=args.no_ssl,
             publish=args.publish,
-            dest=args.dest,
-            src=args.src,
-            include_groups=args.include_groups,
-            include_exports=args.include_exports,
+            group_name=args.group,
         )
         return 0
 

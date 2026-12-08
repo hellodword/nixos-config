@@ -45,17 +45,17 @@ PATH="$ci_tools/bin:$PATH" python3 -sE -m tests.integration.cache --nixpkgs-inpu
 PATH="$ci_tools/bin:$PATH" python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
 ```
 
-## 公共签名缓存与运行内受限增量传递
+## 公共签名缓存与跨阶段按需实例化
 
-[nix/ci.nix](../nix/ci.nix) 声明构建组、VM 组与缓存策略，[nix/cache-policy.nix](../nix/cache-policy.nix)（调用 `inputs.infra.lib.cache.mkPolicy`）与 [infra/ci/cache.py](../infra/ci/cache.py) 严格区分**对外公开的签名 GHCR 二进制缓存**与**单次工作流内部的跨阶段 store 增量归档**：
+[nix/ci.nix](../nix/ci.nix) 声明构建组、VM 组与缓存策略，[nix/cache-policy.nix](../nix/cache-policy.nix)（调用 `inputs.infra.lib.cache.mkPolicy`）与 [infra/ci/cache.py](../infra/ci/cache.py) 协同管理**对外公开的签名 GHCR 二进制缓存**与**跨阶段无 store 载荷的按需 `.drv` 实例化**：
 
-- **源码树、受限载荷隔离与发布种子筛选**：`flake.outPath` 始终列入 `excludedPaths`；`mkPolicy` 对候选包、`extraRestricted` 与 `extraExcluded`（含 `anytype`、`anytype-heart`、`google-chrome`、`vscode`、`vscodeServer` 及其外层包装）递归解包 `passthru.unwrapped` / `unwrapped` 检查可再分发性，并对 `bundles` 声明的聚合镜像做输入图传染分析，排除内嵌受限内容的产物。`prepare_inventory()` 选择允许二进制替代（`allowSubstitutes`）、非本地拼装（`!preferLocalBuild`）且非中间 `kvm` 建盘步骤（仅保留 `manifest.roots` 顶层任务中的 `kvm` 测试结果）的 derivation 输出作为公共缓存发布种子。
+- **源码树、受限载荷隔离与发布种子筛选**：`flake.outPath` 始终列入 `excludedPaths`；`mkPolicy` 对候选包、`extraRestricted` 与 `extraExcluded`（含 `anytype`、`anytype-heart`、`google-chrome`、`vscode`、`vscodeServer` 及其外层包装）递归解包 `passthru.unwrapped` / `unwrapped` 检查可再分发性，并对 `bundles` 声明的聚合镜像做输入图传染分析，排除内嵌受限内容的产物。`prepare_inventory()`（Stage 1 覆盖全量 `manifest.roots`，Stage 2 通过 `--group <group>` 限定为当前单 VM 组已实例化的 `.drv` 子图及关联 `bundles`）选择允许二进制替代（`allowSubstitutes`）、非本地拼装（`!preferLocalBuild`）且非中间 `kvm` 建盘步骤（仅保留当前作用域 `roots` 顶层任务中的 `kvm` 测试结果）的 derivation 输出作为公共缓存发布种子。
 - `Publisher.discover()` 沿产物的运行时 `references` 遍历 closure，遇到 `excluded` 路径时记录该路径并停止展开其引用。
 - **公共签名缓存（`oranc` / GHCR）的 Ed25519 验签分流**：`nix build` 在 `require-sigs = true` 下统一从公共只读 substituters、共享缓存与目标缓存并发恢复已有产物并写入 `/nix/var/nix/db/db.sqlite`。发布器读取本地 `nix path-info --json` 元数据，在内存中以 `trustedPublicKeys` 校验每条可再分发路径的 Ed25519 指纹签名：
   - 通过当前目标缓存公钥验签的路径计入 `targetHits` 并跳过上传；
   - 通过其他可信上游或共享缓存公钥验签的路径计入 `upstreamHits` 并跳过上传；
   - 无可信签名的本地构建可再分发路径（含密钥轮换后仅带旧签名的路径）列入待上传队列，由独立旁路容器（`nix-ci cache start` / `checkpoint` / `stop`）按 NAR 体积从大到小分批（后台增量每批 16 条、检查点排空每批 64 条，固定并发度 4 及单批超时保护）通过 `oranc push --no-closure --already-signed --excluded-signing-key-pattern 'a^' --zstd-level 3 --max-retry 3` 流式签名写入目标 GHCR 仓库，每批上传成功后原子更新 `<state>/published-paths.json`。
-- **运行内跨阶段增量归档（`store/delta.nar.zst`）**：Stage 1 完成公共缓存检查点排空与 `nix-ci plan-vms` 后，`nix-ci cache export-delta` 仅扫描未命中缓存的 Stage 2 VM `.driver`（及按需启用的 Stage 3 `exportJobs`）闭包，过滤掉已写入 `published-paths.json` 或已携带有效可信签名的路径，仅将剩余未发布路径（包括 `flake.outPath`、本地测试脚本/夹具、受限软件包或非默认分支未签名构建产物）按拓扑顺序导出为 `store/delta.nar.zst` 并附带 SHA-256 校验清单 `delta-manifest.json`，作为保留 1 天的 Actions 传输制品交由同次运行的 Stage 2/3 Runner 通过 `nix-ci cache import-delta` 校验导入。这样既确保受限载荷与工作树源码永不进入公开 GHCR 缓存，又避免后续并行 VM Runner 重复编译 Stage 1 已构建的 `.driver` 闭包。
+- **跨阶段轻量传输与按需 `.drv` 实例化**：二进制缓存仅保存已实现的输出路径而不存放 `.drv` 文件或工作树源码，跨阶段 Actions `transfer` 制品也仅携带 `infra/`、`manifest.json`、计时元数据与可选 `update/` Git bundle，不在阶段间打包传输任何 `/nix/store` NAR 归档。Stage 2 VM Runner 在全新 `/nix/store` 上通过 `nix-ci instantiate --group <group>` 仅对所属执行组求值生成 `.drv` 图并校验与 `manifest.json` 一致，再由 Nix 直接从 `oranc` 与上游缓存拉取全部可再分发依赖，仅在本地构建轻量 `preferLocalBuild` 系统拼装项、受限包与 `kvm` 磁盘镜像；Stage 3 `nix-ci prepare-exports` 则优先通过 `nix build --max-jobs 0` 直接替代已发布到 `oranc` 的可再分发 `exportJobs`（无需实例化 `.drv`），仅对排除在公共缓存外的导出目标按需实例化 `.drv` 并构建后链接至 `/ci/jobs/<名称>`。
 
 ## 签名密钥管理
 

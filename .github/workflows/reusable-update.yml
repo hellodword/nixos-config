@@ -185,14 +185,13 @@ jobs:
           HOOK_COMMAND: ${{ inputs.pre-check }}
         run: bash "${{ steps.infra.outputs.runner }}" exec-hook
 
-      - name: Build Stage 1 non-VM groups, publish cache, plan VMs, and stage delta
+      - name: Build Stage 1 non-VM groups, publish cache, and plan VMs
         id: stage1
         if: steps.init.outputs.changed == 'true'
         env:
           ORANC_USERNAME: ${{ github.actor }}
           ORANC_PASSWORD: ${{ github.token }}
           ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
-          NEED_EXPORTS: ${{ (inputs.preflight != '' || inputs.release != '' || inputs.export-job != '') && 'true' || 'false' }}
         run: bash "${{ steps.infra.outputs.runner }}" run-stage1
 
       - name: Upload Stage 1 intra-run transfer artifact
@@ -276,12 +275,12 @@ jobs:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
           key: ${{ steps.host.outputs.oranc-key }}
 
-      - name: Start CI runtime, configure caches, and import Stage 1 delta
+      - name: Start CI runtime and configure caches
         env:
           ORANC_USERNAME: ${{ github.actor }}
           ORANC_PASSWORD: ${{ github.token }}
           ORANC_SIGNING_KEY: ${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && secrets.signing-key || '' }}
-        run: bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" start-runtime --skip-initialize --import-delta
+        run: bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" start-runtime --skip-initialize
 
       - name: Execute VM group and publish redistributable outputs
         id: vm-build
@@ -387,12 +386,12 @@ jobs:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
           key: ${{ steps.host.outputs.oranc-key }}
 
-      - name: Start CI runtime, configure read caches, and import Stage 1 delta
+      - name: Start CI runtime, configure read caches, and prepare exported jobs
         if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''
         env:
           ORANC_USERNAME: ${{ github.actor }}
           ORANC_PASSWORD: ${{ github.token }}
-        run: bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" start-runtime --read-only --import-delta
+        run: bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" start-runtime --read-only --prepare-exports
 
       - name: Run preflight hook before fast-forwarding default branch
         if: inputs.preflight != ''

@@ -16,9 +16,9 @@ import time
 import urllib.parse
 
 try:
-    from .report import record, render, utc_now, verify_results
+    from .report import has_manifest, load_manifest, record, render, utc_now, verify_results
 except ImportError:
-    from report import record, render, utc_now, verify_results
+    from report import has_manifest, load_manifest, record, render, utc_now, verify_results
 
 SANITIZED_NIXPKGS_VARS = (
     "NIXPKGS_ALLOW_BROKEN",
@@ -574,6 +574,153 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
                 "returncode": status,
             },
         )
+
+
+def instantiate_job_pairs(*, project_dir, flake_ref, scope, pairs, overrides):
+    """Instantiate missing job derivations in /nix/store and verify content-addressed .drv parity."""
+    try:
+        from .build import valid_paths
+    except ImportError:
+        from build import valid_paths
+
+    deduped_pairs = list(dict.fromkeys((name, drv) for name, drv in pairs if name and drv))
+    if not deduped_pairs:
+        return []
+    target_drvs = [drv for _, drv in deduped_pairs]
+    existing = valid_paths(sorted(set(target_drvs)))
+    missing_pairs = [(name, drv) for name, drv in deduped_pairs if drv not in existing]
+    if missing_pairs:
+        installables = [
+            f"{flake_ref}#lib.ci.scopes.{scope}.jobs.{name}"
+            for name, _ in missing_pairs
+        ]
+        command = [
+            "nix",
+            "path-info",
+            "--derivation",
+            *nix_lock_and_override_flags(overrides),
+            *installables,
+        ]
+        with sanitized_nixpkgs_env() as eval_env:
+            result = subprocess.run(
+                command,
+                cwd=project_dir,
+                env=eval_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+        if result.returncode != 0:
+            detail = (result.stderr or "").strip()
+            raise RuntimeError(
+                f"Failed to instantiate derivations for scope '{scope}' (exit {result.returncode}):\n{detail}"
+            )
+        actual_drvs = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+        expected_set = {drv for _, drv in missing_pairs}
+        actual_set = set(actual_drvs)
+        if actual_set != expected_set:
+            missing_expected = sorted(expected_set - actual_set)
+            unexpected_actual = sorted(actual_set - expected_set)
+            raise RuntimeError(
+                "Instantiated derivations do not match manifest.json "
+                f"(missing expected: {missing_expected}; unexpected actual: {unexpected_actual})"
+            )
+        still_invalid = sorted(expected_set - valid_paths(sorted(expected_set)))
+        if still_invalid:
+            raise RuntimeError(
+                f"Derivations remain invalid in /nix/store after instantiation: {still_invalid}"
+            )
+    return list(dict.fromkeys(target_drvs))
+
+
+def instantiate_targets(
+    *,
+    state,
+    project_dir=None,
+    group_name=None,
+    exports=False,
+    override_inputs=None,
+):
+    """Instantiate missing .drv graphs in /nix/store for a single manifest group or declared exportJobs."""
+    try:
+        from .build import valid_paths
+    except ImportError:
+        from build import valid_paths
+
+    if not ((group_name is not None) ^ bool(exports)):
+        raise ValueError("instantiate_targets requires exactly one of group_name or exports=True")
+
+    state = Path(state).resolve()
+    if not has_manifest(state):
+        raise RuntimeError(f"CI manifest not found in {state}")
+    manifest = load_manifest(state)
+
+    raw_project_dir = project_dir if project_dir is not None else manifest.get("projectDir")
+    if not raw_project_dir:
+        raise RuntimeError(f"Project directory missing from arguments and {state / 'manifest.json'}")
+    effective_project_dir = Path(raw_project_dir).resolve()
+    overrides = normalize_override_inputs(
+        override_inputs if override_inputs else manifest.get("overrideInputs")
+    )
+    flake_ref = flake_ref_for(effective_project_dir)
+    scope = manifest.get("scope")
+    if not scope:
+        raise RuntimeError(f"Scope missing from {state / 'manifest.json'}")
+
+    if group_name is not None:
+        group = next((g for g in manifest.get("groups", []) if g.get("name") == group_name), None)
+        if group is None:
+            available = ", ".join(g["name"] for g in manifest.get("groups", [])) or "(none)"
+            raise RuntimeError(f"Unknown build group '{group_name}'; available groups: {available}")
+        if group_name == "private":
+            expected_drvs = sorted({e["drv"] for e in group.get("entries", []) if e.get("drv")})
+            if set(expected_drvs) - valid_paths(expected_drvs):
+                private_items = eval_flake_json(
+                    effective_project_dir,
+                    f"lib.ci.scopes.{scope}.cache.privateBuilds",
+                    override_inputs=overrides,
+                )
+                actual_drvs = {item["drv"] for item in (private_items or []) if item.get("drv")}
+                if actual_drvs != set(expected_drvs):
+                    raise RuntimeError(
+                        "Instantiated privateBuilds derivations do not match manifest.json "
+                        f"(missing expected: {sorted(set(expected_drvs) - actual_drvs)}; "
+                        f"unexpected actual: {sorted(actual_drvs - set(expected_drvs))})"
+                    )
+                still_invalid = sorted(set(expected_drvs) - valid_paths(expected_drvs))
+                if still_invalid:
+                    raise RuntimeError(
+                        f"Private derivations remain invalid in /nix/store after instantiation: {still_invalid}"
+                    )
+            return expected_drvs
+
+        pairs = []
+        for entry in group.get("entries", []):
+            if entry.get("name") and entry.get("drv"):
+                pairs.append((entry["name"], entry["drv"]))
+            prep = entry.get("prepares")
+            if prep and prep.get("name") and prep.get("drv"):
+                pairs.append((prep["name"], prep["drv"]))
+        return instantiate_job_pairs(
+            project_dir=effective_project_dir,
+            flake_ref=flake_ref,
+            scope=scope,
+            pairs=pairs,
+            overrides=overrides,
+        )
+
+    pairs = [
+        (item["name"], item["drv"])
+        for item in (manifest.get("exportTargets") or [])
+        if item.get("name") and item.get("drv")
+    ]
+    return instantiate_job_pairs(
+        project_dir=effective_project_dir,
+        flake_ref=flake_ref,
+        scope=scope,
+        pairs=pairs,
+        overrides=overrides,
+    )
 
 
 def kvm_available():

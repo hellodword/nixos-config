@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT / "infra/ci"))
 import evaluate as eval_mod
 import update as update_mod
 
-NIX_CI = [sys.executable, str(ROOT / "infra/ci")]
+NIX_CI = [sys.executable, "-B", str(ROOT / "infra/ci")]
 INFRA_CI_NIX = str(ROOT / "infra/nix/ci.nix")
 
 
@@ -1065,11 +1065,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             drv_a = "/nix/store/11111111111111111111111111111111-pkg-a.drv"
             drv_vm = "/nix/store/22222222222222222222222222222222-vm-alpha.drv"
             transfer_dir = work / "transfer"
-            (transfer_dir / "delta").mkdir(parents=True)
-            (transfer_dir / "delta/delta-manifest.json").write_text(
-                json.dumps({"paths": [], "prerequisitePaths": [], "sha256": None}),
-                encoding="utf-8",
-            )
+            transfer_dir.mkdir(parents=True)
             (transfer_dir / "infra-rev").write_text("deadbeef" * 5 + "\n", encoding="utf-8")
             shutil.copytree(prep_state, transfer_dir / "update")
             manifest = {

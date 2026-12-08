@@ -14,9 +14,9 @@ import time
 import uuid
 
 try:
-    from .report import load_manifest, read_records, record, utc_now, verify_results
+    from .report import has_manifest, load_manifest, read_records, record, utc_now, verify_results
 except ImportError:
-    from report import load_manifest, read_records, record, utc_now, verify_results
+    from report import has_manifest, load_manifest, read_records, record, utc_now, verify_results
 
 
 # Nix internal-json activity types (src/libutil/include/nix/util/logging.hh).
@@ -192,7 +192,7 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
 
     # If a non-VM group already ran (e.g. `run-groups --mode non-vm`) and bypassed a `prepares` driver
     # because `--dry-run` saw an untrusted/corrupted narinfo that `--max-jobs 0` just rejected,
-    # realize those uncached drivers now so `export-delta` and Stage 2 have them ready.
+    # realize those uncached drivers now so Stage 1 publishes their redistributable inputs.
     if uncached_groups:
         existing_events = read_records(state / "timings.jsonl")
         executed_non_vm_phases = {
@@ -570,23 +570,101 @@ def link_job_outputs(state, manifest=None):
         *(g for g in manifest.get("groups", []) if g.get("name") == "private"),
         *(g for g in manifest.get("groups", []) if g.get("name") != "private"),
     ]
+    all_entries = [
+        *(entry for group in ordered_groups for entry in group.get("entries", [])),
+        *(manifest.get("exportTargets") or []),
+    ]
     candidates = [
         entry["outputs"][0]
-        for group in ordered_groups
-        for entry in group.get("entries", [])
+        for entry in all_entries
         if entry.get("name") and "/" not in entry["name"] and entry.get("outputs")
     ]
     realized = valid_paths(sorted(set(candidates)))
-    for group in ordered_groups:
-        for entry in group.get("entries", []):
-            name = entry.get("name")
-            outputs = entry.get("outputs") or []
-            if not name or "/" in name or not outputs or outputs[0] not in realized:
-                continue
-            link_path = jobs_dir / name
-            temp_link = jobs_dir / f".{name}.{uuid.uuid4().hex}.tmp"
-            temp_link.symlink_to(outputs[0])
-            temp_link.replace(link_path)
+    for entry in all_entries:
+        name = entry.get("name")
+        outputs = entry.get("outputs") or []
+        if not name or "/" in name or not outputs or outputs[0] not in realized:
+            continue
+        link_path = jobs_dir / name
+        temp_link = jobs_dir / f".{name}.{uuid.uuid4().hex}.tmp"
+        temp_link.symlink_to(outputs[0])
+        temp_link.replace(link_path)
+
+
+def prepare_exports(*, state, project_dir=None, override_inputs=None):
+    """Substitute cached exportJobs directly and instantiate/build only uncached export targets."""
+    try:
+        from .evaluate import flake_ref_for, instantiate_job_pairs, normalize_override_inputs
+    except ImportError:
+        from evaluate import flake_ref_for, instantiate_job_pairs, normalize_override_inputs
+
+    state = Path(state).resolve()
+    if not has_manifest(state):
+        raise RuntimeError(f"CI manifest not found in {state}")
+    manifest = load_manifest(state)
+    export_targets = list(manifest.get("exportTargets") or [])
+    if not export_targets:
+        link_job_outputs(state, manifest)
+        return []
+
+    all_outputs = sorted({
+        out
+        for item in export_targets
+        for out in (item.get("outputs") or [])
+    })
+    already_valid = valid_paths(all_outputs)
+    pending_outputs = sorted(set(all_outputs) - already_valid)
+    if pending_outputs:
+        available, _ = probe_available_outputs(pending_outputs)
+        substitutable = sorted(set(pending_outputs) & available)
+        if substitutable:
+            subprocess.run(
+                ["nix", "build", "--no-link", "--max-jobs", "0", "--keep-going", *substitutable],
+                capture_output=True,
+                text=True,
+            )
+
+    now_valid = valid_paths(all_outputs)
+    missing_targets = [
+        item
+        for item in export_targets
+        if not (set(item.get("outputs") or []) <= now_valid)
+    ]
+    if missing_targets:
+        raw_project_dir = project_dir if project_dir is not None else manifest.get("projectDir")
+        if not raw_project_dir:
+            raise RuntimeError(f"Project directory missing from arguments and {state / 'manifest.json'}")
+        effective_project_dir = Path(raw_project_dir).resolve()
+        overrides = normalize_override_inputs(
+            override_inputs if override_inputs else manifest.get("overrideInputs")
+        )
+        flake_ref = flake_ref_for(effective_project_dir)
+        scope = manifest.get("scope")
+        if not scope:
+            raise RuntimeError(f"Scope missing from {state / 'manifest.json'}")
+        instantiate_job_pairs(
+            project_dir=effective_project_dir,
+            flake_ref=flake_ref,
+            scope=scope,
+            pairs=[(item["name"], item["drv"]) for item in missing_targets],
+            overrides=overrides,
+        )
+        subprocess.run(
+            [
+                "nix",
+                "build",
+                "--no-link",
+                "--print-build-logs",
+                *(item["drv"] + "^*" for item in missing_targets),
+            ],
+            check=True,
+        )
+
+    still_missing = sorted(set(all_outputs) - valid_paths(all_outputs))
+    if still_missing:
+        raise RuntimeError(f"Failed to realize exportJobs outputs: {still_missing}")
+    link_job_outputs(state, manifest)
+    return all_outputs
 
 
 def run_all_groups(

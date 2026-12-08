@@ -211,9 +211,6 @@ GITCONFIG
       exit 1
     fi
     cp "$transfer_dir/manifest.json" "$state/manifest.json"
-    if [[ -d "$transfer_dir/delta" ]]; then
-      mv "$transfer_dir/delta" "$state/delta"
-    fi
     if [[ "$stage" == "finalize" ]]; then
       if [[ -f "$transfer_dir/timings.jsonl" ]]; then
         cp "$transfer_dir/timings.jsonl" "$state/timings.jsonl"
@@ -589,7 +586,7 @@ BASH
 }
 
 cmd_start_runtime() {
-  local read_only=false skip_initialize=false do_import_delta=false
+  local read_only=false skip_initialize=false do_prepare_exports=false
   while (($# > 0)); do
     case "$1" in
       --read-only)
@@ -600,8 +597,8 @@ cmd_start_runtime() {
         skip_initialize=true
         shift
         ;;
-      --import-delta)
-        do_import_delta=true
+      --prepare-exports)
+        do_prepare_exports=true
         shift
         ;;
       *)
@@ -617,12 +614,13 @@ cmd_start_runtime() {
     cmd_evaluate_manifest
   fi
   cmd_setup_cache "$read_only" "$skip_initialize"
-  if [[ "$do_import_delta" == true ]]; then
-    cmd_import_delta
+  if [[ "$do_prepare_exports" == true ]]; then
+    cmd_prepare_exports
   fi
 }
 
 start_publisher_if_enabled() {
+  local group_name="${1:-}"
   local signing_key cache_mode
   signing_key="$(effective_signing_key)"
   cache_mode="$(jq -r '.cache.mode // "none"' "$NIX_CI_STATE/manifest.json")"
@@ -643,13 +641,22 @@ start_publisher_if_enabled() {
       --env ORANC_PASSWORD \
       --env ORANC_SIGNING_KEY \
       -- sleep infinity >/dev/null
-  docker exec "$NIX_CI_PUBLISHER" bash -euo pipefail -c \
-    'export PATH="$(cat /ci/tools)/bin" PYTHONNOUSERSITE=1; nix-ci cache start --state /ci'
+  docker exec -i \
+    --env GROUP_NAME="$group_name" \
+    "$NIX_CI_PUBLISHER" bash -euo pipefail >/dev/null <<'BASH'
+export PATH="$(cat /ci/tools)/bin"
+export PYTHONNOUSERSITE=1
+extra_args=()
+if [[ -n "${GROUP_NAME:-}" ]]; then
+  extra_args+=(--group "$GROUP_NAME")
+fi
+nix-ci cache start --state /ci "${extra_args[@]}"
+BASH
   printf 'true'
 }
 
 cmd_run_stage1() {
-  local publish_flag vm_groups has_vms need_exports host_uid host_gid
+  local publish_flag vm_groups has_vms
   publish_flag="$(start_publisher_if_enabled)"
 
   docker exec -i \
@@ -676,32 +683,6 @@ BASH
 
   vm_groups="$(jq -c '.uncachedGroups' "$NIX_CI_STATE/vm-plan.json")"
   has_vms="$(jq -r 'if (.uncachedGroups | length) > 0 then "true" else "false" end' "$NIX_CI_STATE/vm-plan.json")"
-  need_exports="${NEED_EXPORTS:-false}"
-
-  if [[ "$has_vms" == true || "$need_exports" == true ]]; then
-    host_uid="$(id -u)"
-    host_gid="$(id -g)"
-    python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase export-delta -- \
-      docker exec -i \
-        --env NEED_EXPORTS="$need_exports" \
-        --env HOST_UID="$host_uid" \
-        --env HOST_GID="$host_gid" \
-        "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-export PATH="$(cat /ci/tools)/bin"
-export PYTHONNOUSERSITE=1
-delta_args=(--state /ci --dest /ci/delta)
-while IFS= read -r group_name; do
-  if [[ -n "$group_name" ]]; then
-    delta_args+=(--include-group "$group_name")
-  fi
-done < <(jq -r '.uncachedGroups[]' /ci/vm-plan.json)
-if [[ "$NEED_EXPORTS" == true ]]; then
-  delta_args+=(--include-exports)
-fi
-nix-ci cache export-delta "${delta_args[@]}"
-chown -R "$HOST_UID:$HOST_GID" /ci/delta
-BASH
-  fi
 
   rm -rf -- "$NIX_CI_STATE/transfer"
   mkdir -p "$NIX_CI_STATE/transfer"
@@ -716,9 +697,6 @@ BASH
   if [[ -d "$NIX_CI_STATE/update" ]]; then
     cp -R "$NIX_CI_STATE/update" "$NIX_CI_STATE/transfer/update"
   fi
-  if [[ -d "$NIX_CI_STATE/delta" ]]; then
-    mv "$NIX_CI_STATE/delta" "$NIX_CI_STATE/transfer/delta"
-  fi
 
   {
     printf 'has-vms=%s\n' "$has_vms"
@@ -726,24 +704,29 @@ BASH
   } >> "$GITHUB_OUTPUT"
 }
 
-cmd_import_delta() {
-  if [[ ! -f "$NIX_CI_STATE/delta/delta-manifest.json" ]]; then
-    printf 'Expected delta-manifest.json not found under %s/delta\n' "$NIX_CI_STATE" >&2
-    exit 1
-  fi
-  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase import-delta -- \
+cmd_prepare_exports() {
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase prepare-exports -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
-nix-ci cache import-delta --state /ci --src /ci/delta
+nix-ci prepare-exports --state /ci --project-dir /workspace
 BASH
-  rm -rf -- "$NIX_CI_STATE/delta"
 }
 
 cmd_run_vm_group() {
   : "${GROUP_NAME:?GROUP_NAME is required for run-vm-group}"
   local publish_flag
-  publish_flag="$(start_publisher_if_enabled)"
+
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase "instantiate-${GROUP_NAME}" -- \
+    docker exec -i \
+      --env GROUP_NAME="$GROUP_NAME" \
+      "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
+export PATH="$(cat /ci/tools)/bin"
+export PYTHONNOUSERSITE=1
+nix-ci instantiate --state /ci --project-dir /workspace --group "$GROUP_NAME"
+BASH
+
+  publish_flag="$(start_publisher_if_enabled "$GROUP_NAME")"
 
   docker exec -i \
     --env GROUP_NAME="$GROUP_NAME" \
