@@ -31,8 +31,8 @@ jobs:
       artifact-prefix: diagnostics-update-remote
       pre-check: |
         nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
-        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs-remote
-        python3 -sE -m tests.integration.updates
+        python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs-remote
+        python3 -sEB -m tests.integration.updates
     secrets:
       signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
@@ -49,9 +49,9 @@ jobs:
       artifact-prefix: diagnostics-update-laptop-addons
       pre-check: |
         nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
-        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
-        python3 -sE -m tests.integration.updates
-        python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs
+        python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs
+        python3 -sEB -m tests.integration.updates
+        python3 -sEB -m tests.integration.rule_sets --nixpkgs-input nixpkgs
     secrets:
       signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}
 
@@ -68,8 +68,8 @@ jobs:
       artifact-prefix: diagnostics-update-laptop-base
       pre-check: |
         nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
-        python3 -sE -m tests.integration.cache --nixpkgs-input nixpkgs
-        python3 -sE -m tests.integration.updates
-        python3 -sE -m tests.integration.rule_sets --nixpkgs-input nixpkgs
+        python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs
+        python3 -sEB -m tests.integration.updates
+        python3 -sEB -m tests.integration.rule_sets --nixpkgs-input nixpkgs
     secrets:
       signing-key: ${{ secrets.NIX_CACHE_SIGNING_KEY }}

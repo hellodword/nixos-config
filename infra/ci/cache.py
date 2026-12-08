@@ -518,6 +518,7 @@ def start_publisher(
     hook.write_text(
         f"#!{sys.executable}\n"
         "import sys\n"
+        "sys.dont_write_bytecode = True\n"
         "from pathlib import Path\n"
         f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
         "from cache import enqueue\n"
@@ -529,7 +530,7 @@ def start_publisher(
     (directory / "stop").unlink(missing_ok=True)
     with (state / "publisher.log").open("w") as log:
         process = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve().parent), "cache", "serve", "--state", str(state)],
+            [sys.executable, "-IB", str(Path(__file__).resolve().parent), "cache", "serve", "--state", str(state)],
             stdin=subprocess.DEVNULL,
             stdout=log,
             stderr=subprocess.STDOUT,

@@ -420,7 +420,7 @@ cmd_prepare_host() {
     -- sleep infinity
 
   container_pid="$(docker inspect --format '{{.State.Pid}}' "$NIX_CI_CONTAINER")"
-  env -u RUNNER_TRACKING_ID setsid python3 -I "$NIX_CI_INFRA_DIR/ci" report monitor \
+  env -u RUNNER_TRACKING_ID setsid python3 -IB "$NIX_CI_INFRA_DIR/ci" report monitor \
     --state "$NIX_CI_STATE" \
     --container-pid "$container_pid" \
     > "$NIX_CI_STATE/monitor.log" 2>&1 < /dev/null &
@@ -434,7 +434,7 @@ cmd_prepare_host() {
 }
 
 cmd_bootstrap_oranc() {
-  python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase oranc -- \
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase oranc -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 expected_oranc="$(cat /ci/oranc-root)"
 if compgen -G '/oranc-cache/*.narinfo' > /dev/null; then
@@ -482,7 +482,7 @@ cmd_start_tools_and_proxy() {
     printf 'machine 127.0.0.2\nlogin %s\npassword %s\n' \
       "$ORANC_USERNAME" "$ORANC_PASSWORD" > "$NIX_CI_STATE/oranc.netrc"
   )
-  python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase tools -- \
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase tools -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 tools_root="$(nix build --no-update-lock-file --no-link --print-out-paths "${NIX_CI_FLAKE_REF}#lib.ci.tools.${NIX_CI_SYSTEM}.ci-tools")"
 printf '%s\n' "$tools_root" > /ci/tools
@@ -681,7 +681,7 @@ BASH
   if [[ "$has_vms" == true || "$need_exports" == true ]]; then
     host_uid="$(id -u)"
     host_gid="$(id -g)"
-    python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase export-delta -- \
+    python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase export-delta -- \
       docker exec -i \
         --env NEED_EXPORTS="$need_exports" \
         --env HOST_UID="$host_uid" \
@@ -731,7 +731,7 @@ cmd_import_delta() {
     printf 'Expected delta-manifest.json not found under %s/delta\n' "$NIX_CI_STATE" >&2
     exit 1
   fi
-  python3 -I "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase import-delta -- \
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase import-delta -- \
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
@@ -792,11 +792,11 @@ cmd_finalize_report() {
       fi
       timing_files+=("$timing_file")
     done
-    python3 -I "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" merge-timings --from "${timing_files[@]}"
+    python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" merge-timings --from "${timing_files[@]}"
   fi
 
-  python3 -I "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" verify
-  python3 -I "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" summary | tee -a "$GITHUB_STEP_SUMMARY"
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" verify
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" summary | tee -a "$GITHUB_STEP_SUMMARY"
 }
 
 cmd_exec_hook() {
@@ -821,7 +821,7 @@ cmd_exec_hook() {
 }
 
 cmd_merge_candidate() {
-  python3 -I "$NIX_CI_INFRA_DIR/ci" update \
+  python3 -IB "$NIX_CI_INFRA_DIR/ci" update \
     --state "$NIX_CI_STATE/update" \
     --project-dir "$NIX_CI_PROJECT_DIR" \
     merge
@@ -893,7 +893,7 @@ cmd_teardown() {
     done
   fi
   if [[ -n "${NIX_CI_CONTAINER:-}" ]] && container_pid="$(docker inspect --format '{{.State.Pid}}' "$NIX_CI_CONTAINER" 2>/dev/null)"; then
-    python3 -I "$NIX_CI_INFRA_DIR/ci" report sample --state "$state" --container-pid "$container_pid" || true
+    python3 -IB "$NIX_CI_INFRA_DIR/ci" report sample --state "$state" --container-pid "$container_pid" || true
     docker inspect --format '{{json .State}}' "$NIX_CI_CONTAINER" || true
   fi
   if [[ -f "$state/started" ]]; then
@@ -903,7 +903,7 @@ cmd_teardown() {
       2>&1 | tee "$state/oom-userspace.log" > /dev/null || true
   fi
   if [[ "$render_mode" == "always" || ( "$render_mode" == "on-failure" && "$job_status" != "success" ) ]]; then
-    python3 -I "$NIX_CI_INFRA_DIR/ci" report summary --state "$state" | tee -a "$GITHUB_STEP_SUMMARY" || true
+    python3 -IB "$NIX_CI_INFRA_DIR/ci" report summary --state "$state" | tee -a "$GITHUB_STEP_SUMMARY" || true
   fi
   if [[ -f "$state/swap" ]]; then
     if swapon --show=NAME --noheadings 2>/dev/null | grep -Fxq "$state/swap"; then

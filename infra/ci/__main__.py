@@ -5,6 +5,8 @@ import argparse
 from pathlib import Path
 import sys
 
+sys.dont_write_bytecode = True
+
 # Allow execution both as `python3 -m infra.ci` and `python3 /path/to/infra/ci`.
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parent))

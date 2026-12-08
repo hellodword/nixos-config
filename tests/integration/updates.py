@@ -368,6 +368,37 @@ class UpdateContractAndCandidates(unittest.TestCase):
         )
         with tempfile.TemporaryDirectory() as untracked_tmp:
             untracked_dir = Path(untracked_tmp).resolve()
+
+            # Built nix-ci store output must remain bit-for-bit immutable even on a writable store (root CAP_DAC_OVERRIDE).
+            nix_ci_bin = shutil.which("nix-ci")
+            if nix_ci_bin is None:
+                ci_tools_out = subprocess.check_output(
+                    ["nix", "build", "--no-link", "--print-out-paths", str(ROOT / "infra") + "#ci-tools"],
+                    cwd=ROOT,
+                    text=True,
+                ).strip()
+                nix_ci_store = (Path(ci_tools_out) / "bin/nix-ci").resolve().parent.parent
+            else:
+                nix_ci_store = Path(nix_ci_bin).resolve().parent.parent
+            writable_nix_ci = untracked_dir / "writable-nix-ci"
+            shutil.copytree(nix_ci_store, writable_nix_ci, symlinks=True)
+            for entry in (writable_nix_ci, *writable_nix_ci.rglob("*")):
+                if not entry.is_symlink():
+                    entry.chmod(entry.stat().st_mode | stat.S_IWUSR)
+            hash_before = subprocess.check_output(["nix", "hash", "path", str(writable_nix_ci)], text=True).strip()
+            subprocess.run([str(writable_nix_ci / "bin/nix-ci"), "--help"], check=True, stdout=subprocess.DEVNULL)
+            subprocess.run(
+                [
+                    sys.executable,
+                    "-I",
+                    "-c",
+                    f"import sys; sys.path.insert(0, {str(writable_nix_ci / 'libexec/infra/ci')!r}); import cache, evaluate",
+                ],
+                check=True,
+            )
+            hash_after = subprocess.check_output(["nix", "hash", "path", str(writable_nix_ci)], text=True).strip()
+            self.assertEqual(hash_after, hash_before)
+
             (untracked_dir / "flake.nix").write_text("{ outputs = _: {}; }\n", encoding="utf-8")
             self.assertEqual(eval_mod.flake_ref_for(untracked_dir), f"path:{untracked_dir}")
 
