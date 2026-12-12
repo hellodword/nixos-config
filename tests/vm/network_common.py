@@ -411,8 +411,8 @@ class NetworkHarness:
             assert value > 0, phase
             return min(10, value)
 
-        # Queue the request before the peer changes phase. The target still
-        # requires silence until the client dispatches the command.
+        # Keep the receiver closed until the guest dispatches the command
+        # or the driver restores the virtual cable.
         if resume is not None:
             self.pending_window.write_text(phase)
         for node, _, unit in reversed(senders):
@@ -420,10 +420,13 @@ class NetworkHarness:
                 f"systemctl is-active {unit} && printf %s {phase} > /run/continuous/phase.pending && "
                 "mv /run/continuous/phase.pending /run/continuous/phase"
             )
-            if resume is not None and node is self.client:
+            if resume is not None and not callable(resume) and node is self.client:
                 node.succeed(f"{switch} && {self.publish_window} && exec {resume}")
             else:
                 node.succeed(switch, timeout=budget())
+        if callable(resume):
+            resume()
+            self.pending_window.replace(self.window)
         while True:
             states = {}
             for node, origin, unit in senders:
@@ -439,12 +442,12 @@ class NetworkHarness:
                 break
             assert time.monotonic() < deadline, (phase, states)
             time.sleep(0.1)
-        if checkpoint_mode in ("healthy", "ipv4"):
+        if checkpoint_mode in ("healthy", "ipv4", "before-link-loss"):
             expected_flows = {
                 (origin, *flow)
                 for _, origin, _ in senders
                 for flow in self.continuous_probes
-                if checkpoint_mode == "healthy" or flow[1] == "4"
+                if checkpoint_mode != "ipv4" or flow[1] == "4"
             }
             while True:
                 self.sync_observations(budget())
@@ -573,10 +576,14 @@ class NetworkHarness:
 
     def disconnect(self, command):
         self.pending_window.write_text("closed")
-        self.client.succeed(f"{command} && {self.publish_window}")
+        if callable(command):
+            command()
+            self.pending_window.replace(self.window)
+        else:
+            self.client.succeed(f"{command} && {self.publish_window}")
         return self.arrival_count()
 
-    def reconnect(self, command, offline, *, before=0, resumable=(), ipv4_only=False):
+    def verify_blocked(self, offline):
         status = self.client.succeed("network-lockdown status")
         assert status.strip().endswith("Block traffic when the VPN is disconnected: on"), status
         rules = json.loads(self.client.succeed("nft -j list table inet mullvad"))
@@ -588,6 +595,10 @@ class NetworkHarness:
         self.target.succeed("test \"$(cat /tmp/shared/traffic-window)\" = closed")
         resume = self.arrival_count()
         assert resume == offline, f"Target received {resume - offline} continuous probes while offline"
+        return resume
+
+    def reconnect(self, command, offline, *, before=0, resumable=(), ipv4_only=False):
+        resume = self.verify_blocked(offline)
         self.traffic_phases[-1]["outage"] = {
             "before": before, "offline": offline, "resume": resume, "resumable": resumable,
         }

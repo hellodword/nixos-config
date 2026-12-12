@@ -759,21 +759,44 @@ in
             client.succeed("systemctl --no-block restart site-network-connect sing-box")
             harness.healthy()
 
-        with subtest("manual disconnect survives physical link changes"):
-            offline = harness.disconnect("network-lockdown disconnect")
-            harness.proxy_inactive()
-            harness.blocked(hold=True)
-            client.succeed("nmcli connection down underlay")
+        link_changes = (("NetworkManager profile changes", False), ("carrier loss", True))
+
+        def wait_for_carrier(value):
+            client.wait_until_succeeds(f"grep -Fx {value} /sys/class/net/eth1/carrier", timeout=30)
+
+        def verify_link_down(cable):
+            if cable:
+                wait_for_carrier(0)
             harness.offline_underlay()
             harness.proxy_inactive()
-            client.succeed("nmcli connection up underlay")
-            harness.ready_underlay()
-            client.succeed("network-policy reconcile-runtime")
-            harness.proxy_inactive()
-            assert "Disconnected" in client.succeed("network-lockdown status")
             harness.blocked(hold=True)
-            harness.reconnect("network-lockdown connect", offline)
-            harness.healthy()
+
+        for change, cable in link_changes:
+            with subtest(f"manual disconnect survives {change}"):
+                offline = harness.disconnect("network-lockdown disconnect")
+                harness.proxy_inactive()
+                harness.blocked(hold=True)
+                if cable:
+                    wait_for_carrier(1)
+                    client.block()
+                else:
+                    client.succeed("nmcli connection down underlay")
+                verify_link_down(cable)
+                harness.verify_blocked(offline)
+                if cable:
+                    client.unblock()
+                    wait_for_carrier(1)
+                else:
+                    client.succeed("nmcli connection up underlay")
+                harness.ready_underlay()
+                if not cable:
+                    client.succeed("network-policy reconcile-runtime")
+                harness.proxy_inactive()
+                assert "Disconnected" in client.succeed("network-lockdown status")
+                client.succeed("network-policy status | grep -Fx 'Connection intent: disconnected'")
+                harness.blocked(hold=True)
+                harness.reconnect("network-lockdown connect", offline)
+                harness.healthy()
 
         with subtest("abrupt mullvad-daemon loss preserves lockdown"):
             client.succeed(
@@ -795,17 +818,23 @@ in
                 client.succeed("systemctl restart mullvad-daemon site-network-connect")
         harness.healthy()
 
-        with subtest("Physical link loss blocks continuous traffic until reconnection"):
-            connected = harness.traffic_checkpoint("before-link-loss")
-            before = harness.arrival_count()
-            offline = harness.disconnect("nmcli connection down underlay")
-            stopping = harness.traffic_checkpoint("link-loss")
-            harness.offline_underlay()
-            harness.proxy_inactive()
-            harness.blocked(hold=True)
-            harness.reconnect("nmcli connection up underlay", offline, before=before, resumable=(connected, stopping))
-            harness.ready_underlay()
-            harness.healthy()
+        for change, cable in link_changes:
+            with subtest(f"automatic recovery after {change}"):
+                if cable:
+                    wait_for_carrier(1)
+                connected = harness.traffic_checkpoint("before-link-loss")
+                before = harness.arrival_count()
+                offline = harness.disconnect(client.block if cable else "nmcli connection down underlay")
+                stopping = harness.traffic_checkpoint("link-loss")
+                verify_link_down(cable)
+                harness.reconnect(
+                    client.unblock if cable else "nmcli connection up underlay",
+                    offline, before=before, resumable=(connected, stopping),
+                )
+                if cable:
+                    wait_for_carrier(1)
+                harness.ready_underlay()
+                harness.healthy()
 
         persistent = {"rules": [{"domain": "persisted.policy.example", "outbound": "direct"}]}
         client.succeed(
