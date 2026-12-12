@@ -50,7 +50,10 @@ in
           "clock#cn"
           "tray"
         ];
-        "ext/workspaces".on-click = "activate";
+        "ext/workspaces" = {
+          on-click = "activate";
+          disable-scroll = true;
+        };
         "wlr/taskbar" = {
           active-only = true;
           all-outputs = false;

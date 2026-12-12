@@ -211,6 +211,50 @@ in
         pixels = subprocess.check_output(["magick", str(raw), "-crop", f"{width}x1+0+3", "-depth", "8", "RGB:-"], timeout=10)
         return width, height, pixels
 
+    def exercise_workspace_move(machine, primary):
+        def expect_workspaces(left):
+            expected = {primary: [left, True], "HEADLESS-1": [1, False]}
+            query = '[.[] | select(.visible) | {key: .output, value: [.num, .focused]}] | from_entries == ' + json.dumps(expected)
+            machine.wait_until_succeeds(
+                machine.session_query("swaymsg -t get_workspaces | jq -e " + shlex.quote(query)), timeout=timedelta(seconds=30),
+            )
+
+        for number in (1, 3, 4):
+            user(
+                machine,
+                f"swaymsg workspace number {number} && systemd-run --user --collect --unit=workspace-test-{number} "
+                f"kitty --title Workspace-{number} sleep infinity",
+            )
+            focused = f'.. | objects | select(.focused? == true and .name == "Workspace-{number}")'
+            machine.wait_until_succeeds(
+                machine.session_query("swaymsg -t get_tree | jq -e " + shlex.quote(focused)), timeout=timedelta(seconds=30),
+            )
+
+        machine.send_key("meta_l-1")
+        machine.send_key("meta_l-ctrl-right")
+        machine.send_key("meta_l-4")
+        expect_workspaces(4)
+
+        # Wait for Waybar to show just one digit button (3) before the active one (4).
+        with tempfile.TemporaryDirectory() as temporary:
+            deadline = time.monotonic() + 10
+            while True:
+                width, _, pixels = bar_pixels(machine, Path(temporary) / "workspaces.ppm")
+                active = [x for x in range(width) if pixels[3 * x : 3 * x + 3] == bytes.fromhex("64727d")]
+                if active and abs(active[0] - len(active)) < len(active) / 2:
+                    break
+                assert time.monotonic() < deadline, "Workspace 4 is not highlighted on the primary display"
+                time.sleep(0.1)
+
+        # QMP absolute pointer coordinates span both logical outputs.
+        rects = [output["rect"] for output in display_layout(machine).values()]
+        width = max(rect["x"] + rect["width"] for rect in rects)
+        height = max(rect["y"] + rect["height"] for rect in rects)
+        machine.click(active[0] // 2, 12, width, height)
+        expect_workspaces(3)
+        machine.send_key("meta_l-4")
+        expect_workspaces(4)
+
     def click_eye(machine, color, expected):
         with tempfile.TemporaryDirectory() as temporary:
             raw = Path(temporary) / "eye.ppm"
@@ -494,8 +538,11 @@ in
             ),
             timeout=30,
         )
+        exercise_workspace_move(machine, primary)
         user(machine, "swaymsg output HEADLESS-1 unplug")
         assert_display_layout(machine, saved_single)
+        user(machine, "swaymsg workspace number 1 && systemctl --user stop 'workspace-test-*.service'")
+        machine.wait_until_fails(process("kitty"), timeout=timedelta(seconds=30))
 
         user(machine, "systemctl --user stop mako.service")
         machine.wait_until_fails(process("mako"), timeout=30)
