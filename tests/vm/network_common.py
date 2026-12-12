@@ -90,46 +90,32 @@ def continuous_records(observations):
             yield row
 
 
-def audit_outage(continuous, phases, recovery, *, before, offline, resume, resumable):
-    # Receiver positions and sender phases are independent. A request can still
-    # carry the phase it read just before the physical link went down.
-    assert before <= offline == resume <= len(continuous), (before, offline, resume)
-    streams = {}
-    continued = set()
-    for index, row in enumerate(continuous):
-        _, _, policy, family, protocol, instance, connection, phase, seq = row["data"].strip().split("/")
-        key = (policy, family, protocol, instance, connection, row.get("stream"), row["peer"], row["peerPort"])
-        if index < offline:
-            if protocol == row["kind"] == "tcp" and row.get("stream") and (index < before or key in streams):
-                streams[key] = int(seq)
-        elif phase in phases:
-            # Each sender waits for a reply before writing its next request.
-            assert row["window"] == recovery and phase in resumable and key in streams, (
-                "unexpected late delivery", row
-            )
-            previous = streams.pop(key)
-            assert int(seq) == previous + 1, ("nonconsecutive TCP continuation", previous, row)
-            continued.add(index)
-    return continued
-
-
 def audit_observations(observations, checkpoints, expected):
     """Match each delivery to its sender lifetime and the receiver's open window."""
     continuous = list(continuous_records(observations))
     active = {}
     registered = {}
     windows = {}
-    ipv4_only = {}
-    continued = set()
-    window = previous_mode = None
+    grants = {}
+    outages = []
+    outages_before_window = {}
+    window = previous_mode = ipv6_grant = None
     for index, entry in enumerate(checkpoints):
         phase, mode = entry["phase"], entry["mode"]
+        if mode == "recovery":
+            assert index and "outage" in checkpoints[index - 1], ("missing outage evidence", entry)
         if mode in ("activate", "recovery"):
             window = phase
+            outages_before_window[window] = len(outages)
         assert isinstance(entry.get("ipv4_only"), bool), ("missing sender permissions", entry)
-        ipv4_only[phase] = entry["ipv4_only"]
         if mode in ("activate", "ipv4"):
-            assert ipv4_only[phase], ("expected IPv4-only phase", entry)
+            assert entry["ipv4_only"], ("expected IPv4-only phase", entry)
+        if entry["ipv4_only"]:
+            ipv6_grant = None
+        elif ipv6_grant is None:
+            assert mode == "ipv6-on", ("missing IPv6 enable request", entry)
+            ipv6_grant = phase
+        grants[phase] = ipv6_grant
         windows[phase] = None if mode == "blocked" else window
         for origin, states in entry["senders"].items():
             instances = {state["instance"] for state in states}
@@ -141,24 +127,59 @@ def audit_observations(observations, checkpoints, expected):
             active[origin] = instance
             registered[phase, instance] = origin
         if "outage" in entry:
+            outage = entry["outage"]
             recovery = checkpoints[index + 1]
             assert recovery["mode"] == "recovery", recovery
-            continued.update(audit_outage(continuous, windows, recovery["phase"], **entry["outage"]))
+            assert 0 <= outage["before"] <= outage["offline"] == outage["resume"] <= len(continuous), outage
+            assert not outages or outages[-1]["resume"] <= outage["offline"], outage
+            assert all(windows[p] == window for p in outage["resumable"]), outage
+            outages.append(dict(outage, source=window, recovery=recovery["phase"]))
         previous_mode = mode
 
     flows, connections = Counter(), Counter()
+    streams, pending = {}, {}
+    completed = 0
+    recovery_window = None
     for index, row in enumerate(continuous):
-        _, _, policy, family, protocol, instance, connection, phase, _seq = row["data"].strip().split("/")
+        # Observations are ordered by the receiver. Consecutive outages may
+        # have no deliveries between them.
+        while completed < len(outages) and index == outages[completed]["resume"]:
+            outage = outages[completed]
+            if not outage["resumable"] or outage["source"] != recovery_window:
+                pending.clear()
+            if outage["resumable"]:
+                for key, (seen_in, first, last) in streams.items():
+                    if seen_in == outage["source"] and first < outage["before"]:
+                        pending[key] = (outage["resumable"], last + 1)
+            streams.clear()
+            recovery_window = outage["recovery"]
+            completed += 1
+
+        _, _, policy, family, protocol, instance, connection, phase, seq = row["data"].strip().split("/")
         assert (phase, instance) in registered, ("unregistered sender or phase", row)
-        assert index in continued or windows[phase] == row["window"], ("delivery outside sender window", row)
+        assert outages_before_window.get(row["window"]) == completed, ("unexpected receiver window", row)
         if family == "6":
-            assert not ipv4_only[phase] and not row["ipv4_only"], (
+            assert grants[phase] is not None and not row["ipv4_only"], (
                 "IPv6 application traffic restricted at send or delivery",
-                {"sender_ipv4_only": ipv4_only[phase], "receiver_ipv4_only": row["ipv4_only"]}, row,
+                {"sender_ipv4_only": grants[phase] is None, "receiver_ipv4_only": row["ipv4_only"]}, row,
             )
+            assert row.get("ipv6_grant") == grants[phase], ("missing or revoked IPv6 grant", grants[phase], row)
         flow = (registered[phase, instance], policy, family, protocol)
         assert row["kind"] == protocol and flow in expected, ("unexpected continuous flow", row)
         assert row["peer"] == expected[flow], ("unexpected egress source", row)
+        grant = grants[phase] if family == "6" else None
+        key = (*flow, instance, connection, row.get("stream"), row["peer"], row["peerPort"], grant)
+        if windows[phase] != row["window"]:
+            # A sender waits for a reply before writing its next message. A
+            # continuation consumes the outstanding request and cannot renew it.
+            assert row["window"] == recovery_window and key in pending, ("unexpected late delivery", row)
+            permitted, next_seq = pending.pop(key)
+            assert phase in permitted, ("unexpected continuation phase", permitted, row)
+            assert int(seq) == next_seq, ("nonconsecutive TCP continuation", next_seq, row)
+        elif protocol == "tcp" and row.get("stream"):
+            pending.pop(key, None)
+            first = streams[key][1] if key in streams else index
+            streams[key] = (row["window"], first, int(seq))
         flows[flow] += 1
         connections[(*flow, instance, connection)] += 1
     for flow in expected:
@@ -210,7 +231,7 @@ class NetworkHarness:
         self.window = Path(target.shared_dir) / "traffic-window"
         self.pending_window = self.window.with_suffix(".pending")
         self.window_id = None
-        self.ipv4_only = True
+        self.ipv6_grant = None
 
     def guests(self):
         if self.peer is not None:
@@ -260,7 +281,7 @@ class NetworkHarness:
         self.upstream.wait_for_open_port(24001)
 
     def boot_client(self):
-        self.ipv4_only = True
+        self.ipv6_grant = None
         self.window_id = None
         self.pending_window.write_text("closed")
         self.pending_window.replace(self.window)
@@ -410,7 +431,6 @@ class NetworkHarness:
     def set_ipv6(self, mode, *, expect_failure=False):
         assert mode in ("underlay", "off", "on")
         command = f"network-ipv6 {mode}"
-        self.ipv4_only = mode != "on"
         if mode == "on":
             self.traffic_checkpoint("ipv6-on", resume=command)
         elif expect_failure:
@@ -446,9 +466,15 @@ class NetworkHarness:
         # Changing address families keeps IPv4 traffic in the same window.
         if checkpoint_mode in ("activate", "recovery"):
             self.window_id = phase
+        if restrict is not None:
+            self.ipv6_grant = None
+        elif checkpoint_mode == "ipv6-on" and self.ipv6_grant is None:
+            self.ipv6_grant = phase
         if resume is not None or restrict is not None:
             assert self.window_id is not None, phase
-            self.pending_window.write_text(json.dumps({"window": self.window_id, "ipv4_only": self.ipv4_only}))
+            self.pending_window.write_text(json.dumps({
+                "window": self.window_id, "ipv4_only": self.ipv6_grant is None, "ipv6_grant": self.ipv6_grant,
+            }))
         # Close IPv6 at command completion. Opening it uses the request boundary
         # below because the network can recover while the command is running.
         if restrict is not None:
@@ -504,7 +530,7 @@ class NetworkHarness:
             observed = self.obs_by_phase.get(phase)
             assert not observed, (phase, observed)
         budget()
-        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states, "ipv4_only": self.ipv4_only,
+        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states, "ipv4_only": self.ipv6_grant is None,
                  "observation_seconds": time.monotonic() - started}
         if command_started is not None:
             entry["command_seconds"] = started - command_started

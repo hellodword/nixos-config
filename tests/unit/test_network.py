@@ -105,65 +105,90 @@ class TrafficAudit(unittest.TestCase):
 
     def test_link_recovery_manual_disconnect_and_reboot(self):
         checkpoints = []
+        phase_ids = count()
         local, peer = "local-first", "exit-peer"
         sources = {"4": "192.168.1.10", "6": "2001:db8:10::10"}
         expected = {(origin, "direct", family, kind): sources[family]
                     for origin in ("local", "exit") for family in sources for kind in ("tcp", "udp")}
 
-        def checkpoint(mode, *, instance=local, ipv4_only=False, **details):
-            phase = f"{len(checkpoints)}-{mode}"
+        def checkpoint(mode, *, instance=local, ipv4_only=False, history=checkpoints, **details):
+            phase = f"{next(phase_ids)}-{mode}"
             senders = {
                 origin: [{"instance": sender, "flow": f"direct/{family}/{kind}", "phase": phase}
                          for family in sources for kind in ("tcp", "udp")]
                 for origin, sender in (("local", instance), ("exit", peer))
             }
-            checkpoints.append({"phase": phase, "mode": mode, "senders": senders, "ipv4_only": ipv4_only, **details})
+            history.append({"phase": phase, "mode": mode, "senders": senders, "ipv4_only": ipv4_only, **details})
             return phase
-
-        def received(phase, window, seq, kind="tcp", sender=local, connection=1, family="4", ipv4_only=False):
-            return {"kind": kind, "window": window, "ipv4_only": ipv4_only, "peer": sources[family], "peerPort": 8241,
-                    "stream": f"{sender}-{family}-{connection}" if kind == "tcp" else None,
-                    "data": f"/continuous/direct/{family}/{kind}/{sender}/{connection}/{phase}/{seq}\n"}
 
         checkpoint("blocked", ipv4_only=True)
         start = checkpoint("activate", ipv4_only=True)
-        rows = [received(start, start, 1, ipv4_only=True)]
-        checkpoint("ipv6-on")
+        first_grant = checkpoint("ipv6-on")
+
+        def received(phase, window, seq, kind="tcp", sender=local, connection=1, family="4",
+                     ipv4_only=False, grant=first_grant):
+            return {"kind": kind, "window": window, "ipv4_only": ipv4_only, "peer": sources[family], "peerPort": 8241,
+                    "ipv6_grant": None if ipv4_only else grant,
+                    "stream": f"{sender}-{family}-{connection}" if kind == "tcp" else None,
+                    "data": f"/continuous/direct/{family}/{kind}/{sender}/{connection}/{phase}/{seq}\n"}
+
+        rows = [received(start, start, 2371, ipv4_only=True)]
         online = checkpoint("before-link-loss")
         rows.extend(received(online, start, seq, kind, sender, family=family)
-                    for seq in range(2, 13) for kind in ("tcp", "udp") for sender in (local, peer)
+                    for seq in range(2372, 2383) for kind in ("tcp", "udp") for sender in (local, peer)
                     for family in sources)
-        loss = len(rows)
+        first_loss = len(rows)
         stopping = checkpoint("link-loss")
-        blocked = checkpoint("blocked", outage=dict(before=loss, offline=loss, resume=loss,
+        blocked = checkpoint("blocked", outage=dict(before=first_loss, offline=first_loss, resume=first_loss,
                                                      resumable=(online, stopping)))
+        first_recovery = checkpoint("recovery")
+        rows.append(received(online, first_recovery, 2383, family="6"))
+        rows.append(received(first_recovery, first_recovery, 2384, sender=peer, connection=2))
+        # The IPv4 request is still outstanding when the link drops again.
+        between = len(checkpoints)
+        next_online = checkpoint("before-link-loss")
+        loss = len(rows)
+        next_stopping = checkpoint("link-loss")
+        checkpoint("blocked", outage=dict(before=loss, offline=loss, resume=loss,
+                                          resumable=(next_online, next_stopping)))
         recovery = checkpoint("recovery")
-        pending = received(online, recovery, 13)
-        rows += [pending, received(recovery, recovery, 14, connection=2)]
+        after_recovery = len(checkpoints)
+        pending = received(online, recovery, 2383)
+        rows += [pending, received(recovery, recovery, 2384, connection=2)]
+        rows.append(received(next_online, recovery, 2385, sender=peer, connection=2))
         # IPv4 can cross an address-family boundary within an open window.
         restricted = len(rows)
         failed = checkpoint("ipv6-off-failed", ipv4_only=True)
-        rows.append(received(recovery, recovery, 15, connection=2, ipv4_only=True))
+        rows.append(received(recovery, recovery, 2385, connection=2, ipv4_only=True))
         off = checkpoint("ipv6-off", ipv4_only=True)
-        rows.append(received(off, recovery, 16, connection=3, ipv4_only=True))
+        rows.append(received(off, recovery, 2386, connection=3, ipv4_only=True))
         dual = checkpoint("ipv6-on")
-        rows.append(received(dual, recovery, 14, family="6", connection=2))
+        rows.append(received(dual, recovery, 2385, family="6", connection=2, grant=dual))
+        rows.append(received(online, recovery, 2383, sender=peer, grant=dual))
         checkpoint("ipv6-underlay", ipv4_only=True)
         manual = len(rows)
         disconnected = checkpoint("blocked", ipv4_only=True,
                                   outage=dict(before=0, offline=manual, resume=manual, resumable=()))
         connect = checkpoint("recovery", ipv4_only=True)
-        rows.append(received(connect, connect, 17, connection=4, ipv4_only=True))
+        rows.append(received(connect, connect, 2387, connection=4, ipv4_only=True))
         underlay = checkpoint("ipv4", ipv4_only=True)
-        rows.append(received(underlay, connect, 18, connection=4, ipv4_only=True))
+        rows.append(received(underlay, connect, 2388, connection=4, ipv4_only=True))
         transition = checkpoint("transition", ipv4_only=True)
-        rows.append(received(transition, connect, 19, connection=4, ipv4_only=True))
+        rows.append(received(transition, connect, 2389, connection=4, ipv4_only=True))
         checkpoint("ipv6-on")
         checkpoint("power-transition")
         checkpoint("blocked", instance="local-next", ipv4_only=True)
         restart = checkpoint("activate", instance="local-next", ipv4_only=True)
         rows.append(received(restart, restart, 1, sender="local-next", ipv4_only=True))
         audit_observations(rows, checkpoints, expected)
+
+        interrupted = checkpoints[:between]
+        checkpoint("blocked", history=interrupted, outage=dict(before=0, offline=loss, resume=loss, resumable=()))
+        checkpoint("recovery", history=interrupted)
+        with self.subTest(case="manual disconnect between link losses"), self.assertRaisesRegex(
+            AssertionError, "unexpected late delivery"
+        ):
+            audit_observations(rows[:loss + 1], interrupted + checkpoints[between:after_recovery], expected)
 
         # Substitute one delivery at a time, preserving all receiver positions.
         def replay(position, replacement):
@@ -174,18 +199,22 @@ class TrafficAudit(unittest.TestCase):
         for case, position, replacement in (
             ("during outage", loss, pending | {"window": "closed"}),
             ("wrong exit", loss + 1, rows[loss + 1] | {"peer": "192.168.1.20"}),
-            ("new sender", loss, received(online, recovery, 13, sender="local-next")),
-            ("new socket", loss, received(online, recovery, 13, connection=2) | {"stream": pending["stream"]}),
+            ("new sender", loss, received(online, recovery, 2383, sender="local-next")),
+            ("new socket", loss, received(online, recovery, 2383, connection=2) | {"stream": pending["stream"]}),
             ("new receiver stream", loss, pending | {"stream": "another"}),
-            ("repeated sequence", loss, received(online, recovery, 12)),
-            ("missing request", loss, received(online, recovery, 14)),
-            ("second continuation", loss + 1, received(stopping, recovery, 14)),
-            ("UDP", loss, received(stopping, recovery, 13, "udp")),
-            ("stable block", loss, received(blocked, recovery, 13)),
-            ("manual disconnect", manual, received(off, connect, 17, connection=3, ipv4_only=True)),
-            ("exit node", manual, received(disconnected, connect, 13, sender=peer, ipv4_only=True)),
-            ("boot UDP", manual, received("boot", connect, 13, "udp", ipv4_only=True)),
-            ("stale sender after reboot", -1, received(restart, restart, 20, ipv4_only=True)),
+            ("repeated sequence", loss, received(online, recovery, 2382)),
+            ("missing request", loss, received(online, recovery, 2384)),
+            ("duplicate delivery", loss + 1, pending),
+            ("second continuation", loss + 1, received(stopping, recovery, 2384)),
+            ("stale receiver window", loss + 1, received(first_recovery, first_recovery, 2384, connection=2)),
+            ("wrong outage", loss, received(next_online, recovery, 2383)),
+            ("continuation without new traffic", loss, received(next_online, recovery, 2384, family="6")),
+            ("UDP", loss, received(stopping, recovery, 2383, "udp")),
+            ("stable block", loss, received(blocked, recovery, 2383)),
+            ("manual disconnect", manual, received(off, connect, 2387, connection=3, ipv4_only=True)),
+            ("exit node", manual, received(disconnected, connect, 2386, sender=peer, connection=2, ipv4_only=True)),
+            ("boot UDP", manual, received("boot", connect, 2383, "udp", ipv4_only=True)),
+            ("stale sender after reboot", -1, received(restart, restart, 2390, ipv4_only=True)),
             ("lost HTTP reply", manual, {"data": f"GET /blocked/local/{disconnected}/compose/1 HTTP/1.1\r\n"}),
         ):
             with self.subTest(case=case), self.assertRaises(AssertionError):
@@ -193,18 +222,22 @@ class TrafficAudit(unittest.TestCase):
 
         for case, position, replacement in (
             ("boot", 0, received(start, start, 1, family="6", ipv4_only=True)),
-            ("late after restriction", restricted, received(recovery, recovery, 13, family="6", ipv4_only=True)),
-            ("failed activation", restricted + 1, received(failed, recovery, 13, family="6", ipv4_only=True)),
-            ("late after enabling", restricted + 2, received(off, recovery, 13, family="6", connection=2)),
-            ("exit reconnect", manual, received(connect, connect, 13, "udp", peer, family="6", ipv4_only=True)),
-            ("underlay", manual + 1, received(underlay, connect, 15, family="6", connection=3, ipv4_only=True)),
+            ("late after restriction", restricted, received(recovery, recovery, 2384, family="6", ipv4_only=True)),
+            ("failed activation", restricted + 1, received(failed, recovery, 2384, family="6", ipv4_only=True)),
+            ("late after enabling", restricted + 2, received(off, recovery, 2384, family="6", connection=2, grant=dual)),
+            ("exit reconnect", manual, received(connect, connect, 2383, "udp", peer, family="6", ipv4_only=True)),
+            ("underlay", manual + 1, received(underlay, connect, 2386, family="6", connection=3, ipv4_only=True)),
             ("restricted transition", manual + 2,
-             received(transition, connect, 15, family="6", connection=3, ipv4_only=True)),
+             received(transition, connect, 2386, family="6", connection=3, ipv4_only=True)),
             ("reboot", -1, received(restart, restart, 1, sender="local-next", family="6", ipv4_only=True)),
         ):
             with self.subTest(case=case), self.assertRaisesRegex(AssertionError, "IPv6 application traffic"):
                 replay(position, replacement)
 
+        with self.assertRaisesRegex(AssertionError, "revoked IPv6 grant"):
+            replay(restricted + 3, received(online, recovery, 2383, sender=peer, family="6", grant=dual))
+        with self.assertRaisesRegex(AssertionError, "missing or revoked IPv6 grant"):
+            replay(first_loss, {k: v for k, v in rows[first_loss].items() if k != "ipv6_grant"})
         with self.assertRaisesRegex(AssertionError, "receiver permissions"):
             replay(0, {k: v for k, v in rows[0].items() if k != "ipv4_only"})
         with self.assertRaisesRegex(AssertionError, "sender permissions"):

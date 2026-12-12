@@ -31,6 +31,7 @@ def record(kind, peer, data, **details):
                     state = json.loads(marker)
                     details["window"] = state["window"]
                     details["ipv4_only"] = state["ipv4_only"]
+                    details["ipv6_grant"] = state["ipv6_grant"]
             except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the delivery visible to the audit even if its timing is unknown.
                 details["window"] = None
