@@ -270,6 +270,24 @@ in
         emoji-mode = "copy";
       };
     };
+    services.mako = {
+      enable = true;
+      package = null;
+      settings = {
+        font = "${sans} 11";
+        background-color = c.surface;
+        text-color = c.text;
+        border-color = c.accent;
+        border-size = 2;
+        border-radius = 8;
+        default-timeout = 8000;
+        "urgency=critical" = {
+          background-color = c.urgent;
+          text-color = c.background;
+          default-timeout = 0;
+        };
+      };
+    };
     xdg.configFile = {
       "sway/config" = lib.mkIf cfg.sway.enable { source = swayConfig; };
       "autostart/org.fcitx.Fcitx5.desktop".text = ''
@@ -280,8 +298,8 @@ in
         OnlyShowIn=sway;
         NoDisplay=true
       '';
-      "mako/config".text =
-        "font=${sans} 11\nbackground-color=${c.surface}\ntext-color=${c.text}\nborder-color=${c.accent}\nborder-size=2\nborder-radius=8\ndefault-timeout=8000\n[urgency=critical]\nbackground-color=${c.urgent}\ntext-color=${c.background}\ndefault-timeout=0\n";
+      # The Sway session service tracks the config path and owns mako restarts.
+      "mako/config".onChange = lib.mkForce "";
     };
     xdg.dataFile = {
       "fcitx5/themes" = {

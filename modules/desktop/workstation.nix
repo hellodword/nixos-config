@@ -137,9 +137,7 @@ in
       disableWhileTyping = true;
     };
     services.upower.enable = true;
-    security.polkit.enable = true;
     security.rtkit.enable = true;
-    security.pam.services.swaylock = lib.mkIf cfg.sway.enable { };
     services.pipewire = {
       enable = true;
       pulse.enable = true;
@@ -151,9 +149,7 @@ in
     };
     security.pam.services.login.kwallet.enable = true;
     security.pam.services.kde.kwallet.enable = true;
-    services.dbus.packages = [ pkgs.kdePackages.kwallet ];
     systemd.packages = [
-      pkgs.kdePackages.kwallet
       pkgs.kdePackages.kwallet-pam
       # KDE installs its user unit under share. NixOS imports units from lib.
       (pkgs.linkFarm "kwallet-pam-user-units" {
@@ -208,18 +204,8 @@ in
       };
     };
     xdg.portal = {
-      enable = true;
-      wlr.enable = cfg.sway.enable;
-      extraPortals = [
-        pkgs.xdg-desktop-portal-gtk
-        pkgs.kdePackages.kwallet
-      ];
-      config.sway = {
-        default = [ "gtk" ];
-        "org.freedesktop.impl.portal.ScreenCast" = [ "wlr" ];
-        "org.freedesktop.impl.portal.Screenshot" = [ "wlr" ];
-        "org.freedesktop.impl.portal.Secret" = [ "kwallet" ];
-      };
+      extraPortals = [ pkgs.kdePackages.kwallet ];
+      config.sway."org.freedesktop.impl.portal.Secret" = "kwallet";
     };
     environment.etc = {
       "gtk-2.0/gtkrc".text = lib.concatStringsSep "\n" (
@@ -257,20 +243,18 @@ in
         partOf = [ "graphical-session.target" ];
         after = [ "graphical-session.target" ];
         unitConfig.Requisite = "graphical-session.target";
+        enableDefaultPath = false;
+        environment.PATH = lib.makeBinPath [
+          pkgs.glib
+          pkgs.libnotify
+          pkgs.systemd
+        ];
         serviceConfig = {
           Type = "oneshot";
           TimeoutStopSec = "5s";
-          ExecStart = pkgs.writeShellScript "desktop-health" ''
-            export PATH=${
-              lib.makeBinPath [
-                pkgs.glib
-                pkgs.libnotify
-                pkgs.systemd
-              ]
-            }
-            exec ${pkgs.python3}/bin/python3 ${../../scripts/desktop/health.py} \
-              ${lib.optionalString (config.site.backup.enable or false) "--check-backup"}
-          '';
+          ExecStart =
+            "${pkgs.python3}/bin/python3 ${../../scripts/desktop/health.py}"
+            + lib.optionalString (config.site.backup.enable or false) " --check-backup";
         };
       };
       sway-session-watch = lib.mkIf cfg.sway.enable {
@@ -309,7 +293,6 @@ in
         OnUnitInactiveSec = "1m";
       };
     };
-    programs.dconf.enable = true;
     environment.etc."xdg/kdeglobals".text = ''
       [General]
       font=${builtins.head config.fonts.fontconfig.defaultFonts.sansSerif},10,-1,5,50,0,0,0,0,0
@@ -321,8 +304,6 @@ in
         pavucontrol
         libnotify
         wl-clipboard
-        brightnessctl
-        kdePackages.kwallet
         kdePackages.kwallet-pam
         kdePackages.kwalletmanager
         kdePackages.breeze
