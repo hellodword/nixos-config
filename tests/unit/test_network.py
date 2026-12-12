@@ -16,7 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.support import load_script
-from tests.vm.network_common import audit_observations
+from tests.vm.network_common import NetworkHarness, audit_observations
 
 renderer = load_script("network/render.py")
 runtime = load_script("network/runtime_policy.py")
@@ -42,6 +42,67 @@ def fifo_timeout():
 
 
 class TrafficAudit(unittest.TestCase):
+    def test_checkpoint_observes_all_flows_after_command_completion(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        probes = root / "probes.json"
+        probes.write_text(json.dumps([
+            dict(policy="direct", family="4", protocol=kind, peer="192.168.1.10")
+            for kind in ("tcp", "udp")
+        ]))
+        clock = self.enterContext(mock.patch("tests.vm.network_common.time"))
+        command_seconds = 46
+        now = 0
+
+        def advance(seconds):
+            nonlocal now
+            now += seconds
+            self.assertLess(now, 120, "checkpoint exceeded the simulated scenario")
+
+        clock.monotonic.side_effect = lambda: now
+        clock.sleep.side_effect = advance
+        failure = RuntimeError("network configuration failed")
+
+        def run(*, last_ready=0, error=None):
+            nonlocal now
+            now = 0
+
+            def command(_command, *, timeout=None):
+                if harness.pending_window.exists():
+                    harness.pending_window.replace(harness.window)
+                    advance(command_seconds)
+                    if error is not None:
+                        raise error
+
+            def sender(tcp_ready, udp_ready):
+                def status(_command, *, timeout):
+                    phase = harness.window.read_text()
+                    return 0, "\n".join(
+                        json.dumps(dict(flow=f"direct/4/{kind}", phase=phase,
+                                        attempts=2 if now >= command_seconds + ready else 1))
+                        for kind, ready in (("tcp", tcp_ready), ("udp", udp_ready))
+                    )
+                return status
+
+            client = SimpleNamespace(out_dir=root, succeed=command, execute=sender(0, 1))
+            peer = SimpleNamespace(succeed=mock.Mock(), execute=sender(2, last_ready))
+            harness = NetworkHarness(client=client, peer=peer, target=SimpleNamespace(shared_dir=root),
+                                     upstream=None, runtime=None, ca_cert=None, continuous_probes=probes)
+            harness.exit_continuous = True
+            harness.traffic_checkpoint("recovery", resume="network-lockdown connect")
+
+        with self.subTest("slow command and staggered readiness"):
+            run(last_ready=4)
+            self.assertGreaterEqual(now, command_seconds + 4)
+        with self.subTest("stalled exit UDP"):
+            with self.assertRaises(TimeoutError):
+                run(last_ready=float("inf"))
+            self.assertAlmostEqual(now, command_seconds + 45)
+        with self.subTest("command failure"):
+            with self.assertRaises(RuntimeError) as raised:
+                run(error=failure)
+            self.assertIs(raised.exception, failure)
+            self.assertEqual(now, command_seconds)
+
     def test_link_recovery_manual_disconnect_and_reboot(self):
         checkpoints = []
         local, peer = "local-first", "exit-peer"

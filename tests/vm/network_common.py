@@ -404,11 +404,15 @@ class NetworkHarness:
             self.exit_continuous = True
         senders = self.continuous_senders()
         expected_labels = sorted("/".join(flow) for flow in self.continuous_probes)
-        deadline = time.monotonic() + 45
+        started = time.monotonic()
+        command_started = None
+        states = {}
+        observed = None
 
         def budget():
-            value = deadline - time.monotonic()
-            assert value > 0, phase
+            value = started + 45 - time.monotonic()
+            if value <= 0:
+                raise TimeoutError(f"{phase} timed out with senders={states!r}, received={observed!r}")
             return min(10, value)
 
         # Keep the receiver closed until the guest dispatches the command
@@ -421,14 +425,19 @@ class NetworkHarness:
                 "mv /run/continuous/phase.pending /run/continuous/phase"
             )
             if resume is not None and not callable(resume) and node is self.client:
+                command_started = time.monotonic()
                 node.succeed(f"{switch} && {self.publish_window} && exec {resume}")
             else:
                 node.succeed(switch, timeout=budget())
         if callable(resume):
+            command_started = time.monotonic()
             resume()
             self.pending_window.replace(self.window)
+        # A synchronous network operation has its own execution limit. All
+        # senders and receiver checks then share one observation interval.
+        if command_started is not None:
+            started = time.monotonic()
         while True:
-            states = {}
             for node, origin, unit in senders:
                 node.succeed(f"systemctl is-active {unit}", timeout=budget())
                 code, text = node.execute("cat /run/continuous/*.json", timeout=budget())
@@ -440,8 +449,7 @@ class NetworkHarness:
             )
             if ready:
                 break
-            assert time.monotonic() < deadline, (phase, states)
-            time.sleep(0.1)
+            time.sleep(min(0.1, budget()))
         if checkpoint_mode in ("healthy", "ipv4", "before-link-loss"):
             expected_flows = {
                 (origin, *flow)
@@ -454,13 +462,16 @@ class NetworkHarness:
                 observed = self.obs_by_phase.get(phase, Counter())
                 if all(observed[flow] >= 2 for flow in expected_flows):
                     break
-                assert time.monotonic() < deadline, (phase, observed)
-                time.sleep(0.1)
+                time.sleep(min(0.1, budget()))
         if checkpoint_mode == "blocked":
             self.sync_observations(budget())
             observed = self.obs_by_phase.get(phase)
             assert not observed, (phase, observed)
-        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states}
+        budget()
+        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states,
+                 "observation_seconds": time.monotonic() - started}
+        if command_started is not None:
+            entry["command_seconds"] = started - command_started
         if ipv4_only:
             entry["ipv4_only"] = True
         self.traffic_phases.append(entry)
