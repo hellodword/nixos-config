@@ -13,33 +13,62 @@ import threading
 import time
 import uuid
 
-from .dns_fixture import Resolver, encrypted_server
 from .network_fixture import TCPServer, TCPServer6, UDPServer, dns_server, serve
 
-def record(kind, peer, data, **details):
-    with Path("/run/observations.jsonl").open("a") as handle:
+OBSERVATIONS = Path("/run/observations.jsonl")
+TRAFFIC_WINDOW = Path("/tmp/shared/traffic-window")
+
+
+@contextlib.contextmanager
+def observation_log():
+    with OBSERVATIONS.open("a") as handle:
         # The final snapshot takes a shared lock on this same file. Each
         # writer opens its own descriptor, so this also serializes threads.
         fcntl.flock(handle, fcntl.LOCK_EX)
-        if data.startswith(b"/continuous/"):
-            marker = None
+        yield handle
+
+
+def append_record(handle, kind, peer, data, **details):
+    if data.startswith(b"/continuous/"):
+        marker = None
+        try:
+            marker = TRAFFIC_WINDOW.read_text()
+            if marker == "closed":
+                details["window"] = marker
+            else:
+                state = json.loads(marker)
+                details["window"] = state["window"]
+                details["ipv4_only"] = state["ipv4_only"]
+                details["ipv6_grant"] = state["ipv6_grant"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            # Keep the delivery visible to the audit even if its timing is unknown.
+            details["window"] = None
+            details["marker"] = marker
+            details["windowError"] = str(error)
+    handle.write(json.dumps({"kind": kind, "peer": str(ipaddress.ip_address(peer[0])), "peerPort": peer[1],
+                             "data": data.decode(errors="replace"), "time": time.monotonic(), **details}) + "\n")
+    handle.flush()
+
+
+def record(kind, peer, data, **details):
+    with observation_log() as handle:
+        append_record(handle, kind, peer, data, **details)
+
+
+class UDPObserver(socketserver.UDPServer):
+    allow_reuse_address = True
+
+    def get_request(self):
+        # The selector reported readiness. Serialize receipt with checkpoints
+        # and release the log before the handler sends its reply.
+        with observation_log() as handle:
+            data, peer = self.socket.recvfrom(self.max_packet_size, socket.MSG_DONTWAIT)
             try:
-                marker = Path("/tmp/shared/traffic-window").read_text()
-                if marker == "closed":
-                    details["window"] = marker
-                else:
-                    state = json.loads(marker)
-                    details["window"] = state["window"]
-                    details["ipv4_only"] = state["ipv4_only"]
-                    details["ipv6_grant"] = state["ipv6_grant"]
-            except (OSError, ValueError, KeyError, TypeError) as error:
-                # Keep the delivery visible to the audit even if its timing is unknown.
-                details["window"] = None
-                details["marker"] = marker
-                details["windowError"] = str(error)
-        handle.write(json.dumps({"kind": kind, "peer": str(ipaddress.ip_address(peer[0])), "peerPort": peer[1],
-                                 "data": data.decode(errors="replace"), "time": time.monotonic(), **details}) + "\n")
-        handle.flush()
+                append_record(handle, "udp", peer, data, received=time.monotonic())
+            except OSError as error:
+                # socketserver treats OSError from get_request as a missed read.
+                raise RuntimeError("cannot record received UDP datagram") from error
+        return (data, self.socket), peer
 
 
 def continuous(host, policy, protocol, instance, state, initial_phase):
@@ -131,6 +160,8 @@ def main():
         raise RuntimeError("continuous traffic worker exited unexpectedly")
     with contextlib.ExitStack() as stack:
         if args.mode == "dns":
+            from .dns_fixture import Resolver, encrypted_server
+
             # Hysteria server's own resolver, reachable only inside the fixture.
             stack.enter_context(dns_server("198.51.100.30", "2001:db8:2::30", "127.0.0.1", 15353))
             stack.enter_context(dns_server("192.168.1.20", "2001:db8:10::20", "0.0.0.0", 53))
@@ -159,7 +190,8 @@ def main():
             class UDP(socketserver.BaseRequestHandler):
                 def handle(self):
                     data, sock = self.request
-                    record("udp", self.client_address, data)
+                    if args.mode == "host":
+                        record("udp", self.client_address, data)
                     sock.sendto(self.client_address[0].encode(), self.client_address)
             class PersistentTCP(socketserver.StreamRequestHandler):
                 def handle(self):
@@ -171,7 +203,9 @@ def main():
                             self.wfile.write(self.client_address[0].encode() + b"\n")
                     except OSError:
                         pass
-            class UDP6(UDPServer):
+            udp_server = UDPObserver if args.mode == "target" else UDPServer
+
+            class UDP6(udp_server):
                 address_family = socket.AF_INET6
 
                 def server_bind(self):
@@ -183,7 +217,7 @@ def main():
             )
             for host in hosts:
                 stack.enter_context(serve((TCPServer6 if ":" in host else TCPServer)((host, 18080), HTTP)))
-                stack.enter_context(serve((UDP6 if ":" in host else UDPServer)((host, 18081), UDP)))
+                stack.enter_context(serve((UDP6 if ":" in host else udp_server)((host, 18081), UDP)))
                 stack.enter_context(serve((TCPServer6 if ":" in host else TCPServer)((host, 18082), PersistentTCP)))
                 if args.cert:
                     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

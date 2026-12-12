@@ -9,14 +9,17 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from tests.fixtures import vm_network_fixture as fixture
 from tests.support import load_script
-from tests.vm.network_common import NetworkHarness, audit_observations
+from tests.vm.network_common import NetworkHarness, audit_observations, continuous_records
 
 renderer = load_script("network/render.py")
 runtime = load_script("network/runtime_policy.py")
@@ -42,6 +45,58 @@ def fifo_timeout():
 
 
 class TrafficAudit(unittest.TestCase):
+    def test_udp_delivery_at_the_disconnect_boundary(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        log, window = root / "observations.jsonl", root / "traffic-window"
+        self.enterContext(mock.patch.multiple(fixture, OBSERVATIONS=log, TRAFFIC_WINDOW=window))
+        handling, release = threading.Event(), threading.Event()
+
+        def delayed_reply(request, peer, _server):
+            data, sock = request
+            handling.set()
+            if release.wait(timeout=5):
+                sock.sendto(data, peer)
+
+        observer = fixture.UDPObserver(("127.0.0.1", 0), delayed_reply)
+        self.enterContext(fixture.serve(observer))
+        self.addCleanup(release.set)
+        client = self.enterContext(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+        client.settimeout(5)
+        client.connect(observer.server_address)
+        packets = [f"/continuous/direct/4/udp/local-first/1/online/{i}\n".encode() for i in range(1, 5)]
+        packets.append(b"/continuous/direct/4/udp/local-first/1/recovery/5\n")
+        window.write_text(json.dumps(dict(window="online", ipv4_only=False, ipv6_grant="dual")))
+        client.send(packets[0])
+        self.assertTrue(handling.wait(timeout=5))
+
+        # The disconnect checkpoint can read the delivery while the reply is pending.
+        window.write_text("closed")
+        with log.open() as handle:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            snapshot = [json.loads(line) for line in handle]
+        release.set()
+        self.assertEqual(client.recv(512), packets[0])
+        reopened = json.dumps(dict(window="recovery", ipv4_only=True, ipv6_grant=None))
+        for packet, marker in zip(packets[1:], ("closed", "{", None, reopened), strict=True):
+            if marker is None:
+                window.unlink()
+            else:
+                window.write_text(marker)
+            client.send(packet)
+            self.assertEqual(client.recv(512), packet)
+
+        rows = [json.loads(line) for line in log.read_text().splitlines()]
+        self.assertEqual(snapshot, rows[:1])
+        self.assertEqual([row["data"].encode() for row in rows], packets)
+        self.assertEqual([row["window"] for row in rows], ["online", "closed", None, None, "recovery"])
+        self.assertEqual([(row["ipv4_only"], row["ipv6_grant"]) for row in (rows[0], rows[-1])],
+                         [(False, "dual"), (True, None)])
+        self.assertTrue(all(row["received"] <= row["time"] for row in rows))
+        self.assertTrue(all((row["peer"], row["peerPort"]) == client.getsockname() for row in rows))
+        for row in rows[1:-1]:
+            with self.subTest(row=row), self.assertRaises(AssertionError):
+                list(continuous_records([row]))
+
     def test_checkpoint_observes_all_flows_after_command_completion(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         probes = root / "probes.json"
@@ -110,12 +165,14 @@ class TrafficAudit(unittest.TestCase):
         sources = {"4": "192.168.1.10", "6": "2001:db8:10::10"}
         expected = {(origin, "direct", family, kind): sources[family]
                     for origin in ("local", "exit") for family in sources for kind in ("tcp", "udp")}
+        expected["local", "proxy", "4", "udp"] = "192.168.1.20"
+        expected["local", "proxy", "6", "udp"] = "2001:db8:10::20"
 
         def checkpoint(mode, *, instance=local, ipv4_only=False, history=checkpoints, **details):
             phase = f"{next(phase_ids)}-{mode}"
             senders = {
-                origin: [{"instance": sender, "flow": f"direct/{family}/{kind}", "phase": phase}
-                         for family in sources for kind in ("tcp", "udp")]
+                origin: [{"instance": sender, "flow": f"{policy}/{family}/{kind}", "phase": phase}
+                         for owner, policy, family, kind in expected if owner == origin]
                 for origin, sender in (("local", instance), ("exit", peer))
             }
             history.append({"phase": phase, "mode": mode, "senders": senders, "ipv4_only": ipv4_only, **details})
@@ -126,11 +183,12 @@ class TrafficAudit(unittest.TestCase):
         first_grant = checkpoint("ipv6-on")
 
         def received(phase, window, seq, kind="tcp", sender=local, connection=1, family="4",
-                     ipv4_only=False, grant=first_grant):
-            return {"kind": kind, "window": window, "ipv4_only": ipv4_only, "peer": sources[family], "peerPort": 8241,
+                     ipv4_only=False, grant=first_grant, policy="direct"):
+            address = expected[sender.split("-")[0], policy, family, kind]
+            return {"kind": kind, "window": window, "ipv4_only": ipv4_only, "peer": address, "peerPort": 8241,
                     "ipv6_grant": None if ipv4_only else grant,
                     "stream": f"{sender}-{family}-{connection}" if kind == "tcp" else None,
-                    "data": f"/continuous/direct/{family}/{kind}/{sender}/{connection}/{phase}/{seq}\n"}
+                    "data": f"/continuous/{policy}/{family}/{kind}/{sender}/{connection}/{phase}/{seq}\n"}
 
         rows = [received(start, start, 2371, ipv4_only=True)]
         online = checkpoint("before-link-loss")
@@ -143,14 +201,22 @@ class TrafficAudit(unittest.TestCase):
                                                      resumable=(online, stopping)))
         first_recovery = checkpoint("recovery")
         rows.append(received(online, first_recovery, 2383, family="6"))
+        for family, seq in (("4", 4375), ("6", 4397)):
+            rows.extend(received(first_recovery, first_recovery, i, "udp", family=family, policy="proxy")
+                        for i in range(seq - 11, seq))
         rows.append(received(first_recovery, first_recovery, 2384, sender=peer, connection=2))
         # The IPv4 request is still outstanding when the link drops again.
         between = len(checkpoints)
-        next_online = checkpoint("before-link-loss")
+        eth1 = dict(ifindex=3, carrier=0, carrier_changes=7, tx_packets=12000, tx_bytes=5000000)
+        next_online = checkpoint("before-link-loss", eth1=eth1)
+        unplug = len(rows)
+        next_stopping = checkpoint("carrier-loss")
+        # Both proxy datagrams were already in flight when eth1 lost carrier.
+        rows.append(received(next_online, first_recovery, 4375, "udp", policy="proxy"))
+        rows.append(received(next_online, first_recovery, 4397, "udp", family="6", policy="proxy"))
         loss = len(rows)
-        next_stopping = checkpoint("link-loss")
-        checkpoint("blocked", outage=dict(before=loss, offline=loss, resume=loss,
-                                          resumable=(next_online, next_stopping)))
+        cable_blocked = checkpoint("blocked", outage=dict(before=unplug, offline=unplug, resume=loss,
+                                   resumable=(next_online, next_stopping), eth1=eth1.copy()))
         recovery = checkpoint("recovery")
         after_recovery = len(checkpoints)
         pending = received(online, recovery, 2383)
@@ -183,12 +249,56 @@ class TrafficAudit(unittest.TestCase):
         audit_observations(rows, checkpoints, expected)
 
         interrupted = checkpoints[:between]
-        checkpoint("blocked", history=interrupted, outage=dict(before=0, offline=loss, resume=loss, resumable=()))
-        checkpoint("recovery", history=interrupted)
+        checkpoint("blocked", history=interrupted, outage=dict(before=0, offline=unplug, resume=unplug, resumable=()))
+        reopened = checkpoint("recovery", history=interrupted)
+        in_flight = [row | {"window": reopened} for row in rows[unplug:loss]]
         with self.subTest(case="manual disconnect between link losses"), self.assertRaisesRegex(
             AssertionError, "unexpected late delivery"
         ):
-            audit_observations(rows[:loss + 1], interrupted + checkpoints[between:after_recovery], expected)
+            audit_observations(rows[:unplug] + in_flight + [pending],
+                               interrupted + checkpoints[between:after_recovery], expected)
+
+        # NetworkManager confirmed disconnection before the last UDP delivery.
+        early_disconnect = copy.deepcopy(checkpoints)
+        outage = next(entry["outage"] for entry in early_disconnect if entry["phase"] == blocked)
+        outage.update(before=first_loss - 1, offline=first_loss - 1)
+        with self.assertRaises(AssertionError) as error:
+            audit_observations(rows, early_disconnect, expected)
+        self.assertEqual(error.exception.args, (outage,))
+
+        for field in ("tx_packets", "tx_bytes", "carrier_changes", "carrier", "ifindex"):
+            altered = copy.deepcopy(checkpoints)
+            altered[after_recovery - 2]["outage"]["eth1"][field] += 1
+            with self.subTest(field=field), self.assertRaisesRegex(AssertionError, "eth1 changed"):
+                audit_observations(rows, altered, expected)
+        for missing in ("initial", "final"):
+            incomplete = copy.deepcopy(checkpoints)
+            sample = incomplete[between] if missing == "initial" else incomplete[after_recovery - 2]["outage"]
+            del sample["eth1"]
+            with self.subTest(missing=missing), self.assertRaisesRegex(AssertionError, "missing carrier evidence"):
+                audit_observations(rows, incomplete, expected)
+
+        # An offline TCP delivery consumes the outstanding request.
+        tcp = rows[:unplug - 1] + [
+            received(first_recovery, first_recovery, 2384, connection=2),
+            received(next_online, first_recovery, 2385, connection=2), rows[unplug + 1],
+        ]
+        audit_observations(tcp, checkpoints[:after_recovery], expected)
+        next_request = received(next_online, first_recovery, 2386, connection=2)
+        # A new connection may have sent its first request before carrier loss.
+        audit_observations(tcp[:-1] + [received(next_online, first_recovery, 2386, connection=3)],
+                           checkpoints[:after_recovery], expected)
+        for case, deliveries in (
+            ("second request before a reply", [tcp[-2], next_request]),
+            ("missing request", [next_request, tcp[-1]]),
+            ("missing stream", [tcp[-2] | {"stream": None}, tcp[-1]]),
+            ("different peer port", [tcp[-2] | {"peerPort": 9123}, tcp[-1]]),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                audit_observations(tcp[:-2] + deliveries, checkpoints[:after_recovery], expected)
+        tcp.append(received(next_online, recovery, 2386, connection=2))
+        with self.assertRaisesRegex(AssertionError, "unexpected late delivery"):
+            audit_observations(tcp, checkpoints[:after_recovery], expected)
 
         # Substitute one delivery at a time, preserving all receiver positions.
         def replay(position, replacement):
@@ -197,6 +307,14 @@ class TrafficAudit(unittest.TestCase):
             audit_observations(altered, checkpoints, expected)
 
         for case, position, replacement in (
+            ("sent after unplug", unplug, received(next_stopping, first_recovery, 4375, "udp", policy="proxy")),
+            ("sent while blocked", unplug, received(cable_blocked, first_recovery, 4375, "udp", policy="proxy")),
+            ("early recovery", unplug, received(recovery, first_recovery, 4375, "udp", policy="proxy")),
+            ("repeated datagram", unplug, received(next_online, first_recovery, 4374, "udp", policy="proxy")),
+            ("old UDP after reconnect", loss, received(next_online, recovery, 4376, "udp", policy="proxy")),
+            ("wrong offline exit", unplug, rows[unplug] | {"peer": "192.168.1.10"}),
+            ("revoked offline IPv6", unplug + 1, rows[unplug + 1] | {"ipv6_grant": "revoked"}),
+            ("manual offline UDP", manual, received(next_online, connect, 4376, "udp", policy="proxy", ipv4_only=True)),
             ("during outage", loss, pending | {"window": "closed"}),
             ("wrong exit", loss + 1, rows[loss + 1] | {"peer": "192.168.1.20"}),
             ("new sender", loss, received(online, recovery, 2383, sender="local-next")),

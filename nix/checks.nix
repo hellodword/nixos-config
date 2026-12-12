@@ -379,6 +379,7 @@ rec {
         ../tests/fixtures/dns_fixture.py
         ../tests/fixtures/dns_stack.py
         ../tests/fixtures/network_fixture.py
+        ../tests/fixtures/vm_network_fixture.py
       ]
       [
         python

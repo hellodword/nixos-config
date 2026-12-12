@@ -823,12 +823,17 @@ in
                     wait_for_carrier(1)
                 connected = harness.traffic_checkpoint("before-link-loss")
                 before = harness.arrival_count()
-                offline = harness.disconnect(client.block if cable else "nmcli connection down underlay")
-                stopping = harness.traffic_checkpoint("link-loss")
+                eth1 = None
+                if cable:
+                    eth1 = harness.unplug()
+                    offline = harness.arrival_count()
+                else:
+                    offline = harness.disconnect("nmcli connection down underlay")
+                stopping = harness.traffic_checkpoint("carrier-loss" if cable else "link-loss")
                 verify_link_down(cable)
                 harness.reconnect(
                     client.unblock if cable else "nmcli connection up underlay",
-                    offline, before=before, resumable=(connected, stopping),
+                    offline, before=before, resumable=(connected, stopping), eth1=eth1,
                 )
                 if cable:
                     wait_for_carrier(1)

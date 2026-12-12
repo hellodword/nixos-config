@@ -90,6 +90,17 @@ def continuous_records(observations):
             yield row
 
 
+ETH1_FIELDS = ("ifindex", "carrier", "carrier_changes", "tx_packets", "tx_bytes")
+
+
+def verify_carrier_loss(start, end):
+    assert all(type(sample.get(k)) is int and sample[k] >= 0
+               for sample in (start, end) for k in ETH1_FIELDS), ("missing eth1 counters", start, end)
+    assert start["ifindex"] > 0 and start["carrier"] == 0 and start == end, (
+        "eth1 changed while unplugged", start, end
+    )
+
+
 def audit_observations(observations, checkpoints, expected):
     """Match each delivery to its sender lifetime and the receiver's open window."""
     continuous = list(continuous_records(observations))
@@ -130,14 +141,25 @@ def audit_observations(observations, checkpoints, expected):
             outage = entry["outage"]
             recovery = checkpoints[index + 1]
             assert recovery["mode"] == "recovery", recovery
-            assert 0 <= outage["before"] <= outage["offline"] == outage["resume"] <= len(continuous), outage
-            assert not outages or outages[-1]["resume"] <= outage["offline"], outage
+            assert 0 <= outage["before"] <= outage["offline"] <= outage["resume"] <= len(continuous), outage
+            if checkpoints[index - 1]["mode"] == "carrier-loss":
+                prior, loss = checkpoints[index - 2:index]
+                assert prior["mode"] == "before-link-loss" and mode == "blocked", outage
+                assert list(outage["resumable"]) == [prior["phase"], loss["phase"]], outage
+                assert "eth1" in prior and "eth1" in outage, ("missing carrier evidence", prior, outage)
+                verify_carrier_loss(prior["eth1"], outage["eth1"])
+            else:
+                assert "eth1" not in outage and outage["offline"] == outage["resume"], outage
+            boundary = outage["before"] if outage["resumable"] else outage["offline"]
+            assert not outages or outages[-1]["resume"] <= boundary, outage
             assert all(windows[p] == window for p in outage["resumable"]), outage
             outages.append(dict(outage, source=window, recovery=recovery["phase"]))
         previous_mode = mode
 
     flows, connections = Counter(), Counter()
     streams, pending = {}, {}
+    last_tcp = {}
+    delivered = set()
     completed = 0
     recovery_window = None
     for index, row in enumerate(continuous):
@@ -168,7 +190,34 @@ def audit_observations(observations, checkpoints, expected):
         assert row["kind"] == protocol and flow in expected, ("unexpected continuous flow", row)
         assert row["peer"] == expected[flow], ("unexpected egress source", row)
         grant = grants[phase] if family == "6" else None
-        key = (*flow, instance, connection, row.get("stream"), row["peer"], row["peerPort"], grant)
+        sender = (*flow, instance, connection)
+        stream = row.get("stream")
+        assert connection and row.get("peerPort"), ("missing connection identity", row)
+        key = (sender, stream, row["peer"], row["peerPort"], grant)
+        message = (flow, instance, int(seq))
+        unplugged = False
+        if completed < len(outages):
+            upcoming = outages[completed]
+            if "eth1" in upcoming and index >= upcoming["before"]:
+                # A packet already on the network can arrive after carrier loss.
+                assert row["window"] == upcoming["source"] and phase == upcoming["resumable"][0], (
+                    "unexpected delivery while unplugged", row
+                )
+                assert message not in delivered, ("repeated delivery while unplugged", row)
+                unplugged = index >= upcoming["offline"]
+        delivered.add(message)
+        if protocol == "tcp":
+            assert stream, ("missing TCP stream", row)
+            if unplugged:
+                # Both endpoints identify a single connection. The sender
+                # needs a reply over eth1 before it can issue another request.
+                for endpoint in (sender, stream):
+                    if endpoint in last_tcp:
+                        prior, position, previous = last_tcp[endpoint]
+                        assert prior == key, ("changed TCP identity", prior, row)
+                        assert position < upcoming["offline"], ("second offline TCP delivery", row)
+                        assert int(seq) == previous + 1, ("nonconsecutive offline TCP delivery", previous, row)
+            last_tcp[sender] = last_tcp[stream] = key, index, int(seq)
         if windows[phase] != row["window"]:
             # A sender waits for a reply before writing its next message. A
             # continuation consumes the outstanding request and cannot renew it.
@@ -176,12 +225,16 @@ def audit_observations(observations, checkpoints, expected):
             permitted, next_seq = pending.pop(key)
             assert phase in permitted, ("unexpected continuation phase", permitted, row)
             assert int(seq) == next_seq, ("nonconsecutive TCP continuation", next_seq, row)
-        elif protocol == "tcp" and row.get("stream"):
+        elif protocol == "tcp":
             pending.pop(key, None)
-            first = streams[key][1] if key in streams else index
-            streams[key] = (row["window"], first, int(seq))
+            if unplugged:
+                # The reply cannot reach the sender to authorize another write.
+                streams.pop(key, None)
+            else:
+                first = streams[key][1] if key in streams else index
+                streams[key] = (row["window"], first, int(seq))
         flows[flow] += 1
-        connections[(*flow, instance, connection)] += 1
+        connections[sender] += 1
     for flow in expected:
         assert flows[flow] >= 10, ("insufficient continuous observations", flow, flows[flow])
         assert any(
@@ -535,10 +588,13 @@ class NetworkHarness:
         if command_started is not None:
             entry["command_seconds"] = started - command_started
         self.traffic_phases.append(entry)
+        self.save_traffic_phases()
+        return phase
+
+    def save_traffic_phases(self):
         (Path(self.client.out_dir) / "traffic-phases.json").write_text(
             json.dumps(self.traffic_phases, indent=2)
         )
-        return phase
 
     def ipv4_only_node_healthy(self, machine):
         for host, source in (("192.0.2.30", "192.168.1.10"), ("198.51.100.30", "192.168.1.20")):
@@ -647,14 +703,24 @@ class NetworkHarness:
     def disconnect(self, command):
         self.window_id = None
         self.pending_window.write_text("closed")
-        if callable(command):
-            command()
-            self.pending_window.replace(self.window)
-        else:
-            self.client.succeed(f"{command} && {self.publish_window}")
+        self.client.succeed(f"{command} && {self.publish_window}")
         return self.arrival_count()
 
-    def verify_blocked(self, offline):
+    def eth1_counters(self, *, wait=False):
+        read = "cat ifindex carrier carrier_changes statistics/tx_packets statistics/tx_bytes"
+        if wait:
+            read = 'until test "$(cat carrier)" = 0; do sleep 0.1; done && ' + read
+        result = self.client.succeed("(cd /sys/class/net/eth1 && " + read + ")", timeout=30)
+        return dict(zip(ETH1_FIELDS, map(int, result.split()), strict=True))
+
+    def unplug(self):
+        self.client.block()
+        sample = self.eth1_counters(wait=True)
+        self.traffic_phases[-1]["eth1"] = sample
+        self.save_traffic_phases()
+        return sample
+
+    def verify_lockdown(self):
         status = self.client.succeed("network-lockdown status")
         assert status.strip().endswith("Block traffic when the VPN is disconnected: on"), status
         rules = json.loads(self.client.succeed("nft -j list table inet mullvad"))
@@ -663,17 +729,34 @@ class NetworkHarness:
             if (chain := item.get("chain", {})).get("type") == "filter" and chain.get("policy") == "drop"
         }
         assert {"output", "forward"} <= drops, drops
+
+    def verify_blocked(self, offline):
+        self.verify_lockdown()
         self.target.succeed("test \"$(cat /tmp/shared/traffic-window)\" = closed")
         resume = self.arrival_count()
         assert resume == offline, f"Target received {resume - offline} continuous probes while offline"
         return resume
 
-    def reconnect(self, command, offline, *, before=0, resumable=()):
-        resume = self.verify_blocked(offline)
-        self.traffic_phases[-1]["outage"] = {
-            "before": before, "offline": offline, "resume": resume, "resumable": resumable,
-        }
-        self.traffic_checkpoint("recovery", resume=command)
+    def reconnect(self, command, offline, *, before=0, resumable=(), eth1=None):
+        outage = {"before": before, "offline": offline, "resumable": resumable}
+        self.traffic_phases[-1]["outage"] = outage
+        if eth1 is None:
+            outage["resume"] = self.verify_blocked(offline)
+            self.traffic_checkpoint("recovery", resume=command)
+            return
+
+        def restore_carrier():
+            outage["resume"] = self.arrival_count()
+            outage["eth1"] = self.eth1_counters()
+            verify_carrier_loss(eth1, outage["eth1"])
+            command()
+
+        try:
+            self.verify_lockdown()
+            self.traffic_checkpoint("recovery", resume=restore_carrier)
+        except Exception:
+            self.save_traffic_phases()
+            raise
 
     def audit_final_observations(self):
         senders = self.continuous_senders()
