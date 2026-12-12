@@ -171,11 +171,41 @@ in
     i18n.inputMethod = {
       enable = true;
       type = "fcitx5";
-      fcitx5.waylandFrontend = true;
-      fcitx5.addons = with pkgs; [
-        qt6Packages.fcitx5-chinese-addons
-        fcitx5-gtk
-      ];
+      fcitx5 = {
+        waylandFrontend = true;
+        addons = [ pkgs.qt6Packages.fcitx5-chinese-addons ];
+        settings = {
+          inputMethod = {
+            GroupOrder."0" = "Default";
+            "Groups/0" = {
+              Name = "Default";
+              "Default Layout" = "us";
+              DefaultIM = "pinyin";
+            };
+            "Groups/0/Items/0".Name = "keyboard-us";
+            "Groups/0/Items/1".Name = "pinyin";
+          };
+          globalOptions = {
+            Behavior = {
+              ActiveByDefault = false;
+              ShareInputState = "No";
+            };
+            "Hotkey/TriggerKeys" = {
+              "0" = "Super+space";
+              "1" = "Shift_L";
+            };
+            Hotkey = {
+              AltTriggerKeys = "";
+              EnumerateGroupForwardKeys = "";
+              EnumerateGroupBackwardKeys = "";
+            };
+          };
+          addons.classicui.globalSection = {
+            Theme = "catppuccin-mocha-mauve";
+            DarkTheme = "catppuccin-mocha-mauve";
+          };
+        };
+      };
     };
     xdg.portal = {
       enable = true;
@@ -197,15 +227,6 @@ in
       );
       "xdg/gtk-3.0/settings.ini".text = lib.generators.toINI { } { Settings = gtkSettings; };
       "xdg/gtk-4.0/settings.ini".text = lib.generators.toINI { } { Settings = gtkSettings; };
-      # Fcitx reads these defaults only when the user has no corresponding
-      # configuration. Its writable profile, preferences and learned words
-      # belong to the persisted user directories, never to store links.
-      "xdg/fcitx5/profile".source = ../../data/fcitx5-profile;
-      "xdg/fcitx5/config".source = ../../data/fcitx5-config;
-      "xdg/fcitx5/conf/classicui.conf".text = ''
-        Theme=catppuccin-mocha-mauve
-        DarkTheme=catppuccin-mocha-mauve
-      '';
     };
     systemd.user.tmpfiles.rules = [
       # Seed a writable file as the session user, who cannot copy store ownership.

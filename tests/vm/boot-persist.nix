@@ -154,6 +154,12 @@ in
     learned_files = "sha256sum /persist/home/desktop/.local/share/fcitx5/pinyin/{user.dict,user.history}"
 
     def exercise_qt_input(machine):
+        def wait_for_input(condition):
+            machine.wait_until_succeeds(
+                "jq -e " + shlex.quote(condition) + " /run/user/1000/ime-state.json",
+                timeout=gui["remaining"](deadline),
+            )
+
         user(
             machine,
             "rm -f /run/user/1000/ime-state.json /run/user/1000/ime-result; "
@@ -165,23 +171,24 @@ in
                 machine.session_query("swaymsg '[title=\"^Native-input-check$\"] focus'"),
                 timeout=gui["remaining"](deadline),
             )
-            machine.wait_until_succeeds("jq -e .focused /run/user/1000/ime-state.json", timeout=gui["remaining"](deadline))
+            wait_for_input(".focused")
             machine.screenshot(machine.name + "-input-ready")
-            gui["input_method"](machine, machine.session_query, True, deadline)
+            machine.send_key("a")
+            machine.send_key("shift-b")
+            machine.send_key("c")
+            wait_for_input('.text == "aBc" and .preedit == ""')
+            machine.send_key("shift")
             machine.send_chars("nihao")
-            machine.wait_until_succeeds(
-                "jq -e '.preedit | test(\"^ni.?hao$|^你好$\")' /run/user/1000/ime-state.json",
-                timeout=gui["remaining"](deadline),
-            )
+            wait_for_input('.preedit | test("^ni.?hao$|^你好$")')
             machine.send_chars(" ")
-            machine.wait_until_succeeds(
-                "jq -e '.text == \"你好\" and .preedit == \"\"' /run/user/1000/ime-state.json",
-                timeout=gui["remaining"](deadline),
-            )
+            wait_for_input('.text == "aBc你好" and .preedit == ""')
+            machine.send_key("meta_l-spc")
+            machine.send_key("d")
+            wait_for_input('.text == "aBc你好d" and .preedit == ""')
             machine.send_key("ret")
             machine.wait_until_succeeds(machine.session_query("test -s /run/user/1000/ime-result"), timeout=30)
             entered = user(machine, "cat /run/user/1000/ime-result").strip()
-        assert entered == "你好", entered
+        assert entered == "aBc你好d", entered
         user(machine, controller + "SetConfig sv fcitx://config/addon/pinyin 'a{sv}' 1 PageSize s 9")
         user(machine, controller + "Save")
         machine.wait_until_succeeds(

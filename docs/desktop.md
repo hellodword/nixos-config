@@ -92,7 +92,7 @@ Sway 的快捷键：
 | Super+Shift+S | 区域截图后使用 Satty 编辑 |
 | Super+Shift+P | 电源菜单：注销、重启、关机；检查重要进程后确认 |
 | Super+Shift+E | Sway 原生退出确认 |
-| Super+Space | 切换输入法 |
+| Super+Space 或单按左 Shift | 切换英文与全拼 |
 
 `rofi -show calc` 可计算，使用 Rofi 的接受自定义操作键复制结果；`rofi -show emoji` 选择后复制。截图按 `image/png` 写入 Wayland 系统剪贴板。`desktop-shot` 也可在命令行使用。
 
@@ -110,7 +110,7 @@ Waybar 的有线和 Wi-Fi 分别显示，悬浮信息包含接口名、IP、网�
 
 `Failed 0/0` 表示上次采样时系统和用户均无失败单元：`desktop-health.timer` 在登录满 30 秒及每次执行结束后每隔一分钟采样并原子写入 `${XDG_RUNTIME_DIR}/desktop-health.json`，Waybar 每 10 秒读取该快照（首次采样完成前显示 `?`），悬浮可查看系统和用户的失败单元名称；出现新失败单元时按作用域发送或就地更新包含具体单元名称的紧急通知，全部恢复后自动关闭对应通知。电量降至 60% 和 50% 时分别提醒，恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
 
-Sway 登录时自动启动 Fcitx5。输入法主题可在 Fcitx 配置工具中选择。显示器、Wi-Fi 和输入法偏好的保存位置见[本机配置](local-state.md)。
+Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个输入上下文初始为英文，独立保存中英文状态。拼音候选数跟随插件默认值（当前每页 7 个），候选窗默认使用 Catppuccin Mocha Mauve。可在 Fcitx 配置工具中更改主题等偏好，个人设置优先于系统默认值。显示器、Wi-Fi 和输入法偏好的保存位置见[本机配置](local-state.md)。
 
 `firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`。默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey。`firefox-origin` 使用独立的空白 `origin` 资料，显式传入 `--profile` 或 `-P` 可选择其他资料。
 
