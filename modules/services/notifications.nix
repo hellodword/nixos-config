@@ -26,8 +26,20 @@ let
   '';
   resolv = pkgs.writeText "notification-resolv.conf" "nameserver 127.0.0.1\noptions attempts:1 timeout:1\n";
   emptyChannels = pkgs.writeText "notification-channels.yaml" "urls: []\n";
+  tmpOptions = size: uid: [
+    "rw"
+    "nosuid"
+    "nodev"
+    "noexec"
+    "size=${size}"
+    "uid=${toString uid}"
+    "gid=${toString uid}"
+    "mode=0700"
+  ];
   commonContainer = {
     networks = [ "site-notifications" ];
+    log-driver = "local";
+    capabilities.ALL = false;
     volumes = [
       "${hosts}:/etc/hosts:ro"
       "${resolv}:/etc/resolv.conf:ro"
@@ -35,12 +47,10 @@ let
     extraOptions = [
       "--runtime=runsc"
       "--read-only"
-      "--cap-drop=ALL"
       "--security-opt=no-new-privileges"
       "--cpus=1"
       "--pids-limit=128"
       "--dns=127.0.0.1"
-      "--log-driver=local"
       "--log-opt=max-size=5m"
       "--log-opt=max-file=2"
     ];
@@ -140,23 +150,23 @@ in
         site-apprise = lib.recursiveUpdate commonContainer {
           image = "site-apprise:local";
           imageFile = images.apiImage;
+          tmpFs."/tmp" = tmpOptions "32m" 64110;
           volumes = commonContainer.volumes ++ [ "/run/site-notification-secrets/api:/run/credentials:ro" ];
           extraOptions = commonContainer.extraOptions ++ [
             "--ip=${apiAddress}"
             "--memory=512m"
             "--memory-swap=512m"
-            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=32m,uid=64110,gid=64110,mode=0700"
           ];
         };
         site-bark = lib.recursiveUpdate commonContainer {
           image = "site-bark:local";
           imageFile = images.barkImage;
+          tmpFs."/tmp" = tmpOptions "8m" 64111;
           volumes = commonContainer.volumes ++ [ "/run/site-notification-secrets/bark:/run/credentials:ro" ];
           extraOptions = commonContainer.extraOptions ++ [
             "--ip=${barkAddress}"
             "--memory=256m"
             "--memory-swap=256m"
-            "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=8m,uid=64111,gid=64111,mode=0700"
           ];
         };
       };

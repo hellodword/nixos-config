@@ -460,6 +460,7 @@ in
         client.wait_for_unit("docker-site-bark.service")
         client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 首次启动通知'", timeout=180)
         assert_bark_delivered("首次启动通知")
+        runpy.run_path("${./notifications.py}")["check_notification_containers"](client)
         client.succeed("systemctl stop site-notification-network.service")
         notification_network = client.succeed("docker network inspect -f '{{.Id}}' site-notifications")
         client.succeed("docker network create disposable-workflow; systemctl start docker-prune.service", timeout=120)

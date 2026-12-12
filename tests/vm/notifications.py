@@ -27,6 +27,52 @@ def capture_notification_diagnostics(runtime, error, captures):
     runtime["collect_failure"](error, captures)
 
 
+def check_notification_containers(machine):
+    # Only export the confinement settings from the guest.
+    fields = """
+    map({
+        Name, Running: .State.Running, User: .Config.User,
+        Networks: (.NetworkSettings.Networks | map_values(.IPAddress)),
+        Mounts: [.Mounts[] | {Type, Source, Destination, RW}],
+        HostConfig: (.HostConfig | {
+            Runtime, Privileged, ReadonlyRootfs, CapAdd, CapDrop, SecurityOpt,
+            NanoCpus, PidsLimit, Memory, MemorySwap, Dns, Tmpfs,
+            LogConfig: (.LogConfig | {Type, Config: (.Config | {"max-size", "max-file"})})
+        })
+    })
+    """
+    containers = json.loads(machine.succeed(
+        "set -o pipefail; docker inspect site-apprise site-bark | jq -e "
+        + shlex.quote(fields) + " | tee /tmp/notification-containers.json"
+    ))
+    machine.copy_from_machine("/tmp/notification-containers.json")
+    expected = {
+        "/site-apprise": (64110, "api", "172.31.255.2", 512, "32m"),
+        "/site-bark": (64111, "bark", "172.31.255.3", 256, "8m"),
+    }
+    assert {c["Name"] for c in containers} == set(expected), containers
+    for container in containers:
+        uid, credentials, address, memory_mib, tmp_size = expected[container["Name"]]
+        assert container["Running"] and container["User"] == f"{uid}:{uid}", container
+        assert container["Networks"] == {"site-notifications": address}, container
+        host = container["HostConfig"]
+        assert host["Runtime"] == "runsc" and not host["Privileged"] and host["ReadonlyRootfs"], container
+        assert host["CapDrop"] == ["ALL"] and not host["CapAdd"], container
+        assert "no-new-privileges" in host["SecurityOpt"], container
+        assert host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 128, container
+        assert host["Memory"] == host["MemorySwap"] == memory_mib * 1024**2, container
+        assert host["Dns"] == ["127.0.0.1"], container
+        assert host["LogConfig"] == {"Type": "local", "Config": {"max-size": "5m", "max-file": "2"}}, container
+        assert set(host["Tmpfs"]) == {"/tmp"}, container
+        assert set(host["Tmpfs"]["/tmp"].split(",")) == {
+            "rw", "nosuid", "nodev", "noexec", f"size={tmp_size}", f"uid={uid}", f"gid={uid}", "mode=0700",
+        }, container
+        mounts = {m["Destination"]: m for m in container["Mounts"]}
+        assert set(mounts) == {"/etc/hosts", "/etc/resolv.conf", "/run/credentials"}, container
+        assert all(m["Type"] == "bind" and not m["RW"] for m in mounts.values()), container
+        assert mounts["/run/credentials"]["Source"] == f"/run/site-notification-secrets/{credentials}", container
+
+
 def exercise_notifications(machine, upstream, python):
     upstream.wait_for_unit("notification-fixture.service")
     machine.wait_for_unit("haproxy.service")
@@ -86,9 +132,6 @@ for host, port in [('172.31.255.1',22),('192.168.1.2',443),('100.64.0.1',80),('1
     raise AssertionError((host,port))
 """
     machine.succeed(f"docker exec site-apprise {python} -c {shlex.quote(probe)}")
-    containers = json.loads(machine.succeed("docker inspect site-apprise site-bark"))
-    assert all(container["HostConfig"]["Runtime"] == "runsc" for container in containers), containers
-    machine.succeed("docker inspect site-apprise site-bark > /tmp/notification-containers.json")
+    check_notification_containers(machine)
     machine.succeed("docker stats --no-stream --format '{{json .}}' site-apprise site-bark > /tmp/notification-memory.jsonl")
     machine.copy_from_machine("/tmp/notification-memory.jsonl")
-    machine.copy_from_machine("/tmp/notification-containers.json")
