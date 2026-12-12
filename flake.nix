@@ -76,7 +76,8 @@
     let
       system = "x86_64-linux";
       pkgs = nixpkgs.legacyPackages.${system};
-      ci = import ./nix/ci.nix { inherit self inputs; };
+      vmChecks = import ./nix/vm-checks.nix { inherit inputs pkgs system; };
+      ci = import ./nix/ci.nix { inherit self inputs vmChecks; };
       mkHost =
         {
           host,
@@ -107,7 +108,7 @@
       packages.${system} = import ./nix/packages.nix { inherit inputs system; };
       devShells.${system} = import ./nix/dev-shells.nix { inherit inputs system; };
       checks.${system} = import ./nix/checks.nix {
-        inherit pkgs inputs;
+        inherit pkgs inputs vmChecks;
         laptop = synthetic;
         userName = "fixture";
       };

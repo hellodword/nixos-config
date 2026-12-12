@@ -23,6 +23,45 @@ let
     ];
   };
   fixture = "${pkgs.coreutils}/bin/env PYTHONPATH=${fixtures} ${python}/bin/python3 -m fixtures.vm_network_fixture";
+  continuousProbes = pkgs.writeText "continuous-probes.json" (
+    builtins.toJSON (
+      lib.concatMap
+        (
+          probe:
+          map (protocol: probe // { inherit protocol; }) [
+            "tcp"
+            "udp"
+          ]
+        )
+        [
+          {
+            host = "192.0.2.30";
+            policy = "direct";
+            family = "4";
+            peer = "192.168.1.10";
+          }
+          {
+            host = "2001:db8:1::30";
+            policy = "direct";
+            family = "6";
+            peer = "2001:db8:10::10";
+          }
+          {
+            host = "198.51.100.30";
+            policy = "proxy";
+            family = "4";
+            peer = "192.168.1.20";
+          }
+          {
+            host = "2001:db8:2::30";
+            policy = "proxy";
+            family = "6";
+            peer = "2001:db8:10::20";
+          }
+        ]
+    )
+  );
+  continuousFixture = "${fixture} continuous --probes ${continuousProbes}";
   hyConfig = pkgs.writeText "synthetic-hysteria-server.json" (
     builtins.toJSON {
       log.level = "warn";
@@ -81,6 +120,8 @@ in
     tlsCA
     key
     fixture
+    continuousProbes
+    continuousFixture
     ;
 
   mkDefaults =
@@ -233,7 +274,7 @@ in
       serviceConfig = {
         User = "desktop";
         RuntimeDirectory = "continuous";
-        ExecStart = "${fixture} continuous";
+        ExecStart = continuousFixture;
       };
     };
   };

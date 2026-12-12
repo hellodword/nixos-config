@@ -1,6 +1,6 @@
 # 自动更新、验收与缓存发布
 
-[ci.yml](../.github/workflows/ci.yml) 与 [update.yml](../.github/workflows/update.yml) 分别调用同仓可复用工作流 [reusable-verify.yml](../.github/workflows/reusable-verify.yml)、[reusable-update.yml](../.github/workflows/reusable-update.yml) 及执行器 `infra#ci`（`nix-ci`）与 [runner.sh](../infra/ci/runner.sh)，按 [nix/ci.nix](../nix/ci.nix)（调用 [infra/nix/ci.nix](../infra/nix/ci.nix) 的 `infra.lib.ci.mkProject` 构造 `outputs.lib.ci`）声明的 `laptop` 与 `remote` 两个作用域和三条独立更新通道，完成三阶段分布式求值构建、并行 VM 验收、签名缓存增量发布与依赖自动推进，共用流水线并发组 `nixos-pipeline`。
+[ci.yml](../.github/workflows/ci.yml) 与 [update.yml](../.github/workflows/update.yml) 分别调用同仓可复用工作流 [reusable-verify.yml](../.github/workflows/reusable-verify.yml)、[reusable-update.yml](../.github/workflows/reusable-update.yml) 及执行器 `infra#ci`（`nix-ci`）与 [runner.sh](../infra/ci/runner.sh)，按 [nix/ci.nix](../nix/ci.nix)（调用 [infra/nix/ci.nix](../infra/nix/ci.nix) 的 `infra.lib.ci.mkProject` 构造 `outputs.lib.ci`）声明的作用域和更新通道，完成三阶段分布式求值构建、并行 VM 验收、签名缓存增量发布与依赖自动推进，共用流水线并发组 `nixos-pipeline`。
 
 本地可通过 `nix run ./infra#ci -- explain`（或传入 `--json` 读取 `outputs.lib.ci.metadata`）查看当前仓库的作用域、执行组、缓存策略、更新通道、Flake 输入归类及判定规则。
 
@@ -17,14 +17,7 @@
 
 ### 独立更新通道与快进合并规则
 
-`outputs.lib.ci.update` 将根仓库与 `./infra` 子 flake 的输入划分为三类：
-
-- **三条自动更新通道（`update.lanes`）**：
-  - `remote`（验证作用域 `remote`，锁文件 `flake.lock`）：推进 `nixpkgs-remote`、`colmena`、`cloudflare-ips-v4`、`cloudflare-ips-v6`；
-  - `laptop-addons`（验证作用域 `laptop`，锁文件 `flake.lock`）：推进 `arkenfox-userjs`、`reproducible-violentmonkey`、`catppuccin-fcitx5`、`nix-index-database`、`sing-box-geosite`、`sing-box-geoip`，其中 `sing-box-geosite` 与 `sing-box-geoip` 列入 `ignoreOnlyInputs`（仅这两项规则快照变化时不单独触发整套构建，随同通道其他输入一并验证合入）；
-  - `laptop-base`（验证作用域 `laptop`，锁文件 `infra/flake.lock` + `flake.lock`）：先推进 `./infra` 子 flake 的 `nixpkgs`，再同步推进根仓 `infra`、`home-manager` 与 `nixos-hardware`；
-- **跟随输入（followed inputs）**：如根仓 `nixpkgs` 跟随 `infra/nixpkgs`，随目标输入自动同步；
-- **按需手动输入（`manualInputs` 与 `subflakeManualInputs."./infra"`）**：根仓 `disko`、`impermanence`、`lanzaboote`、`sops-nix` 与 `./infra` 的 `treefmt-nix`、`oranc`，不纳入定时自动推进。
+更新通道声明输入归属、验证作用域和锁文件范围。`ignoreOnlyInputs` 中的输入随同通道其他输入的实质变更一并合入。跟随输入随目标推进，手动输入由维护者单独更新。
 
 `nix-ci update prepare` 仅在通道受管锁文件白名单内产生非 `ignoreOnlyInputs` 的实质锁变更时生成候选提交及 `update/candidate.bundle`。全部三阶段验证与可选 `preflight` 钩子通过后，`nix-ci update merge` 核对远端默认分支（`refs/heads/master`）：
 
@@ -48,7 +41,7 @@
 | 阶段 | Runner 职责与缓存流转 |
 | --- | --- |
 | Stage 1：`build` | 初始化环境并恢复/构建 `oranc` bootstrap 缓存（默认分支未命中且归档不超过 `512 MiB` 时回写 Actions Cache）；通过 `start-runtime` 启动 `127.0.0.2:37515` 本地 `oranc` 代理、构建 `ci-tools`、运行 `nix-ci evaluate` 生成 `manifest.json` 并配置目标缓存；执行 `pre-check`；运行 `nix-ci run-groups --mode non-vm` 构建全部非 VM 执行组（`laptop` 依次构建 `private`（`cachePolicy.privateBuilds`）、`dependencies`（含系统、开发 shell、`lint` 与领域检查）及 `driverKvm = true` 的 `drivers`（各 VM `.driver`）；`remote` 构建 `dependencies` 及 `driverKvm = true` 的 `vm-vps-driver`）并由旁路容器流式发布可再分发签名缓存；调用 `nix-ci plan-vms` 探测本地 `/nix/store` 与远程 substituters，已命中缓存的 VM 组记录为 `cache restored` 并动态移出待执行矩阵；将轻量协调目录（`infra/`、`infra-rev`、`manifest.json`、`timings.jsonl`、`evaluation.jsonl`，更新模式下另含 `update/candidate.bundle` 与 `update/update.json`，不含任何 `/nix/store` NAR 载荷）上传为保留 1 天的运行内传输制品 |
-| Stage 2：`vm`（并行矩阵） | 仅在 `has-vms == 'true'` 时启动，以 `fail-fast: false` 为每个未命中的 VM 组分配独立 Ubuntu KVM Runner 并行执行（`laptop` 定义 `vm-network-local`、`vm-network-overlay`、`vm-boot-persist`、`vm-sway`、`vm-backup`、`vm-files` 六个独立单 VM 组；`remote` 定义 `vm-vps`）。各 Runner 下载 Stage 1 轻量传输制品（直接复用其中的 `infra/ci/runner.sh`；更新模式下先通过 `nix-ci update apply` 校验并检出 `update/candidate.bundle`），通过 `start-runtime --skip-initialize` 配置 Nix substituters，随后运行 `nix-ci instantiate --group <group>` 在全新 `/nix/store` 中按需实例化本组 `.drv` 图并核对 derivation 一致性，启动限定于该组的旁路发布器（`nix-ci cache start --group <group>`），以 `maxJobs = 1` 执行所属单 VM 组（从 `oranc`/公共缓存直接替代可再分发依赖，仅在本地拼装 `preferLocalBuild` 单元、受限包与 `kvm` 磁盘镜像）并将可再分发测试结果签名发布至 GHCR 缓存，最后上传该组的 `timings` 片段与 7 天诊断制品 |
+| Stage 2：`vm`（并行矩阵） | 仅在 `has-vms == 'true'` 时启动，以 `fail-fast: false` 为每个未命中的 VM 组分配独立 Ubuntu KVM Runner 并行执行，分组来自所选作用域的 CI 清单。各 Runner 下载 Stage 1 轻量传输制品（直接复用其中的 `infra/ci/runner.sh`；更新模式下先通过 `nix-ci update apply` 校验并检出 `update/candidate.bundle`），通过 `start-runtime --skip-initialize` 配置 Nix substituters，随后运行 `nix-ci instantiate --group <group>` 在全新 `/nix/store` 中按需实例化本组 `.drv` 图并核对 derivation 一致性，启动限定于该组的旁路发布器（`nix-ci cache start --group <group>`），以 `maxJobs = 1` 执行所属单 VM 组（从 `oranc`/公共缓存直接替代可再分发依赖，仅在本地拼装 `preferLocalBuild` 单元、受限包与 `kvm` 磁盘镜像）并将可再分发测试结果签名发布至 GHCR 缓存，最后上传该组的 `timings` 片段与 7 天诊断制品 |
 | Stage 3：`finalize` | 下载 Stage 1 传输制品与 Stage 2 各 VM 组的 `timings` 片段，调用 `nix-ci report merge-timings` 合并分布式耗时记录，运行 `nix-ci report verify` 核对 `manifest.json` 全部必需 derivation 均已完成，生成统一的 Markdown Step Summary（`nix-ci report summary`）；在声明了 `preflight`、`release` 或 `export-job` 时，通过 `start-runtime --read-only --prepare-exports` 配置只读缓存并运行 `nix-ci prepare-exports`（优先通过 `--max-jobs 0` 从缓存直接替代可再分发导出目标，仅对排除在公共缓存外的导出目标按需实例化 `.drv` 并构建，统一软链至 `/ci/jobs/<名称>`），依次完成 `preflight`、`nix-ci update merge`、`release` 与导出制品上传 |
 
 同一构建组内首次出现失败 derivation 时立即在 Actions 页面发出 `::error::` 标注，同组其余独立构建继续运行以保留可复用的成功产物。

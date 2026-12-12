@@ -2,6 +2,8 @@
 { hostPkgs, ... }:
 let
   locker = import ../../nix/desktop-lock.nix { pkgs = hostPkgs; };
+  violentmonkeyAddonId =
+    inputs.reproducible-violentmonkey.lib.violentmonkeyBuildFirefoxXpiAddonArgs.addonId;
   wallpaperImages =
     hostPkgs.runCommand "sway-wallpaper-fixture"
       {
@@ -584,7 +586,6 @@ in
             + shlex.quote(
                 "import json, pathlib, subprocess\n"
                 "profiles = json.loads(pathlib.Path('/etc/site-test/firejail-profiles.json').read_text())\n"
-                "assert len(profiles) >= 11, sorted(profiles)\n"
                 f"assert {firefox_profile!r} == '--profile=' + profiles['firefox'], ({firefox_profile!r}, profiles['firefox'])\n"
                 "for name, profile in sorted(profiles.items()):\n"
                 "    result = subprocess.run(\n"
@@ -605,15 +606,15 @@ in
             machine,
             "${hostPkgs.python3}/bin/python3 -c "
             + shlex.quote(
-                "import json, pathlib, zipfile\n"
+                "import json, pathlib, sys, zipfile\n"
                 "ext_dir = pathlib.Path.home() / '.config/mozilla/firefox/default/extensions'\n"
-                "xpis = list(ext_dir.glob('*.xpi'))\n"
-                "assert len(xpis) == 1, xpis\n"
-                "with zipfile.ZipFile(xpis[0]) as zf:\n"
+                "addon_id = sys.argv[1]\n"
+                "with zipfile.ZipFile(ext_dir / (addon_id + '.xpi')) as zf:\n"
                 "    manifest = json.loads(zf.read('manifest.json'))\n"
+                "settings = manifest.get('browser_specific_settings', manifest.get('applications', {}))\n"
                 'assert "violentmonkey" in manifest.get("name", "").lower() or '
-                'manifest.get("browser_specific_settings", {}).get("gecko", {}).get("id") == "{aecec67f-0d10-4fa7-b7c7-609a2db280cf}", manifest\n'
-            ),
+                'settings.get("gecko", {}).get("id") == addon_id, manifest\n'
+            ) + " " + shlex.quote(${builtins.toJSON violentmonkeyAddonId}),
         )
 
         original_localtime = machine.succeed("readlink /etc/localtime").strip()

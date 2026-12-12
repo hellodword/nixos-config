@@ -2,6 +2,7 @@
 {
   self,
   inputs,
+  vmChecks,
   system ? "x86_64-linux",
 }:
 let
@@ -11,21 +12,15 @@ let
   cacheIdentity = inputs.infra.lib.cache.coreIdentity;
   checks = self.checks.${system};
 
-  laptopVMNames = [
-    "vm-network-local"
-    "vm-network-overlay"
-    "vm-boot-persist"
-    "vm-sway"
-    "vm-backup"
-    "vm-files"
-  ];
+  vmGroups = map (
+    { name, value }: {
+      inherit name;
+      maxJobs = 1;
+      checks.${name} = value;
+    }
+  );
 
-  laptopVMGroups = map (name: {
-    inherit name;
-    names = [ name ];
-  }) laptopVMNames;
-
-  allVMs = laptopVMNames ++ [ "vm-vps" ];
+  allVMs = map (check: check.name) (vmChecks.laptop ++ vmChecks.remote);
 
   laptopCheckNames = lib.filter (
     name:
@@ -67,11 +62,7 @@ mkProject {
           dev-shell = self.devShells.${system}.laptop;
         }
         // lib.genAttrs laptopCheckNames (name: checks.${name});
-      vmGroups = map (group: {
-        inherit (group) name;
-        maxJobs = 1;
-        checks = lib.genAttrs group.names (name: checks.${name});
-      }) laptopVMGroups;
+      vmGroups = vmGroups vmChecks.laptop;
       cachePolicy = import ./cache-policy.nix {
         flake = self;
         hostName = "laptop2";
@@ -90,15 +81,7 @@ mkProject {
         inherit (self.packages.${system}) wrangler;
         inherit (checks) vps;
       };
-      vmGroups = [
-        {
-          name = "vm-vps";
-          maxJobs = 1;
-          checks = {
-            inherit (checks) vm-vps;
-          };
-        }
-      ];
+      vmGroups = vmGroups vmChecks.remote;
       cachePolicy = import ./cache-policy.nix {
         flake = self;
         hostName = null;

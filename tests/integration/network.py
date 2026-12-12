@@ -324,7 +324,6 @@ def main():
         process = subprocess.Popen([args.sing_box, "run", "-D", str(root), "-c", str(output)], stdout=log, stderr=log)
         try:
             wait_for_proxy(process, root, mixed)
-            assertions = 0
             with dns_test.processes(args, policy, root / "dns"):
                 assert "fixture" in api()["all"]
                 api("PUT", {"name": "fixture"})
@@ -356,17 +355,15 @@ def main():
                     expected_group = "cn" if expected == "direct" else "global"
                     assert any(call["name"] == domain.lower() + "." for r in resolvers[expected_group] for call in r.calls), domain
                     assert socks_http(mixed, domain, origin) == expected, domain
-                    assertions += 1
                 dns_test.query(front, "connection.direct.test")
                 assert any(c["name"] == "connection.direct.test." for resolver in resolvers["cn"] for c in resolver.calls)
                 assert socks_http(mixed, "connection.direct.test", origin) == "proxy"
                 assert socks_http(mixed, "127.0.0.1", origin) == "proxy"
-                assertions += 3
                 for domain in ("blocked.test", "x.blocked.test"):
                     try:
                         socks_http(mixed, domain, origin)
                     except (OSError, EOFError):
-                        assertions += 1
+                        pass
                     else:
                         raise AssertionError("blocked connection reached an origin")
                 assert dns_test.marker(dns_test.query(front, "route.proxy.test")) == "127.0.0.1"
@@ -380,17 +377,14 @@ def main():
                 assert not any(port in cn_ports for _, port in proxy_calls), "CN transport must stay direct"
                 assert any(c["name"] == "proxy-node.example." for r in resolvers["cn"] for c in r.calls), "proxy endpoint requires explicit CN bootstrap"
                 assert not any(c["name"] == "proxy-node.example." for r in resolvers["global"] for c in r.calls), "proxy endpoint bootstrap recursed through GLOBAL"
-                assertions += 6
                 proxy_context.__exit__(None, None, None)
                 # The registered cleanup is idempotent for this fixture.
                 assert dns_test.query(front, "allfail-after-stop.proxy.test").rcode() == 2
                 assert dns_test.marker(dns_test.query(front, "still-online.direct.test")) == "127.0.0.1"
-                assertions += 2
                 process.terminate()
                 process.wait(timeout=5)
                 assert dns_test.query(front, "allfail-without-process.proxy.test").rcode() == 2
                 assert dns_test.marker(dns_test.query(front, "direct-without-process.direct.test")) == "127.0.0.1"
-                assertions += 2
 
         except BaseException:
             print((root / "sing-box.log").read_text()[-10000:], file=sys.stderr, flush=True)
@@ -436,7 +430,6 @@ def main():
                             raise AssertionError("IPv6 destination reached the remote proxy in IPv4 mode")
                     else:
                         assert socks_http(mixed, "::1", origin) == "direct"
-                    assertions += 5
 
         # Two domains resolve to the same origin but retain different egress
         # when clients send only an address, including after a process restart.
@@ -505,10 +498,9 @@ def main():
                     assert dns_test.marker(dns_test.query(fake_dns, "controlplane.tailscale.com")) == "127.0.0.1"
                     assert dns_test.query(fake_dns, "private.home.arpa").rcode() == 3
                     assert dns_test.query(fake_dns, "blocked.test").rcode() == 3
-                    assertions += 20
 
         remote_ip_rules(args.sing_box, root / "remote-rules")
-        print(json.dumps({"passed": assertions, "scope": "DNS + proxy egress, remote rule updates and offline cache"}))
+        print(json.dumps({"success": True, "scope": "DNS + proxy egress, remote rule updates and offline cache"}))
 
 
 if __name__ == "__main__":

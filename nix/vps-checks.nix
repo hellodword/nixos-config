@@ -48,5 +48,4 @@ in
           --client-sing-box ${client}/bin/sing-box -v
         touch $out
       '';
-  vm-vps = inputs.infra.lib.testing.mkTest pkgs (import ../tests/vm/vps.nix { inherit inputs; });
 }

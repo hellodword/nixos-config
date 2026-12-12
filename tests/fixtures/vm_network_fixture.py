@@ -92,18 +92,23 @@ def main():
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--origin", default="local")
+    parser.add_argument("--probes", type=Path)
     args = parser.parse_args()
     if args.mode == "continuous":
+        if args.probes is None:
+            parser.error("continuous mode requires --probes")
         instance = f"{args.origin}-{uuid.uuid4().hex}"
         state = Path("/run/continuous")
         state.mkdir(exist_ok=True)
         threads = []
-        for host, policy in (("192.0.2.30", "direct"), ("2001:db8:1::30", "direct"),
-                             ("198.51.100.30", "proxy"), ("2001:db8:2::30", "proxy")):
-            for protocol in ("tcp", "udp"):
-                worker = threading.Thread(target=continuous, args=(host, policy, protocol, instance, state), daemon=True)
-                worker.start()
-                threads.append(worker)
+        for probe in json.loads(args.probes.read_text(encoding="utf-8")):
+            worker = threading.Thread(
+                target=continuous,
+                args=(probe["host"], probe["policy"], probe["protocol"], instance, state),
+                daemon=True,
+            )
+            worker.start()
+            threads.append(worker)
         while all(worker.is_alive() for worker in threads):
             time.sleep(0.1)
         raise RuntimeError("continuous traffic worker exited unexpectedly")

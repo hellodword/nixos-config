@@ -94,14 +94,7 @@ nix run ./infra#ci -- evaluate \
 | `desktop` | 用 Fontconfig 和 Pango 验证简体中文字形匹配及中西文混排，在无头会话下用 `sway --validate` 校验 Home Manager 生成的 Sway 配置，并在本地 HTTPS 服务下完整验证 `wallpaper.py` 下载、摘要校验、轮换、原子回退与定时状态机 |
 | `configuration-*` | 四个场景的服务、会话、存储和持久目录属主契约。`full` 检查完整合成系统、SOPS 凭据清单与钱包 PAM unit，`laptop2` 求值真实主机，`headless` 关闭桌面、应用和生产力工具并核对最小系统默认关闭 Home Manager，`network-off` 强制关闭 `site.network.enable` |
 | `git-backup` | 临时 Git 仓库中的本地备份与远端推送 |
-| `vm-network-local` | 三节点（`client`、`upstream`、`target`）本机与容器 Lockdown 套件：`underlay` 默认地址族下缺少 `provider.json` 时的冷启动阻断与按有效 IP 选路，未登录 `tailscaled` 与 Docker 双栈网桥共存及 `tailscaled` 崩溃/停止时的宿主与容器流量零干扰隔离，NTS `chronyd`，`--namespace=network` 日志隔离与同日 `maxsize 16M` Mullvad `logrotate` 触发，冷启动首次与 `docker restart` 后的 `oranc`/`harmonia` 共享缓存及 gVisor Bark 通知自愈，`localAccess` 发布端口边界与 KDE Connect（`1716`）局域网单播及 `target` 实收 `255.255.255.255` 广播放行和公网源阻断，显式 HTTP/SOCKS5 代理与 `network-exclude`（`site-direct`、GPG-SSH agent），同 IP 双域名 FakeIP 透明 TCP/UDP 拆分、`fakeip-exclude.jsonc` / `route.d` `reject` / `connection.d` 优先级覆盖热更新与激活失败原子回退，核心守护进程停止与 `SIGKILL` 零泄漏保持，物理链路重连、正常重启与断电恢复，以及持续流量零泄漏审计 |
-| `vm-network-overlay` | 四节点（`client`、`peer`、`upstream`、`target`）Overlay 与多跳路由套件：Headscale 登录、NAT 穿透 P2P UDP 直连、双栈 Tailnet 与 MagicDNS、`mullvad-exclude tailscale netcheck`、UDP `41641` 阻断触发 DERP 中继回退与恢复、双栈 Tailscale Exit Node 与 PeerAPI Quad100 DNS 转发、`network-ipv6`（`on` / `underlay` / `off`）状态机与 veth 热插拔 sysctl 协调、CGNAT `100.110.23.0/24` 物理子网直连、Exit Node 运行期间手动 `disconnect` 及 `sing-box` 停止/`mullvad-daemon` `SIGKILL` 隧道拆除时的本机与 Exit Node 双端 WAN 阻断（`blocked()`）及 Tailnet 直连保持、带 `0x80000` 标记的 IPv6 套接口跨网段应答、地址族切换激活失败期间的 IPv6 包守卫保持、显式 WireGuard（`foo`）与 OpenVPN（`bar`）系统接口共存、`/persist` 持久化下无 `provider.json` 冷重启回退 `underlay` 并保持 Lockdown 与 Tailnet 远程救援通道，以及本机与 Exit Node 双源 16 流持续零泄漏审计 |
-| `vm-boot-persist` | Sway 登录，Qt6 Fcitx5 中文输入及重启后的词库与学习记录哈希持久化，GPG/SSH 换钥与会话身份自动注册，`nmcli` 保存的 Wi-Fi 配置，`kdeglobals` 与 `kwalletrc` 持久化软链接，`vboxdrv`，以及 Lanzaboote 签名 UKI + LUKS2 图形 Plymouth 口令解锁启动 |
-| `vm-sway` | Sway 1920×1080 桌面会话（显示布局、Waybar 护眼切换、本地壁纸渲染、锁屏解锁、Rofi 启动器与电源菜单活动进程提醒），全部声明式 Firejail `.profile` 在真实内核挂载命名空间中的语法与 `/persist` 隔离校验，运行中 CLI（`rg`、`fd`、`bat`、`7z`、`sqlite3`、`qrencode`、`nix-locate`）与 `adb-server` 的 `/proc/<pid>/ns` 及 `/proc/<pid>/root` 实时隔离探测，以及 Firefox 策略、扩展与中文输入端到端交互 |
-| `vm-backup` | 完整 `base.nix` 底座下的实际窗口触发、独立仓库、中断和有界关机、重启恢复、陈旧锁恢复、gVisor 通知与补发 |
-| `vm-files` | 双节点设备证书认证与撤销、HTTPS 登录和会话、WebDAV、加密 SMB、随机访问码输入与描述文件交付、OpenSSL 3 证书导出、临时分享及请求日志 |
-| `vm-vps` | 调用真实 `prepare.py` 产出节点/Worker/订阅材料，验证两台 `512 MiB` RAM 来宾节点（控制节点 `2048 MiB`）的 BIOS/UEFI 镜像启动、扩容与 swap、Colmena 统一凭据下发与 test/boot/switch、Cloudflare HTTP 回源与双栈防火墙、Docker bridge、跨节点协议转发、多承载出口故障切换、系统 DoT 与 NTS、重启回滚及 Wrangler 沙箱 dry-run 打包 |
-| `e2e` | 上述七项独立 VM 检查结果的聚合 |
+| `e2e` | 构建全部 VM 检查结果，分工见下文 |
 
 例如，身份脚本的修改先运行：
 
@@ -125,14 +118,12 @@ nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets
 
 ## 完整验收与计时
 
-配置求值通过后，完整项目验收构建所选作用域的系统与开发 shell，运行领域检查、OCI 缓存与多通道更新候选集成，并执行对应作用域的 VM 检查（`laptop` 六项独立单 VM 组，`remote` 一项 `vm-vps`）。系统构建包含 Home Manager。
+配置求值通过后，完整项目验收构建所选作用域的系统与开发 shell，运行领域检查、OCI 缓存与多通道更新候选集成，并执行对应作用域的 VM 检查。系统构建包含 Home Manager。
 
 ```sh
 # 使用上一步为 laptop 作用域生成的清单依次构建全部非 VM 执行组（private、dependencies 与 drivers，含受限私有产物、系统、开发 shell、领域检查及各 VM .driver）。
 nix run ./infra#ci -- run-groups --mode non-vm --state "$state"
 ```
-
-只验证 VPS 时，可对 `remote_state` 构建 `dependencies` 与 `vm-vps-driver` 后运行 `vm-vps`（或直接运行 `nix run ./infra#ci -- verify --project-dir . --scope remote`）。其 bootstrap 镜像和完整系统都使用 `nixpkgs-remote`。测试通过 SSH 操作真实镜像启动的来宾，覆盖部署、重启和回滚。切换代理出口后，测试在已有 TCP 连接上发送新请求并核对应答。
 
 OCI 缓存、多通道更新候选及远程规则集集成需要创建临时 Nix store、registry 与 Git 上游，使用与 Actions 相同的封闭 CI 工具集（通过 `--nixpkgs-input` 选择 `nixpkgs` 或 `nixpkgs-remote`）：
 
@@ -143,19 +134,14 @@ env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m tests
 env PATH="$ci_tools/bin" PYTHONNOUSERSITE=1 "$ci_tools/bin/python3" -sE -m tests.integration.updates
 ```
 
-本机具备 x86_64 Linux KVM 和所需 Nix system features 时，先准备七项独立 VM 的 `.driver` 环境，再控制并发度执行测试（建议传入 `-j 2` 防止多节点 QEMU 套件同时争抢 CPU 与内存）：
+本机具备 x86_64 Linux KVM 和所需 Nix system features 时，可运行单个场景或构建 `e2e`。并行构建多个场景时用 `-j` 控制 CPU 与内存占用。
 
 ```sh
-nix build --no-link \
-  .#checks.x86_64-linux.vm-network-local.driver \
-  .#checks.x86_64-linux.vm-network-overlay.driver \
-  .#checks.x86_64-linux.vm-boot-persist.driver \
-  .#checks.x86_64-linux.vm-sway.driver \
-  .#checks.x86_64-linux.vm-backup.driver \
-  .#checks.x86_64-linux.vm-files.driver \
-  .#checks.x86_64-linux.vm-vps.driver
+nix build --no-link --print-build-logs .#checks.x86_64-linux.vm-network-local
 nix build -j 2 --no-link --print-build-logs .#checks.x86_64-linux.e2e
 ```
+
+在单场景的 check 名后追加 `.driver` 可以单独准备驱动和来宾环境。
 
 `.driver` 包含测试脚本、客体系统和依赖，构建它不会执行测试场景；部分启动磁盘镜像的制作仍需要 KVM。构建 `vm-*` 结果才执行场景；直接构建 `e2e` 也会先准备缺失依赖。已经存在的成功 derivation 可以复用，应区分本轮执行和缓存命中。所有场景都实际运行成功的 VM 阶段耗时，才是完整重新执行的基线。
 
@@ -163,7 +149,7 @@ CI 的三阶段并行分组、动态跳过已缓存 VM、资源安排与报告�
 
 OCI 集成使用真实 Nix 构建、原生构建钩子、临时公共缓存、registry 和合成密钥，验证构建期间按 NAR 体积优先流式发布成功产物、检查点排空收尾、`plan-vms` 缓存探测、无 `.drv` 全新 store 下的 Stage 2 单组按需实例化与限定作用域发布器、Stage 3 `prepare-exports` 对可再分发导出目标的直接缓存替代与对受限聚合产物的按需实例化构建、部分构建失败时的即时反馈、日志与缓存保留，以及 registry 中断时的发布失败。它同时覆盖认证读取、NAR 下载中断后的构建与发布、诊断日志中的凭据隔离、运行时引用、公共与项目缓存去重、许可筛选、跨缓存的签名和内容恢复及事件计时。
 
-更新候选集成使用临时 Git 上游和 Nix 生成的 lockfile，验证 `remote`、`laptop-addons`、`laptop-base` 三条通道独立推进包集、`candidate.bundle` 跨阶段传递，以及目标分支在验证期间前进时的过期候选非零失败保护。`vm-network-local` 另行验证宿主与 Docker 容器通过生产 `oranc` 与 `harmonia` 服务读取缓存。真实 GHCR 权限由 Actions 运行验证。
+更新候选集成使用临时 Git 上游和 Nix 生成的 lockfile，验证各通道独立推进包集、`candidate.bundle` 跨阶段传递，以及目标分支在验证期间前进时的过期候选非零失败保护。`vm-network-local` 另行验证宿主与 Docker 容器通过生产 `oranc` 与 `harmonia` 服务读取缓存。真实 GHCR 权限由 Actions 运行验证。
 
 ## VM 场景的分工
 
@@ -173,18 +159,15 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 动态创建的 timer 从调度服务入口控制。异步结果通过对应的操作 ID、消息或状态记录确认，完成记录以原子替换发布。DNS 竞速、备份中断和接口热插拔扫描使用夹具的到达与释放信号：请求进入目标阶段后，再改变网络、停止服务或重连链路。
 
-`vm-sway` 通过 SDDM 登录 1920×1080 Sway 会话，校验显示输出布局、Waybar 护眼模式切换、本地壁纸显示、锁屏解锁、Rofi 快捷键启动与电源菜单活动工作负载提醒；随后在真实 Firejail 挂载命名空间中逐一加载 `home/sandbox.nix` 生成的全部 `.profile` 校验 `/persist` 隔离，在运行中的 `rg`、`fd`、`bat`、`7z`、`sqlite3`、`qrencode` 和 `nix-locate` 进程上通过管道驻留检查 `bwrap` 的 user/net namespace 与可见挂载树，验证桌面用户运行 `adb devices` 时 `~/.android` 以 `0700` 权限初始化且 `adb-server.service` 与 `~/.ssh`、`~/dev`、`/persist`、`/run/user/1000` 隔离；最后在 Firefox 中验证托管策略、预置扩展与 Fcitx5 中文输入，并将各阶段状态导出至 `sway-artifacts-*`。
+场景登记在 VM 清单中，CI 分组可用 `nix run ./infra#ci -- explain` 查看。 [VM 清单](../nix/vm-checks.nix)
 
-`vm-boot-persist` 专注跨重启持久化与加密引导边界：在 Sway 会话中通过轻量 Qt6 输入夹具校验 Fcitx5 中文输入及重启后的拼音词库与历史哈希，验证 GPG/SSH 换钥与会话身份自动注册、`nmcli` 保存的 Wi-Fi 连接、`kdeglobals` 与 `kwalletrc` 的持久化软链接，并在启用 Lanzaboote 签名 UKI 与 LUKS2 根分区的 specialisation 中通过图形 Plymouth 提示完成口令解锁启动。
-
-`vm-backup` 用一个代表仓库执行完整维护、canary 和恢复；三个仓库仍覆盖独立状态、策略及失败隔离。场景设定时间后验证自动备份的窗口与补跑。进程集成检查负责 Restic 数据和锁的行为，VM 负责 systemd、启动、关机与通知环境。
-
-网络内核与协议栈验收由两个无重叠的并行套件负责：
-
-- `vm-network-local`（3 节点）负责单机 Lockdown 生命周期与容器/宿主服务边界：在 `underlay` 默认模式下验证冷启动缺少 `provider.json` 时的阻断态、`sing-box.service` 的 `ActiveState=inactive` 与 `Result=success` 及按有效同族地址选路；上线后覆盖未登录 `tailscaled` 与 Docker 双栈网桥的地址族协调及 `tailscaled` `SIGKILL`/停止零干扰隔离、NTS 校时、`--namespace=network` 日志隔离与同日 `maxsize 16M` `site-network-logrotate` 触发、冷启动首次与 `docker restart` 后的 `oranc`/`harmonia` 缓存读取及 gVisor Bark 通知投递、`localAccess` 发布端口与 KDE Connect（`1716`）局域网单播及 `target` 实收广播放行与公网阻断、显式代理与 `network-exclude`、同 IP 双域名 FakeIP 透明 TCP/UDP 拆分、`fakeip-exclude.jsonc` / `route.d` `reject` / `connection.d` 排序覆盖热更新与激活失败原子回退、核心守护进程停止与 `mullvad-daemon` `SIGKILL` 零泄漏保持、手动 `disconnect` 跨链路重连，以及正常重启（保留 FakeIP 映射）与断电恢复（重新解析 A/AAAA，见[FakeIP 与异常退出恢复](network.md#fakeip-与异常退出恢复)）。
-- `vm-network-overlay`（4 节点）负责跨网络穿透与多跳出口状态机：覆盖 Headscale 注册、NAT 穿透直连 UDP、双栈 Tailnet 与 MagicDNS、`mullvad-exclude tailscale netcheck`、UDP `41641` 丢包触发 DERP 中继回退与直连恢复、双栈 Exit Node 与 PeerAPI Quad100 DNS 转发、`network-ipv6`（`on` / `underlay` / `off`）切换与 veth 热插拔 sysctl 协调、CGNAT `100.110.23.0/24` 物理子网直连、Exit Node 激活期间手动 `disconnect` 及 `sing-box` 停止/`mullvad-daemon` `SIGKILL` 隧道拆除时的本机与 Exit Node 双端 WAN 阻断（`blocked()`）及 Tailnet 直连保持、带 `0x80000` 标记的 IPv6 套接口跨网段通信、切换 `off` 激活失败期间的 IPv6 包守卫保持、显式 WireGuard（`foo`）与 OpenVPN（`bar`）系统接口共存，以及 `/persist` 持久化下无 `provider.json` 冷重启回退 `underlay` 时保持双端 Lockdown 零泄漏与 Tailnet 远程救援重连。两套网络 VM 均通过持续流量按连接、阶段和序号审计发送与接收零泄漏。
-
-`vps` 检查执行证书 Worker 单元测试并通过 `wrangler dev --local` 提供订阅 HTTPS 服务。`vm-vps` 在沙箱内运行 `wrangler deploy --dry-run` 验证两个 Worker 的打包与状态持久化。
+- `vm-network-local` 验证单机 Lockdown 启停、宿主与容器的本地访问、DNS 和 FakeIP 路由、配置热更新及故障恢复。重启与断电场景覆盖 FakeIP 持久化和重新解析。 [FakeIP 与异常退出恢复](network.md#fakeip-与异常退出恢复)
+- `vm-network-overlay` 验证 Tailnet 注册、NAT 直连与 DERP 回退、双栈 Exit Node、IPv6 模式切换及跨节点链路恢复。两套网络 VM 都按发送端、阶段与流身份审计泄漏。
+- `vm-boot-persist` 验证签名 UKI 与 LUKS2 图形解锁，以及输入法、身份、Wi-Fi 和桌面设置在重启后的持久化。
+- `vm-sway` 验证桌面登录、布局、锁屏与交互，以及 Firejail 和 Bubblewrap 在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。
+- `vm-backup` 验证真实 systemd 窗口、关机和重启恢复、通知补发及独立仓库的失败隔离。进程集成检查负责 Restic 数据与锁行为。
+- `vm-files` 验证设备证书认证与撤销、HTTPS 会话、WebDAV、加密 SMB 和临时分享。
+- `vm-vps` 使用 `nixpkgs-remote` 构建 bootstrap 镜像和完整系统，经 SSH 验证部署、重启、回滚和出口切换。Worker 打包通过 Wrangler 沙箱 dry-run 验证，进程检查 `vps` 负责订阅协议与证书 Worker。
 
 GUI 场景共用[公共桌面驱动辅助代码](../infra/testing/gui.py)。交互期间使用桌面原生的闲置控制，测试自动锁屏时恢复生产调度。中文输入先确认窗口、控件焦点和 Fcitx 的拼音激活状态，再通过 VM 键盘输入。Qt 和网页控件报告预编辑与提交状态；终端以实际读取到的内容确认提交。收到预期中文后，驱动才关闭输入法并继续保存或执行命令。登录和解锁等待当前 greeter 的密码焦点或锁屏程序的就绪信号。
 

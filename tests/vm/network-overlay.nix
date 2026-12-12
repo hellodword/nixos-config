@@ -206,6 +206,7 @@ in
     format_provider_text = helpers["format_provider_text"]
 
     harness = helpers["NetworkHarness"](
+        continuous_probes="${common.continuousProbes}",
         client=client,
         peer=peer,
         target=target,
@@ -305,7 +306,7 @@ in
         harness.healthy()
         peer.succeed(
             "systemd-run --unit=exit-continuous --property=RuntimeDirectory=continuous "
-            "${common.fixture} continuous --origin exit"
+            "${common.continuousFixture} --origin exit"
         )
         harness.exit_continuous = True
         harness.traffic_checkpoint("healthy")
@@ -623,6 +624,6 @@ in
             direct_ready()
             tailnet()
 
-        harness.audit_final_observations(expected_flow_count=16)
+        harness.audit_final_observations()
   '';
 }

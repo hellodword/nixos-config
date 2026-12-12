@@ -88,6 +88,7 @@ class NetworkHarness:
         upstream,
         runtime,
         ca_cert,
+        continuous_probes,
         peer=None,
         container_healthy=None,
         container_blocked=None,
@@ -99,6 +100,10 @@ class NetworkHarness:
         self.peer = peer
         self.runtime = runtime
         self.ca_cert = ca_cert
+        self.continuous_probes = {
+            (probe["policy"], probe["family"], probe["protocol"]): probe["peer"]
+            for probe in json.loads(Path(continuous_probes).read_text(encoding="utf-8"))
+        }
         self.container_healthy = container_healthy
         self.container_blocked = container_blocked
         self.command_runner = command_runner
@@ -324,11 +329,16 @@ class NetworkHarness:
                 origin, policy, family, protocol = flow_key.split("/")
                 counter[origin, policy, family, protocol] += int(count)
 
-    def traffic_checkpoint(self, checkpoint_mode):
-        phase = f"phase-{len(self.traffic_phases)}-{checkpoint_mode}"
+    def continuous_senders(self):
         senders = [(self.client, "local", "continuous")]
         if self.exit_continuous and self.peer is not None:
             senders.append((self.peer, "exit", "exit-continuous"))
+        return senders
+
+    def traffic_checkpoint(self, checkpoint_mode):
+        phase = f"phase-{len(self.traffic_phases)}-{checkpoint_mode}"
+        senders = self.continuous_senders()
+        expected_labels = sorted("/".join(flow) for flow in self.continuous_probes)
         deadline = time.monotonic() + 45
 
         def budget():
@@ -349,7 +359,8 @@ class NetworkHarness:
                 code, text = node.execute("cat /run/continuous/*.json", timeout=budget())
                 states[origin] = [json.loads(line) for line in text.splitlines()] if code == 0 else []
             ready = all(
-                len(rows) == 8 and all(row["phase"] == phase and row["attempts"] >= 2 for row in rows)
+                sorted(row["flow"] for row in rows) == expected_labels
+                and all(row["phase"] == phase and row["attempts"] >= 2 for row in rows)
                 for rows in states.values()
             )
             if ready:
@@ -358,11 +369,10 @@ class NetworkHarness:
             time.sleep(0.1)
         if checkpoint_mode in ("healthy", "ipv4"):
             expected_flows = {
-                (origin, policy, family, protocol)
+                (origin, *flow)
                 for _, origin, _ in senders
-                for policy in ("direct", "proxy")
-                for family in (("4", "6") if checkpoint_mode == "healthy" else ("4",))
-                for protocol in ("tcp", "udp")
+                for flow in self.continuous_probes
+                if checkpoint_mode == "healthy" or flow[1] == "4"
             }
             while True:
                 self.sync_observations(budget())
@@ -474,10 +484,10 @@ class NetworkHarness:
         assert not observed, (phase, observed)
         self.traffic_checkpoint("transition")
 
-    def audit_final_observations(self, expected_flow_count):
-        self.client.succeed("systemctl stop continuous")
-        if self.exit_continuous and self.peer is not None:
-            self.peer.succeed("systemctl stop exit-continuous")
+    def audit_final_observations(self):
+        senders = self.continuous_senders()
+        for node, _, unit in senders:
+            node.succeed(f"systemctl stop {unit}")
         self.target.succeed(
             "flock --shared /run/observations.jsonl cp /run/observations.jsonl /run/observations-final.jsonl"
         )
@@ -495,10 +505,9 @@ class NetworkHarness:
                     ) from error
         continuous = [row for row in observations if row["data"].startswith("/continuous/")]
         expected = {
-            ("direct", "4"): "192.168.1.10",
-            ("direct", "6"): "2001:db8:10::10",
-            ("proxy", "4"): "192.168.1.20",
-            ("proxy", "6"): "2001:db8:10::20",
+            (origin, *flow): peer
+            for _, origin, _ in senders
+            for flow, peer in self.continuous_probes.items()
         }
         flows = Counter()
         connections = Counter()
@@ -509,14 +518,16 @@ class NetworkHarness:
             assert phase not in self.blocked_phases, "blocked phase leaked continuous traffic: " + str(
                 row
             )
-            assert row["peer"] == expected[policy, family], (
+            origin = instance.split("-", 1)[0]
+            flow = (origin, policy, family, protocol)
+            assert flow in expected, "unexpected continuous flow: " + str(row)
+            assert row["peer"] == expected[flow], (
                 "continuous traffic used an unexpected egress source: " + str(row)
             )
-            origin = instance.split("-", 1)[0]
-            flows[origin, policy, family, protocol] += 1
-            connections[origin, policy, family, protocol, instance, connection] += 1
-        assert len(flows) == expected_flow_count and min(flows.values()) >= 10, str(flows)
-        for flow in flows:
+            flows[flow] += 1
+            connections[(*flow, instance, connection)] += 1
+        for flow in expected:
+            assert flows[flow] >= 10, ("insufficient continuous observations", flow, flows[flow])
             assert any(
                 key[:4] == flow and count >= 2 for key, count in connections.items()
             ), "no reused socket for " + str(flow)

@@ -234,6 +234,7 @@ in
         ]
 
     harness = helpers["NetworkHarness"](
+        continuous_probes="${common.continuousProbes}",
         client=client,
         target=target,
         upstream=upstream,
@@ -855,6 +856,6 @@ in
             harness.user("dig @127.0.0.1 -p 5300 +short persisted.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("persisted.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
 
-        harness.audit_final_observations(expected_flow_count=8)
+        harness.audit_final_observations()
   '';
 }

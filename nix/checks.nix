@@ -3,8 +3,10 @@
   inputs,
   laptop,
   userName,
+  vmChecks,
 }:
 let
+  allVmChecks = vmChecks.laptop ++ vmChecks.remote;
   pythonCheck =
     name: paths: tools: command:
     let
@@ -337,7 +339,7 @@ rec {
         python3 ${../tests/integration/bwrap_sandbox.py} "$contract"
         touch "$out"
       '';
-  inherit (import ./vps-checks.nix { inherit inputs; }) vps vm-vps;
+  inherit (import ./vps-checks.nix { inherit inputs; }) vps;
   backup =
     pythonCheck "backup-behavior"
       [
@@ -402,47 +404,14 @@ rec {
     inherit pkgs userName;
     config = laptop.config;
   };
-  vm-network-local = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network-local.nix { inherit inputs; }
-  );
-  vm-network-overlay = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/network-overlay.nix { inherit inputs; }
-  );
-  vm-boot-persist = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/boot-persist.nix { inherit inputs; }
-  );
-  vm-sway = inputs.infra.lib.testing.mkTest pkgs (import ../tests/vm/sway.nix { inherit inputs; });
-  vm-backup = inputs.infra.lib.testing.mkTest pkgs (
-    import ../tests/vm/backup.nix { inherit inputs; }
-  );
-  vm-files = inputs.infra.lib.testing.mkTest pkgs (import ../tests/vm/files.nix { inherit inputs; });
   e2e = pkgs.linkFarm "nixos-vm-tests" (
-    map
-      (name: {
-        inherit name;
-        path = builtins.getAttr name {
-          inherit
-            vm-network-local
-            vm-network-overlay
-            vm-boot-persist
-            vm-sway
-            vm-backup
-            vm-files
-            vm-vps
-            ;
-        };
-      })
-      [
-        "vm-network-local"
-        "vm-network-overlay"
-        "vm-boot-persist"
-        "vm-sway"
-        "vm-backup"
-        "vm-files"
-        "vm-vps"
-      ]
+    map ({ name, value }: {
+      inherit name;
+      path = value;
+    }) allVmChecks
   );
 }
+// builtins.listToAttrs allVmChecks
 // import ../tests/configuration.nix {
   inherit
     pkgs

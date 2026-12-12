@@ -27,15 +27,9 @@ sudo bootctl list
 
 ## Flake 输入与子 Flake 依赖更新
 
-根仓库声明 **18 个 Flake 输入**。`infra` 指向仓内子 flake `./infra`，根 `nixpkgs` 跟随 `infra/nixpkgs`；`infra/flake.lock` 锁定共享的 `nixpkgs`、`treefmt-nix` 与跟随两者的 `oranc`。输入归类与更新通道由 `outputs.lib.ci.update`（[CI 清单](../nix/ci.nix)）统一声明，可运行 `nix run ./infra#ci -- explain` 查看实时归类，由[更新工作流](../.github/workflows/update.yml)调用 [reusable-update.yml](../.github/workflows/reusable-update.yml) 自动推进：
+根仓库的 `nixpkgs` 跟随 `./infra` 子 flake 的 `nixpkgs`。运行 `nix run ./infra#ci -- explain` 查看当前输入归类、自动更新通道和对应命令。定时更新和手动重跑都通过 GitHub Actions 的 **Update flake inputs** 入口。 [CI 工作流](ci.md#触发入口与更新通道)
 
-| 分类 / 通道 | 包含输入与锁文件 | 更新方式 |
-| --- | --- | --- |
-| `remote` 自动更新通道（`flake.lock`） | `nixpkgs-remote`、`colmena`、`cloudflare-ips-v4`、`cloudflare-ips-v6` | 定时或手动运行 `Update flake inputs`（`remote` 通道），以 `remote` 作用域验证 VPS 包集、部署器与 Cloudflare 回源白名单 |
-| `laptop-addons` 自动更新通道（`flake.lock`） | `arkenfox-userjs`、`reproducible-violentmonkey`、`catppuccin-fcitx5`、`nix-index-database`、`sing-box-geosite`、`sing-box-geoip` | 定时或手动运行 `Update flake inputs`（`laptop-addons` 通道），以 `laptop` 作用域验证浏览器/输入法/索引插件及路由规则集；仅 `sing-box-geosite` / `sing-box-geoip` 变化时不单独触发构建 |
-| `laptop-base` 自动更新通道（`infra/flake.lock` + `flake.lock`） | `./infra` 内的 `nixpkgs`，以及根仓的 `infra`、`home-manager`、`nixos-hardware` | 定时或手动运行 `Update flake inputs`（`laptop-base` 通道），同步推进核心 `nixpkgs`、Home Manager 与硬件配置并以 `laptop` 作用域完整验证。本地运行 `nix flake update nixpkgs --flake ./infra && nix flake update infra home-manager nixos-hardware` |
-| 跟随输入（followed） | 根仓 `nixpkgs`（跟随 `infra/nixpkgs`）及各输入内部 `follows` 绑定 | 随被跟随的目标输入自动同步，无需单独执行 `nix flake update` |
-| 按需手动输入（`manualInputs`） | `./infra` 内的 `treefmt-nix`、`oranc`，以及根仓的 `disko`、`impermanence`、`lanzaboote`、`sops-nix` | `./infra` 子输入执行 `nix flake update <名称> --flake ./infra && nix flake update infra`；根仓输入执行 `nix flake update <名称>` 并做针对性验证 |
+手动更新根输入时运行 `nix flake update <名称>`。手动更新子 flake 输入时运行 `nix flake update <名称> --flake ./infra`，接着运行 `nix flake update infra`，将根锁指向新的子 flake。
 
 锁文件仅通过 `nix flake lock` / `nix flake update` 更新（更新子目录 flake 时使用 `./infra` 或 `"git+file://$PWD?dir=infra"`）。本地推进依赖后，按 [验证指南](validation.md#配置求值) 执行对应范围的清单求值与行为检查：
 
