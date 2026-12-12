@@ -761,8 +761,9 @@ in
 
         with subtest("manual disconnect survives physical link changes"):
             client.succeed("network-lockdown disconnect")
+            offline = harness.arrival_count()
             harness.proxy_inactive()
-            harness.blocked()
+            harness.blocked(hold=True)
             client.succeed("nmcli connection down underlay")
             harness.offline_underlay()
             harness.proxy_inactive()
@@ -771,8 +772,8 @@ in
             client.succeed("network-policy reconcile-runtime")
             harness.proxy_inactive()
             assert "Disconnected" in client.succeed("network-lockdown status")
-            harness.blocked()
-            client.succeed("network-lockdown connect")
+            harness.blocked(hold=True)
+            harness.reconnect("network-lockdown connect", offline)
             harness.healthy()
 
         with subtest("abrupt mullvad-daemon loss preserves lockdown"):
@@ -796,20 +797,15 @@ in
         harness.healthy()
 
         with subtest("Physical link loss blocks continuous traffic until reconnection"):
-            count_received = "flock --shared /run/observations.jsonl grep -cF '/continuous/' /run/observations.jsonl"
-            harness.traffic_checkpoint("transition")
+            connected = harness.traffic_checkpoint("before-link-loss")
+            before = harness.arrival_count()
             client.succeed("nmcli connection down underlay")
-            before = int(target.succeed(count_received))
-            # Established TCP connections can queue data until the proxy stops.
-            # Check every arrival during the outage and forbid even late delivery
-            # of probes sent once the underlay and proxy are both offline.
-            harness.traffic_checkpoint("transition")
+            offline = harness.arrival_count()
+            stopping = harness.traffic_checkpoint("link-loss")
             harness.offline_underlay()
             harness.proxy_inactive()
-            harness.blocked()
-            after = int(target.succeed(count_received))
-            assert after == before, f"Target received {after - before} continuous probes while offline"
-            client.succeed("nmcli connection up underlay")
+            harness.blocked(hold=True)
+            harness.reconnect("nmcli connection up underlay", offline, before=before, resumable=(connected, stopping))
             harness.ready_underlay()
             harness.healthy()
 

@@ -161,7 +161,9 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 场景登记在 VM 清单中，CI 分组可用 `nix run ./infra#ci -- explain` 查看。 [VM 清单](../nix/vm-checks.nix)
 
-- `vm-network-local` 验证单机 Lockdown 启停、宿主与容器的本地访问、DNS 和 FakeIP 路由、配置热更新及故障恢复。物理链路断开期间，目标端不得收到任何持续探测流量。确认链路离线且代理停止后，阻断阶段发出的探测即使在重连后也不得送达。重启与断电场景覆盖 FakeIP 持久化和重新解析。 [FakeIP 与异常退出恢复](network.md#fakeip-与异常退出恢复)
+- `vm-network-local` 验证单机 Lockdown 启停、宿主与容器的本地访问、DNS 和 FakeIP 路由、配置热更新及故障恢复。重启与断电场景覆盖 [FakeIP 持久化和重新解析](network.md#fakeip-与异常退出恢复)。
+  - 手动断开后，即使物理链路恢复，所有持续探测仍须阻断，直至用户明确请求连接。阻断期间发出的探测在恢复后也不得送达。
+  - 物理链路意外中断期间，目标端不得收到任何持续探测。重连前检查 Lockdown 状态、内核出站和转发链的默认丢弃策略及实际阻断效果。只有掉线前已建立的 TCP 连接可在重连后经原授权出口续传一条待确认消息。发送端实例与连接、接收端连接及相邻序号必须吻合。新连接、UDP 以及确认链路离线且代理停止后发出的探测一律不得迟到。
 - `vm-network-overlay` 验证 Tailnet 注册、NAT 直连与 DERP 回退、双栈 Exit Node、IPv6 模式切换及跨节点链路恢复。两套网络 VM 都按发送端、阶段与流身份审计泄漏。
 - `vm-boot-persist` 验证签名 UKI 与 LUKS2 图形解锁，以及输入法、身份、Wi-Fi 和桌面设置在重启后的持久化。
 - `vm-sway` 验证桌面登录、布局、锁屏与交互，以及 Firejail 和 Bubblewrap 在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。

@@ -16,13 +16,13 @@ import uuid
 from .dns_fixture import Resolver, encrypted_server
 from .network_fixture import TCPServer, TCPServer6, UDPServer, dns_server, serve
 
-def record(kind, peer, data):
+def record(kind, peer, data, **details):
     with Path("/run/observations.jsonl").open("a") as handle:
         # The final snapshot takes a shared lock on this same file. Each
         # writer opens its own descriptor, so this also serializes threads.
         fcntl.flock(handle, fcntl.LOCK_EX)
         handle.write(json.dumps({"kind": kind, "peer": str(ipaddress.ip_address(peer[0])), "peerPort": peer[1],
-                                 "data": data.decode(errors="replace"), "time": time.monotonic()}) + "\n")
+                                 "data": data.decode(errors="replace"), "time": time.monotonic(), **details}) + "\n")
         handle.flush()
 
 
@@ -142,10 +142,11 @@ def main():
                     sock.sendto(self.client_address[0].encode(), self.client_address)
             class PersistentTCP(socketserver.StreamRequestHandler):
                 def handle(self):
+                    stream = uuid.uuid4().hex
                     self.request.settimeout(60)
                     try:
                         while data := self.rfile.readline(4096):
-                            record("tcp", self.client_address, data)
+                            record("tcp", self.client_address, data, stream=stream)
                             self.wfile.write(self.client_address[0].encode() + b"\n")
                     except OSError:
                         pass
