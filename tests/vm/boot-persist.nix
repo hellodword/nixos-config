@@ -145,7 +145,7 @@ in
         machine.wait_until_succeeds(process("sway"), timeout=180)
         gui["wait_for_session"](machine, "sway", machine.session_command)
         machine.wait_until_succeeds(
-            machine.session_query("systemctl --user is-active graphical-session.target site-sway.target"),
+            machine.session_query("systemctl --user is-active graphical-session.target && systemctl --user is-active site-sway.target"),
             timeout=60,
         )
         machine.inhibit_idle()
@@ -253,6 +253,13 @@ in
         )
         assert user(machine, "timeout 15 secret-tool lookup purpose desktop-test").strip() == "wallet-fixture"
 
+        user(
+            machine,
+            "cd ~/.config/gtk-2.0 && test -f gtkrc && test ! -L gtkrc && test -w gtkrc && "
+            "test \"$(stat -c %a gtkrc)\" = 600 && cmp /etc/gtk-2.0/gtkrc gtkrc && "
+            "tmp=$(mktemp ./gtkrc.XXXXXX) && "
+            "sed 's/^gtk-font-name=.*/gtk-font-name=\"Noto Sans 12\"/' gtkrc > \"$tmp\" && mv \"$tmp\" gtkrc",
+        )
         assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,10,")
         assert user(machine, "kreadconfig6 --file kdeglobals --group General --key fixed").startswith("Sarasa Term SC,11,")
         user(machine, "kwriteconfig6 --file ~/.config/kdeglobals --group General --key font 'Noto Sans,12,-1,5,50,0,0,0,0,0'")
@@ -293,6 +300,7 @@ in
         assert_kconfig_links(machine)
         assert user(machine, "kreadconfig6 --file kdeglobals --group VMTest --key State").strip() == "first-login"
         assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,12,")
+        user(machine, "grep -Fx 'gtk-font-name=\"Noto Sans 12\"' ~/.config/gtk-2.0/gtkrc")
         assert user(machine, "kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name").strip() == "Noto Sans 10"
         user(
             machine,

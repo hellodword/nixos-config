@@ -16,6 +16,13 @@ let
     gtk-cursor-theme-name = userHome.home.pointerCursor.name;
     gtk-cursor-theme-size = userHome.home.pointerCursor.size;
   };
+  gtk2TmpfilesArgument = lib.strings.escapeC [
+    " "
+    "\t"
+    "\n"
+    "\r"
+    "\\"
+  ] (lib.replaceStrings [ "%" ] [ "%%" ] config.environment.etc."gtk-2.0/gtkrc".text);
   swayService = command: {
     wantedBy = [ "site-sway.target" ];
     partOf = [
@@ -201,7 +208,8 @@ in
       '';
     };
     systemd.user.tmpfiles.rules = [
-      "C %h/.config/gtk-2.0/gtkrc 0600 - - - ${config.environment.etc."gtk-2.0/gtkrc".source}"
+      # Seed a writable file as the session user, who cannot copy store ownership.
+      "f %h/.config/gtk-2.0/gtkrc 0600 - - - ${gtk2TmpfilesArgument}"
     ];
     systemd.user.targets.site-sway = {
       bindsTo = [ "graphical-session.target" ];
