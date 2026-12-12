@@ -794,15 +794,23 @@ in
                 client.succeed("systemctl restart mullvad-daemon site-network-connect")
         harness.healthy()
 
-        harness.traffic_checkpoint("transition")
-        client.succeed("nmcli connection down underlay")
-        harness.blocked()
-        harness.offline_underlay()
-        harness.proxy_inactive()
-        harness.traffic_checkpoint("transition")
-        client.succeed("nmcli connection up underlay")
-        harness.ready_underlay()
-        harness.healthy()
+        with subtest("Physical link loss blocks continuous traffic until reconnection"):
+            count_received = "flock --shared /run/observations.jsonl grep -cF '/continuous/' /run/observations.jsonl"
+            harness.traffic_checkpoint("transition")
+            client.succeed("nmcli connection down underlay")
+            before = int(target.succeed(count_received))
+            # Established TCP connections can queue data until the proxy stops.
+            # Check every arrival during the outage and forbid even late delivery
+            # of probes sent once the underlay and proxy are both offline.
+            harness.traffic_checkpoint("transition")
+            harness.offline_underlay()
+            harness.proxy_inactive()
+            harness.blocked()
+            after = int(target.succeed(count_received))
+            assert after == before, f"Target received {after - before} continuous probes while offline"
+            client.succeed("nmcli connection up underlay")
+            harness.ready_underlay()
+            harness.healthy()
 
         persistent = {"rules": [{"domain": "persisted.policy.example", "outbound": "direct"}]}
         client.succeed(
