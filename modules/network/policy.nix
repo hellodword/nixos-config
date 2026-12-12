@@ -457,12 +457,12 @@ in
     services.udev.extraRules = ''
       ACTION=="add", SUBSYSTEM=="net", ENV{INTERFACE}!="veth*", RUN+="${requestReconcile}"
     '';
-    environment.etc."gai.conf".text = ''
-      precedence ::1/128       50
-      precedence ::/0          40
-      precedence 2002::/16     30
-      precedence ::/96         20
-      precedence ::ffff:0:0/96 100
-    '';
+    networking.getaddrinfo.precedence = {
+      "::1/128" = 50;
+      "::/0" = 40;
+      "2002::/16" = 30;
+      "::/96" = 20;
+      "::ffff:0:0/96" = 100;
+    };
   };
 }

@@ -75,7 +75,6 @@ in
         ];
       };
     };
-    networking.resolvconf.enable = false;
     networking.nameservers = lib.mkForce [ ];
     networking.dhcpcd.extraConfig = "nohook resolv.conf";
     # Keep DHCP/RA resolvers out of the policy resolver's routing domains.

@@ -82,7 +82,6 @@ in
         ];
         services.tailscale.openFirewall = true;
         services.tailscale.package = wrappedTailscale;
-        networking.firewall.allowedUDPPorts = tailscalePorts;
         networking.nftables.tables.site-tailnet = {
           family = "inet";
           content = ''
