@@ -21,22 +21,29 @@ def record(kind, peer, data, **details):
         # The final snapshot takes a shared lock on this same file. Each
         # writer opens its own descriptor, so this also serializes threads.
         fcntl.flock(handle, fcntl.LOCK_EX)
+        if data.startswith(b"/continuous/"):
+            try:
+                details["window"] = Path("/tmp/shared/traffic-window").read_text()
+            except OSError as error:
+                # Keep the delivery visible to the audit even if its timing is unknown.
+                details["window"] = None
+                details["windowError"] = str(error)
         handle.write(json.dumps({"kind": kind, "peer": str(ipaddress.ip_address(peer[0])), "peerPort": peer[1],
                                  "data": data.decode(errors="replace"), "time": time.monotonic(), **details}) + "\n")
         handle.flush()
 
 
-def continuous(host, policy, protocol, instance, state):
+def continuous(host, policy, protocol, instance, state, initial_phase):
     family = socket.AF_INET6 if ":" in host else socket.AF_INET
     label = f"{policy}/{6 if family == socket.AF_INET6 else 4}/{protocol}"
     connection = sequence = attempts = received = 0
     local = None
-    phase = "boot"
+    phase = initial_phase
     status = state / (label.replace("/", "-") + ".json")
 
     def begin():
         nonlocal phase, attempts, received
-        current = (state / "phase").read_text().strip() if (state / "phase").exists() else "boot"
+        current = (state / "phase").read_text().strip() if (state / "phase").exists() else initial_phase
         if phase != current:
             phase, attempts, received = current, 0, 0
 
@@ -92,6 +99,7 @@ def main():
     parser.add_argument("--cert")
     parser.add_argument("--key")
     parser.add_argument("--origin", default="local")
+    parser.add_argument("--initial-phase", default="boot")
     parser.add_argument("--probes", type=Path)
     args = parser.parse_args()
     if args.mode == "continuous":
@@ -104,7 +112,7 @@ def main():
         for probe in json.loads(args.probes.read_text(encoding="utf-8")):
             worker = threading.Thread(
                 target=continuous,
-                args=(probe["host"], probe["policy"], probe["protocol"], instance, state),
+                args=(probe["host"], probe["policy"], probe["protocol"], instance, state, args.initial_phase),
                 daemon=True,
             )
             worker.start()
@@ -129,7 +137,11 @@ def main():
                 def handle(self):
                     self.request.settimeout(3)
                     try:
-                        data = self.request.recv(4096)
+                        if args.mode == "target":
+                            with self.request.makefile("rb") as reader:
+                                data = reader.readline(4096)
+                        else:
+                            data = self.request.recv(4096)
                         record("tcp", self.client_address, data)
                         body = self.client_address[0].encode()
                         self.request.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)

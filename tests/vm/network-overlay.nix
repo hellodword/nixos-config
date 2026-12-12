@@ -223,6 +223,10 @@ in
         peer.start()
         peer.wait_for_unit("tailscaled.service")
         harness.start_client()
+        client.wait_for_unit("multi-user.target")
+        client.succeed("test ! -e /run/provider.json")
+        harness.proxy_inactive()
+        harness.blocked(hold=True)
 
         provider = make_provider("${common.tlsCA}")
         harness.apply_initial_provider(provider)
@@ -304,12 +308,7 @@ in
         peer.wait_until_succeeds("tailscale set --accept-dns=true --exit-node=" + client4, timeout=60)
         harness.exit_active = True
         harness.healthy()
-        peer.succeed(
-            "systemd-run --unit=exit-continuous --property=RuntimeDirectory=continuous "
-            "${common.continuousFixture} --origin exit"
-        )
-        harness.exit_continuous = True
-        harness.traffic_checkpoint("healthy")
+        harness.traffic_checkpoint("healthy", start_exit="${common.continuousFixture}")
 
         def exit_dns():
             for transport in ("", "+tcp"):
@@ -429,20 +428,19 @@ in
             finally:
                 upstream.succeed("nft delete table ip peer_udp_block")
 
-        harness.traffic_checkpoint("transition")
+        harness.traffic_checkpoint("transition", ipv4_only=True)
         with subtest("Off-link TCP and UDP replies reach marked IPv6 sockets while Mullvad is disconnected"):
-            client.succeed("network-lockdown disconnect")
-            try:
-                client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
-                harness.proxy_inactive()
-                direct_ready()
-                tailnet(ipv6=False)
-                peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
-                harness.blocked()
-                client.fail("ip -6 route get 2001:db8:20::20")
-                harness.opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
-            finally:
-                client.succeed("network-lockdown connect")
+            offline = harness.disconnect("network-lockdown disconnect")
+            client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
+            harness.proxy_inactive()
+            direct_ready()
+            tailnet(ipv6=False)
+            peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
+            harness.blocked(hold=True)
+            client.fail("ip -6 route get 2001:db8:20::20")
+            harness.opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
+            harness.reconnect("network-lockdown connect", offline, ipv4_only=True)
+            ipv4_healthy()
 
         harness.traffic_checkpoint("transition")
         with subtest("Tailscale uses direct public IPv4 through SNAT with physical IPv6 disabled"):
@@ -599,7 +597,7 @@ in
         with subtest("Cold reboot without provider.json resets ipv6 to underlay while preserving Tailnet rescue and Lockdown"):
             harness.traffic_checkpoint("power-transition")
             runtime["release_guest"](client)
-            client.start()
+            harness.boot_client()
             client.wait_for_unit("multi-user.target")
             client.wait_for_unit("tailscaled.service")
             client.succeed("test ! -e /run/provider.json")
@@ -614,9 +612,9 @@ in
             direct_ready()
             tailnet(ipv6=False)
             peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
-            harness.blocked()
+            harness.blocked(hold=True)
 
-            client.succeed("install -m600 /dev/null /run/provider.json; echo " + valid_provider_text + " > /run/provider.json; network-policy apply")
+            harness.activate_provider(valid_provider_text)
             ipv4_healthy()
             harness.traffic_checkpoint("transition")
             client.succeed("network-ipv6 on")

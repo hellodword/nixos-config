@@ -132,6 +132,8 @@ in
     }:
     {
       imports = [ (import ./background.nix { scenario = "network"; }) ];
+      # The receiver samples the client's current delivery window on each probe.
+      virtualisation.sharedDirectories.shared.cache = "never";
       virtualisation.memorySize = 1536;
       virtualisation.cores = 2;
       networking.useDHCP = false;

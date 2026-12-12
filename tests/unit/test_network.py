@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from tests.support import load_script
+from tests.vm.network_common import audit_observations
 
 renderer = load_script("network/render.py")
 runtime = load_script("network/runtime_policy.py")
@@ -38,6 +39,78 @@ def fifo_timeout():
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous_handler)
+
+
+class TrafficAudit(unittest.TestCase):
+    def test_link_recovery_manual_disconnect_and_reboot(self):
+        checkpoints = []
+        local, peer = "local-first", "exit-peer"
+        sources = {"4": "192.168.1.10", "6": "2001:db8:10::10"}
+        expected = {(origin, "direct", family, kind): sources[family]
+                    for origin in ("local", "exit") for family in sources for kind in ("tcp", "udp")}
+
+        def checkpoint(mode, *, instance=local, **details):
+            phase = f"{len(checkpoints)}-{mode}"
+            senders = {
+                origin: [{"instance": sender, "flow": f"direct/{family}/{kind}", "phase": phase}
+                         for family in sources for kind in ("tcp", "udp")]
+                for origin, sender in (("local", instance), ("exit", peer))
+            }
+            checkpoints.append({"phase": phase, "mode": mode, "senders": senders, **details})
+            return phase
+
+        def received(phase, window, seq, kind="tcp", sender=local, connection=1, family="4"):
+            return {"kind": kind, "window": window, "peer": sources[family], "peerPort": 8241,
+                    "stream": f"{sender}-{family}-{connection}" if kind == "tcp" else None,
+                    "data": f"/continuous/direct/{family}/{kind}/{sender}/{connection}/{phase}/{seq}\n"}
+
+        checkpoint("blocked")
+        start = checkpoint("activate")
+        online = checkpoint("before-link-loss")
+        rows = [received(online, start, seq, kind, sender, family=family)
+                for seq in range(1, 13) for kind in ("tcp", "udp") for sender in (local, peer)
+                for family in sources]
+        loss = len(rows)
+        stopping = checkpoint("link-loss")
+        blocked = checkpoint("blocked", outage=dict(before=loss, offline=loss, resume=loss,
+                                                     resumable=(online, stopping)))
+        recovery = checkpoint("recovery")
+        pending = received(online, recovery, 13)
+        rows += [pending, received(recovery, recovery, 14, connection=2)]
+        manual = len(rows)
+        disconnected = checkpoint("blocked", outage=dict(before=0, offline=manual, resume=manual, resumable=()))
+        connect = checkpoint("recovery", ipv4_only=True)
+        rows.append(received(connect, connect, 15, connection=3))
+        underlay = checkpoint("ipv4")
+        rows.append(received(underlay, connect, 16, connection=3))
+        checkpoint("power-transition")
+        checkpoint("blocked", instance="local-next")
+        restart = checkpoint("activate", instance="local-next")
+        rows.append(received(restart, restart, 1, sender="local-next"))
+        audit_observations(rows, checkpoints, expected)
+
+        # Substitute one delivery at a time, preserving all receiver positions.
+        for case, position, replacement in (
+            ("during outage", loss, pending | {"window": "closed"}),
+            ("wrong exit", loss + 1, rows[loss + 1] | {"peer": "192.168.1.20"}),
+            ("new sender", loss, received(online, recovery, 13, sender="local-next")),
+            ("new socket", loss, received(online, recovery, 13, connection=2) | {"stream": pending["stream"]}),
+            ("new receiver stream", loss, pending | {"stream": "another"}),
+            ("repeated sequence", loss, received(online, recovery, 12)),
+            ("missing request", loss, received(online, recovery, 14)),
+            ("second continuation", loss + 1, received(stopping, recovery, 14)),
+            ("UDP", loss, received(stopping, recovery, 13, "udp")),
+            ("stable block", loss, received(blocked, recovery, 13)),
+            ("manual disconnect", manual, received(recovery, connect, 15, connection=2)),
+            ("exit node", manual, received(disconnected, connect, 13, sender=peer)),
+            ("boot UDP", manual, received("boot", connect, 13, "udp")),
+            ("IPv6 during reconnect", manual, received(connect, connect, 13, "udp", peer, family="6")),
+            ("IPv6 in IPv4 mode", manual + 1, received(underlay, connect, 13, family="6")),
+            ("stale sender after reboot", manual + 2, received(restart, restart, 17)),
+            ("lost HTTP reply", manual, {"data": f"GET /blocked/local/{disconnected}/compose/1 HTTP/1.1\r\n"}),
+        ):
+            with self.subTest(case=case), self.assertRaises(AssertionError):
+                audit_observations(rows[:position] + [replacement] + rows[position + 1:], checkpoints, expected)
 
 
 class NetworkConfiguration(unittest.TestCase):

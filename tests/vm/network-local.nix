@@ -221,7 +221,7 @@ in
             + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"',
         )
 
-    def container_blocked_checks():
+    def container_blocked_checks(probe):
         client.wait_until_succeeds(
             "test \"$(docker inspect -f '{{.State.Running}}' ordinary 2>/dev/null)\" = true && "
             f"app_id=$({compose_command} ps -q app) && test -n \"$app_id\" && "
@@ -229,8 +229,8 @@ in
             timeout=60,
         )
         return [
-            f"! {command} curl --max-time 4 -sSf http://198.51.100.30:18080/container-blocked"
-            for command in ("docker exec ordinary", compose_exec)
+            command + " sh -c " + shlex.quote(probe(origin, "198.51.100.30", timeout=4))
+            for origin, command in (("docker", "docker exec ordinary"), ("compose", compose_exec))
         ]
 
     harness = helpers["NetworkHarness"](
@@ -405,7 +405,7 @@ in
             client.wait_for_unit("multi-user.target")
             client.succeed("test ! -e /run/provider.json")
             harness.proxy_inactive()
-            harness.blocked()
+            harness.blocked(hold=True)
             client.succeed("ip link set eth2 up", "ip -4 route add default dev eth2 metric 1")
             try:
                 client.succeed("test -e /sys/class/net/eth2/device && test -z \"$(ip -4 -o addr show dev eth2 scope global)\"")
@@ -760,8 +760,7 @@ in
             harness.healthy()
 
         with subtest("manual disconnect survives physical link changes"):
-            client.succeed("network-lockdown disconnect")
-            offline = harness.arrival_count()
+            offline = harness.disconnect("network-lockdown disconnect")
             harness.proxy_inactive()
             harness.blocked(hold=True)
             client.succeed("nmcli connection down underlay")
@@ -799,8 +798,7 @@ in
         with subtest("Physical link loss blocks continuous traffic until reconnection"):
             connected = harness.traffic_checkpoint("before-link-loss")
             before = harness.arrival_count()
-            client.succeed("nmcli connection down underlay")
-            offline = harness.arrival_count()
+            offline = harness.disconnect("nmcli connection down underlay")
             stopping = harness.traffic_checkpoint("link-loss")
             harness.offline_underlay()
             harness.proxy_inactive()
@@ -824,7 +822,7 @@ in
             harness.opaque_egress(persistent_fake6, {"192.168.1.10", "2001:db8:10::10"})
             harness.traffic_checkpoint("power-transition")
             runtime["release_guest"](client, crash=not preserve_fakeip)
-            client.start()
+            harness.boot_client()
             client.wait_for_unit("multi-user.target")
             client.wait_for_unit("lan-discovery-probe.service")
             client.wait_for_open_port(1716)
@@ -841,9 +839,9 @@ in
             client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
             client.succeed("test -s /var/log/mullvad-vpn/daemon.log.1.gz")
             harness.proxy_inactive()
-            harness.blocked()
+            harness.blocked(hold=True)
             harness.ready_underlay()
-            client.succeed("install -m600 /dev/null /run/provider.json; echo " + provider_text + " > /run/provider.json; network-policy apply")
+            harness.activate_provider(provider_text)
             local_ipv4_healthy()
             harness.traffic_checkpoint("transition")
             client.succeed("network-ipv6 on")

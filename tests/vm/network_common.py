@@ -79,11 +79,21 @@ def format_provider_text(provider):
     return shlex.quote("// synthetic nodes\n" + json.dumps(provider))
 
 
-def audit_outage(continuous, phases, *, before, offline, resume, resumable):
+def continuous_records(observations):
+    for row in observations:
+        data = row["data"]
+        assert not data.startswith("GET /blocked/"), ("blocked HTTP request delivered", row)
+        if data.startswith("/continuous/"):
+            assert row["window"] and row["window"] != "closed", ("delivery outside an open window", row)
+            yield row
+
+
+def audit_outage(continuous, phases, recovery, *, before, offline, resume, resumable):
     # Receiver positions and sender phases are independent. A request can still
     # carry the phase it read just before the physical link went down.
     assert before <= offline == resume <= len(continuous), (before, offline, resume)
     streams = {}
+    continued = set()
     for index, row in enumerate(continuous):
         _, _, policy, family, protocol, instance, connection, phase, seq = row["data"].strip().split("/")
         key = (policy, family, protocol, instance, connection, row.get("stream"), row["peer"], row["peerPort"])
@@ -92,14 +102,68 @@ def audit_outage(continuous, phases, *, before, offline, resume, resumable):
                 streams[key] = int(seq)
         elif phase in phases:
             # Each sender waits for a reply before writing its next request.
-            assert phase in resumable and row["kind"] == "tcp" and key in streams, (
+            assert row["window"] == recovery and phase in resumable and key in streams, (
                 "unexpected late delivery", row
             )
             previous = streams.pop(key)
             assert int(seq) == previous + 1, ("nonconsecutive TCP continuation", previous, row)
+            continued.add(index)
+    return continued
+
+
+def audit_observations(observations, checkpoints, expected):
+    """Match each delivery to its sender lifetime and the receiver's open window."""
+    continuous = list(continuous_records(observations))
+    active = {}
+    registered = {}
+    windows = {}
+    ipv4_phases = set()
+    continued = set()
+    window = previous_mode = None
+    for index, entry in enumerate(checkpoints):
+        phase, mode = entry["phase"], entry["mode"]
+        if mode in ("activate", "recovery"):
+            window = phase
+        if mode == "ipv4" or entry.get("ipv4_only"):
+            ipv4_phases.add(phase)
+        windows[phase] = None if mode == "blocked" else window
+        for origin, states in entry["senders"].items():
+            instances = {state["instance"] for state in states}
+            assert len(instances) == 1, ("inconsistent probe instances", entry)
+            instance = instances.pop()
+            if origin in active:
+                reboot = origin == "local" and previous_mode == "power-transition"
+                assert (active[origin] != instance) == reboot, ("unexpected sender lifetime", entry)
+            active[origin] = instance
+            registered[phase, instance] = origin
+        if "outage" in entry:
+            recovery = checkpoints[index + 1]
+            assert recovery["mode"] == "recovery", recovery
+            continued.update(audit_outage(continuous, windows, recovery["phase"], **entry["outage"]))
+        previous_mode = mode
+
+    flows, connections = Counter(), Counter()
+    for index, row in enumerate(continuous):
+        _, _, policy, family, protocol, instance, connection, phase, _seq = row["data"].strip().split("/")
+        assert (phase, instance) in registered, ("unregistered sender or phase", row)
+        assert index in continued or windows[phase] == row["window"], ("delivery outside sender window", row)
+        assert family == "4" or phase not in ipv4_phases, ("IPv6 application traffic in IPv4-only phase", row)
+        flow = (registered[phase, instance], policy, family, protocol)
+        assert row["kind"] == protocol and flow in expected, ("unexpected continuous flow", row)
+        assert row["peer"] == expected[flow], ("unexpected egress source", row)
+        flows[flow] += 1
+        connections[(*flow, instance, connection)] += 1
+    for flow in expected:
+        assert flows[flow] >= 10, ("insufficient continuous observations", flow, flows[flow])
+        assert any(
+            key[:4] == flow and count >= 2 for key, count in connections.items()
+        ), "no reused socket for " + str(flow)
+    return flows
 
 
 class NetworkHarness:
+    publish_window = "mv /tmp/shared/traffic-window.pending /tmp/shared/traffic-window"
+
     def __init__(
         self,
         *,
@@ -131,10 +195,11 @@ class NetworkHarness:
         self.exit_continuous = False
         self.containers_active = False
         self.traffic_phases = []
-        self.blocked_phases = set()
         self.obs_offset = 0
         self.obs_by_phase: dict[str, Counter[tuple[str, str, str, str]]] = {}
-        self.obs_sync_file = Path(target.shared_dir) / "obs-sync.json"
+        self.obs_sync_file = Path(target.shared_dir) / "obs-sync.jsonl"
+        self.window = Path(target.shared_dir) / "traffic-window"
+        self.pending_window = self.window.with_suffix(".pending")
 
     def guests(self):
         if self.peer is not None:
@@ -183,8 +248,13 @@ class NetworkHarness:
         self.upstream.wait_for_unit("proxy.service")
         self.upstream.wait_for_open_port(24001)
 
-    def start_client(self):
+    def boot_client(self):
+        self.pending_window.write_text("closed")
+        self.pending_window.replace(self.window)
         self.client.start()
+
+    def start_client(self):
+        self.boot_client()
         self.client.wait_for_unit("site-network-routing.service")
         self.verify_base_security()
         self.ready_underlay()
@@ -238,12 +308,15 @@ class NetworkHarness:
                         f"{prefix}dig @{server} {transport} +time=3 +tries=1 +short {name} A | grep -Fx {expected}",
                     )
 
-    def apply_initial_provider(self, provider):
-        provider_text = format_provider_text(provider)
+    def activate_provider(self, provider_text):
         self.client.succeed(
             "install -m600 /dev/null /run/provider.json; echo " + provider_text + " > /run/provider.json"
         )
-        self.client.succeed("network-policy apply")
+        self.traffic_checkpoint("activate", resume="network-policy apply")
+
+    def apply_initial_provider(self, provider):
+        provider_text = format_provider_text(provider)
+        self.activate_provider(provider_text)
         self.client.wait_until_succeeds(
             "test $(systemctl show site-network-connect -p Result --value) = success"
         )
@@ -303,51 +376,17 @@ class NetworkHarness:
         assert all(source in expected for source in observed), (address, expected, observed)
 
     def sync_observations(self, timeout):
-        self.obs_sync_file.unlink(missing_ok=True)
-        reader = "\n".join(
-            [
-                "import json, os",
-                "p = '/run/observations.jsonl'",
-                f"off = {self.obs_offset}",
-                "counts = {}",
-                "if os.path.exists(p):",
-                "    with open(p, 'rb') as f:",
-                "        f.seek(off)",
-                "        chunk = f.read()",
-                "        end = chunk.rfind(b'\\n')",
-                "        if end >= 0:",
-                "            for raw in chunk[:end + 1].split(b'\\n'):",
-                "                if not raw:",
-                "                    continue",
-                "                data = json.loads(raw)['data']",
-                "                if not data.startswith('/continuous/'):",
-                "                    continue",
-                "                _, _, policy, family, protocol, instance, _conn, row_phase, _seq = data.strip().split('/')",
-                "                origin = instance.split('-', 1)[0]",
-                "                phase_counts = counts.setdefault(row_phase, {})",
-                "                key = f'{origin}/{policy}/{family}/{protocol}'",
-                "                phase_counts[key] = phase_counts.get(key, 0) + 1",
-                "            off += end + 1",
-                "tmp = '/tmp/shared/.obs-sync.tmp'",
-                "with open(tmp, 'w', encoding='utf-8') as out:",
-                "    json.dump({'offset': off, 'counts': counts}, out)",
-                "os.replace(tmp, '/tmp/shared/obs-sync.json')",
-            ]
-        )
-        code, output = self.target.execute(
-            "flock --shared /run/observations.jsonl python3 -c " + shlex.quote(reader),
+        self.target.succeed(
+            "flock --shared /run/observations.jsonl "
+            f"tail -c +{self.obs_offset + 1} /run/observations.jsonl > /tmp/shared/obs-sync.jsonl",
             timeout=timeout,
         )
-        if code == 124:
-            return
-        assert code == 0, (code, output)
-        payload = json.loads(self.obs_sync_file.read_text(encoding="utf-8"))
-        self.obs_offset = int(payload["offset"])
-        for row_phase, phase_counts in payload["counts"].items():
-            counter = self.obs_by_phase.setdefault(row_phase, Counter())
-            for flow_key, count in phase_counts.items():
-                origin, policy, family, protocol = flow_key.split("/")
-                counter[origin, policy, family, protocol] += int(count)
+        batch = self.obs_sync_file.read_bytes()
+        self.obs_offset += len(batch)
+        for row in continuous_records(map(json.loads, batch.splitlines())):
+            _, _, policy, family, protocol, instance, _conn, phase, _seq = row["data"].strip().split("/")
+            counter = self.obs_by_phase.setdefault(phase, Counter())
+            counter[instance.split("-", 1)[0], policy, family, protocol] += 1
 
     def continuous_senders(self):
         senders = [(self.client, "local", "continuous")]
@@ -355,8 +394,14 @@ class NetworkHarness:
             senders.append((self.peer, "exit", "exit-continuous"))
         return senders
 
-    def traffic_checkpoint(self, checkpoint_mode, *, resume=None):
+    def traffic_checkpoint(self, checkpoint_mode, *, resume=None, start_exit=None, ipv4_only=False):
         phase = f"phase-{len(self.traffic_phases)}-{checkpoint_mode}"
+        if start_exit is not None:
+            self.peer.succeed(
+                "systemd-run --unit=exit-continuous --property=RuntimeDirectory=continuous "
+                f"{start_exit} --origin exit --initial-phase {phase}"
+            )
+            self.exit_continuous = True
         senders = self.continuous_senders()
         expected_labels = sorted("/".join(flow) for flow in self.continuous_probes)
         deadline = time.monotonic() + 45
@@ -366,16 +411,19 @@ class NetworkHarness:
             assert value > 0, phase
             return min(10, value)
 
-        for node, _, unit in senders:
+        # Queue the request before the peer changes phase. The target still
+        # requires silence until the client dispatches the command.
+        if resume is not None:
+            self.pending_window.write_text(phase)
+        for node, _, unit in reversed(senders):
             switch = (
                 f"systemctl is-active {unit} && printf %s {phase} > /run/continuous/phase.pending && "
                 "mv /run/continuous/phase.pending /run/continuous/phase"
             )
-            if resume is None:
-                node.succeed(switch, timeout=budget())
+            if resume is not None and node is self.client:
+                node.succeed(f"{switch} && {self.publish_window} && exec {resume}")
             else:
-                assert len(senders) == 1
-                node.succeed(f"{switch} && exec {resume}")
+                node.succeed(switch, timeout=budget())
         while True:
             states = {}
             for node, origin, unit in senders:
@@ -406,11 +454,13 @@ class NetworkHarness:
                 assert time.monotonic() < deadline, (phase, observed)
                 time.sleep(0.1)
         if checkpoint_mode == "blocked":
-            self.blocked_phases.add(phase)
             self.sync_observations(budget())
             observed = self.obs_by_phase.get(phase)
             assert not observed, (phase, observed)
-        self.traffic_phases.append({"phase": phase, "senders": states})
+        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states}
+        if ipv4_only:
+            entry["ipv4_only"] = True
+        self.traffic_phases.append(entry)
         (Path(self.client.out_dir) / "traffic-phases.json").write_text(
             json.dumps(self.traffic_phases, indent=2)
         )
@@ -481,23 +531,30 @@ class NetworkHarness:
     def blocked(self, *, hold=False):
         phase = self.traffic_checkpoint("blocked")
         hosts = ("192.0.2.30", "198.51.100.30", "[2001:db8:1::30]", "[2001:db8:2::30]")
+        scenario = "overlay" if self.peer is not None else "local"
+
+        def probe(origin, host, timeout=6):
+            url = f"http://{host}:18080/blocked/{scenario}/{phase}/{origin}/{hosts.index(host)}"
+            # Interpret curl's connect and timeout errors inside the application
+            # environment, leaving su and container execution failures visible.
+            return (
+                f"rc=0; curl --noproxy '*' --max-time {timeout} -sSf '{url}' || rc=$?; "
+                'test "$rc" = 7 || test "$rc" = 28'
+            )
+
         client_checks = [
-            "su -s /bin/sh desktop -c "
-            + shlex.quote(f"! curl --noproxy '*' --max-time 6 -sSf http://{host}:18080/check")
+            "su -s /bin/sh desktop -c " + shlex.quote(probe("desktop", host))
             for host in hosts
         ]
         if self.containers_active and self.container_blocked is not None:
-            client_checks.extend(self.container_blocked())
+            client_checks.extend(self.container_blocked(probe))
         self.client.succeed(
             'pids=""; '
             + " ".join(f'({check}) & pids="$pids $!";' for check in client_checks)
             + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"'
         )
         if self.exit_active and self.peer is not None:
-            peer_checks = [
-                f"! curl --noproxy '*' --max-time 6 -sSf http://{host}:18080/exit-blocked"
-                for host in hosts
-            ]
+            peer_checks = [probe("exit", host) for host in hosts]
             self.peer.succeed(
                 'pids=""; '
                 + " ".join(f'({check}) & pids="$pids $!";' for check in peer_checks)
@@ -514,7 +571,12 @@ class NetworkHarness:
             "flock --shared /run/observations.jsonl grep -cF '/continuous/' /run/observations.jsonl"
         ))
 
-    def reconnect(self, command, offline, *, before=0, resumable=()):
+    def disconnect(self, command):
+        self.pending_window.write_text("closed")
+        self.client.succeed(f"{command} && {self.publish_window}")
+        return self.arrival_count()
+
+    def reconnect(self, command, offline, *, before=0, resumable=(), ipv4_only=False):
         status = self.client.succeed("network-lockdown status")
         assert status.strip().endswith("Block traffic when the VPN is disconnected: on"), status
         rules = json.loads(self.client.succeed("nft -j list table inet mullvad"))
@@ -523,12 +585,13 @@ class NetworkHarness:
             if (chain := item.get("chain", {})).get("type") == "filter" and chain.get("policy") == "drop"
         }
         assert {"output", "forward"} <= drops, drops
+        self.target.succeed("test \"$(cat /tmp/shared/traffic-window)\" = closed")
         resume = self.arrival_count()
         assert resume == offline, f"Target received {resume - offline} continuous probes while offline"
         self.traffic_phases[-1]["outage"] = {
             "before": before, "offline": offline, "resume": resume, "resumable": resumable,
         }
-        self.traffic_checkpoint("recovery", resume=command)
+        self.traffic_checkpoint("recovery", resume=command, ipv4_only=ipv4_only)
 
     def audit_final_observations(self):
         senders = self.continuous_senders()
@@ -549,44 +612,16 @@ class NetworkHarness:
                     raise AssertionError(
                         f"{observation_file}:{number}: column {error.colno}: {error.msg}; near {excerpt!r}"
                     ) from error
-        continuous = [row for row in observations if row["data"].startswith("/continuous/")]
-        phases = set()
-        for entry in self.traffic_phases:
-            phases.add(entry["phase"])
-            if "outage" in entry:
-                audit_outage(continuous, phases, **entry["outage"])
         expected = {
             (origin, *flow): peer
             for _, origin, _ in senders
             for flow, peer in self.continuous_probes.items()
         }
-        flows = Counter()
-        connections = Counter()
-        for row in continuous:
-            _, _, policy, family, protocol, instance, connection, phase, _seq = (
-                row["data"].strip().split("/")
-            )
-            assert phase == "boot" or phase in phases, ("unknown continuous traffic phase", row)
-            assert phase not in self.blocked_phases, "blocked phase leaked continuous traffic: " + str(
-                row
-            )
-            origin = instance.split("-", 1)[0]
-            flow = (origin, policy, family, protocol)
-            assert flow in expected, "unexpected continuous flow: " + str(row)
-            assert row["peer"] == expected[flow], (
-                "continuous traffic used an unexpected egress source: " + str(row)
-            )
-            flows[flow] += 1
-            connections[(*flow, instance, connection)] += 1
-        for flow in expected:
-            assert flows[flow] >= 10, ("insufficient continuous observations", flow, flows[flow])
-            assert any(
-                key[:4] == flow and count >= 2 for key, count in connections.items()
-            ), "no reused socket for " + str(flow)
+        flows = audit_observations(observations, self.traffic_phases, expected)
         print(
             json.dumps(
                 {
-                    "continuous_remote_observations": len(continuous),
+                    "continuous_remote_observations": sum(flows.values()),
                     "flows": {"/".join(k): v for k, v in flows.items()},
                     "unexpected_sources": 0,
                 }

@@ -372,6 +372,7 @@ rec {
         ../data/network/purposes.toml
         ../data/network/dns-upstreams.toml
         ../tests/unit/test_network.py
+        ../tests/vm/network_common.py
         ../tests/integration/dns.py
         ../tests/integration/network.py
         ../tests/fixtures/__init__.py
