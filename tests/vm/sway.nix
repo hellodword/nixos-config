@@ -164,6 +164,19 @@ in
     def user(machine, command, timeout=60):
         return machine.succeed(machine.session_query(command), timeout=timedelta(seconds=timeout + 10))
 
+    def wait_for_user_units(machine, *units):
+        checks = [f"systemctl --user is-active {shlex.quote(unit)}" for unit in units]
+        machine.wait_until_succeeds(machine.session_query(" && ".join(checks)), timeout=60)
+
+    def waybar_invocation(machine):
+        invocation = user(
+            machine,
+            "systemctl --user is-active --quiet waybar.service && "
+            "systemctl --user show waybar.service --property=InvocationID --value",
+        ).strip()
+        assert re.fullmatch(r"[0-9a-f]{32}", invocation) and int(invocation, 16), invocation
+        return invocation
+
     def process(name):
         return "pgrep -u 1000 -f " + shlex.quote(r"^([^ ]*/)?\.?" + re.escape(name) + r"(-wrapped)?( |$)")
 
@@ -457,10 +470,7 @@ in
         assert user(machine, "xdg-mime query default text/html").strip() == "firefox.desktop"
 
         user(machine, "timeout 20 pw-cli info 0")
-        machine.wait_until_succeeds(
-            machine.session_query("systemctl --user is-active pipewire.service wireplumber.service"),
-            timeout=60,
-        )
+        wait_for_user_units(machine, "pipewire.service", "wireplumber.service")
 
         assert wallpaper_visible(machine) == "personal.png"
         user(machine, "systemctl --user start site-wallpaper.service")
@@ -476,6 +486,7 @@ in
         )
         user(machine, "printf '%s' " + shlex.quote(kanshi_cfg) + " > ~/.config/kanshi/config && kanshictl reload")
         saved_single = display_layout(machine)
+        waybar_before_hotplug = waybar_invocation(machine)
         user(machine, "swaymsg create_output")
         machine.wait_until_succeeds(
             machine.session_query(
@@ -523,6 +534,7 @@ in
         machine.wait_until_succeeds(process("swaylock"), timeout=25)
         unlock(machine, screenshot="sway-idle-lock")
         machine.inhibit_idle()
+        assert waybar_invocation(machine) == waybar_before_hotplug, "Waybar restarted during hotplug or locking"
 
         power_workloads(machine)
         exercise_launchers(machine)
@@ -787,11 +799,13 @@ in
         login(machine, screenshot="sddm-" + machine.name)
         machine.wait_until_succeeds(process("sway"), timeout=180)
         gui["wait_for_session"](machine, "sway", machine.session_command)
-        machine.wait_until_succeeds(
-            machine.session_query(
-                "systemctl --user is-active graphical-session.target desktop-health.timer site-sway.target waybar.service kanshi.service"
-            ),
-            timeout=60,
+        wait_for_user_units(
+            machine,
+            "graphical-session.target",
+            "desktop-health.timer",
+            "site-sway.target",
+            "waybar.service",
+            "kanshi.service",
         )
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "resolution.ppm"

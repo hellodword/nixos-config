@@ -23,12 +23,13 @@ in
         layer = "top";
         height = 24;
         spacing = 4;
-        modules-left = [
-          "sway/workspaces"
-          "sway/mode"
-          "sway/scratchpad"
-        ];
-        modules-center = [ "sway/window" ];
+        # Waybar 0.16.0 can abort in writeSignalToPipe when output removal cancels
+        # an IPC worker for sway/workspaces, sway/window, sway/mode or sway/scratchpad.
+        # Restore the resize indicator, scratchpad count and tooltip list once
+        # upstream makes cancellation safe and repeated hotplug confirms no
+        # Waybar restarts, a working idle inhibitor button and both manual and idle locks.
+        modules-left = [ "ext/workspaces" ];
+        modules-center = [ "wlr/taskbar" ];
         modules-right = [
           "idle_inhibitor"
           "cpu"
@@ -49,14 +50,16 @@ in
           "clock#cn"
           "tray"
         ];
+        "ext/workspaces".on-click = "activate";
+        "wlr/taskbar" = {
+          active-only = true;
+          all-outputs = false;
+          format = "{title:.35}";
+          truncate = true;
+        };
         cpu = {
           format = " {usage}%";
           tooltip = true;
-        };
-        "sway/window" = {
-          format = "{title}";
-          max-length = 35;
-          separate-outputs = true;
         };
         "custom/failed" = {
           exec = "${pkgs.python3}/bin/python3 ${../scripts/desktop/health.py} --waybar";
@@ -68,12 +71,12 @@ in
           tooltip-format = "Memory\nUsed: {used:.1f} GiB / {total:.1f} GiB\nAvailable: {avail:.1f} GiB";
         };
         disk = {
-          path = nixosConfig.site.storage.persistRoot;
+          paths = [ nixosConfig.site.storage.persistRoot ];
           format = " {used}/{total}";
           tooltip-format = "Persistent storage: ${nixosConfig.site.storage.persistRoot}\nUsed: {used} / {total} ({percentage_used}%)\nFree: {free}";
         };
         "disk#root" = {
-          path = "/";
+          paths = [ "/" ];
           format = "/ {used}/{total}";
           tooltip-format = "Root tmpfs: /\nUsed: {used} / {total} ({percentage_used}%)\nFree: {free}";
         };
@@ -183,12 +186,13 @@ in
         tooltip label { padding: 6px 8px; }
         button { border-radius: 0; padding: 0; }
         #workspaces button { color: #ffffff; padding: 0 5px; }
-        #workspaces button.focused { background: #64727d; box-shadow: inset 0 -2px #ffffff; }
+        #workspaces button.active { background: #64727d; box-shadow: inset 0 -2px #ffffff; }
         #workspaces button.urgent { background: #b91c1c; }
-        #window { margin: 0 4px; }
+        #taskbar { margin: 0 4px; }
+        #taskbar button, #taskbar button label { color: #ffffff; background: transparent; }
         #cpu, #memory, #disk, #network, #custom-tailscale, #custom-failed,
         #pulseaudio, #backlight, #temperature, #battery, #clock, #tray,
-        #idle_inhibitor, #mode { padding: 0 8px; }
+        #idle_inhibitor { padding: 0 8px; }
         #cpu { background: #2ecc71; color: #101820; }
         #memory { background: #7d3c98; }
         #disk { background: #874000; }
@@ -200,7 +204,7 @@ in
         #battery.warning { background: #f1c40f; color: #101820; }
         #battery.critical, #network.disconnected, #temperature.critical { background: #b91c1c; color: #ffffff; }
         #battery.charging, #battery.plugged { background: #187a45; color: #ffffff; }
-        #clock, #mode { background: #45525e; }
+        #clock { background: #45525e; }
         #idle_inhibitor { background: #2d3436; }
         #idle_inhibitor.activated { background: #ecf0f1; color: #202629; }
       '';

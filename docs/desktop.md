@@ -98,7 +98,9 @@ Sway 的快捷键：
 
 Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距为零。mpv、feh 和 Emulator 窗口默认浮动。
 
-Waybar 显示当前窗口标题、CPU、内存、根 tmpfs 和持久磁盘用量、系统/用户失败单元数、网络、Tailscale、音量、电量与充电状态及多时区时间：同时显示本地时区（`clock#local`）、协调世界时（`UTC`）、美西时间（`America/Los_Angeles`、`LA`）与中国时间（`Asia/Shanghai`、`CN`）四个时钟。
+每个显示器上的 Waybar 都会高亮本屏当前可见的工作区。点击工作区名称或在工作区列表上滚动可切换工作区。中间显示本屏活动窗口的标题，悬浮可查看完整标题。
+
+右侧显示 CPU、内存、根 tmpfs 和持久磁盘用量、系统/用户失败单元数、网络、Tailscale、音量、电量与充电状态。四个时钟分别显示本地时间（`clock#local`）、协调世界时（`UTC`）、美西时间（`America/Los_Angeles`、`LA`）与中国时间（`Asia/Shanghai`、`CN`）。
 
 Waybar 标题右侧的眼睛按钮可在演示时阻止空闲锁屏，初始关闭；再次点击恢复空闲锁屏。手动锁屏仍然可用。
 
