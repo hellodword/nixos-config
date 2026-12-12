@@ -472,24 +472,23 @@ in
 
         with subtest("Docker bridges and unauthenticated Tailscale follow network-ipv6 mode transitions"):
             harness.traffic_checkpoint("transition")
+            harness.set_ipv6("underlay")
             client.succeed(
-                "network-ipv6 underlay",
                 "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
                 "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
                 "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 1",
             )
             local_ipv4_healthy()
             harness.traffic_checkpoint("transition")
+            harness.set_ipv6("off")
             client.succeed(
-                "network-ipv6 off",
                 "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1",
                 "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
                 "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 1",
             )
             local_ipv4_healthy()
-            harness.traffic_checkpoint("transition")
+            harness.set_ipv6("on")
             client.succeed(
-                "network-ipv6 on",
                 "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
                 "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 0",
                 "test $(sysctl -n net.ipv6.conf.docker0.disable_ipv6) = 0",
@@ -844,8 +843,7 @@ in
         client.succeed("journalctl --namespace=network --sync; journalctl --sync")
 
         for preserve_fakeip in (True, False):
-            harness.traffic_checkpoint("transition")
-            client.succeed("network-ipv6 on")
+            harness.set_ipv6("on")
             harness.healthy()
             harness.opaque_egress(persistent_fake4, {"192.168.1.10", "2001:db8:10::10"})
             harness.opaque_egress(persistent_fake6, {"192.168.1.10", "2001:db8:10::10"})
@@ -872,8 +870,7 @@ in
             harness.ready_underlay()
             harness.activate_provider(provider_text)
             local_ipv4_healthy()
-            harness.traffic_checkpoint("transition")
-            client.succeed("network-ipv6 on")
+            harness.set_ipv6("on")
             harness.healthy()
             client.succeed("network-ipv6 status")
             container_local()

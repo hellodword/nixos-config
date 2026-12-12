@@ -22,11 +22,19 @@ def record(kind, peer, data, **details):
         # writer opens its own descriptor, so this also serializes threads.
         fcntl.flock(handle, fcntl.LOCK_EX)
         if data.startswith(b"/continuous/"):
+            marker = None
             try:
-                details["window"] = Path("/tmp/shared/traffic-window").read_text()
-            except OSError as error:
+                marker = Path("/tmp/shared/traffic-window").read_text()
+                if marker == "closed":
+                    details["window"] = marker
+                else:
+                    state = json.loads(marker)
+                    details["window"] = state["window"]
+                    details["ipv4_only"] = state["ipv4_only"]
+            except (OSError, ValueError, KeyError, TypeError) as error:
                 # Keep the delivery visible to the audit even if its timing is unknown.
                 details["window"] = None
+                details["marker"] = marker
                 details["windowError"] = str(error)
         handle.write(json.dumps({"kind": kind, "peer": str(ipaddress.ip_address(peer[0])), "peerPort": peer[1],
                                  "data": data.decode(errors="replace"), "time": time.monotonic(), **details}) + "\n")

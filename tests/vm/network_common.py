@@ -84,7 +84,9 @@ def continuous_records(observations):
         data = row["data"]
         assert not data.startswith("GET /blocked/"), ("blocked HTTP request delivered", row)
         if data.startswith("/continuous/"):
-            assert row["window"] and row["window"] != "closed", ("delivery outside an open window", row)
+            window = row.get("window")
+            assert isinstance(window, str) and window and window != "closed", ("delivery outside an open window", row)
+            assert isinstance(row.get("ipv4_only"), bool), ("missing receiver permissions", row)
             yield row
 
 
@@ -117,15 +119,17 @@ def audit_observations(observations, checkpoints, expected):
     active = {}
     registered = {}
     windows = {}
-    ipv4_phases = set()
+    ipv4_only = {}
     continued = set()
     window = previous_mode = None
     for index, entry in enumerate(checkpoints):
         phase, mode = entry["phase"], entry["mode"]
         if mode in ("activate", "recovery"):
             window = phase
-        if mode == "ipv4" or entry.get("ipv4_only"):
-            ipv4_phases.add(phase)
+        assert isinstance(entry.get("ipv4_only"), bool), ("missing sender permissions", entry)
+        ipv4_only[phase] = entry["ipv4_only"]
+        if mode in ("activate", "ipv4"):
+            assert ipv4_only[phase], ("expected IPv4-only phase", entry)
         windows[phase] = None if mode == "blocked" else window
         for origin, states in entry["senders"].items():
             instances = {state["instance"] for state in states}
@@ -147,7 +151,11 @@ def audit_observations(observations, checkpoints, expected):
         _, _, policy, family, protocol, instance, connection, phase, _seq = row["data"].strip().split("/")
         assert (phase, instance) in registered, ("unregistered sender or phase", row)
         assert index in continued or windows[phase] == row["window"], ("delivery outside sender window", row)
-        assert family == "4" or phase not in ipv4_phases, ("IPv6 application traffic in IPv4-only phase", row)
+        if family == "6":
+            assert not ipv4_only[phase] and not row["ipv4_only"], (
+                "IPv6 application traffic restricted at send or delivery",
+                {"sender_ipv4_only": ipv4_only[phase], "receiver_ipv4_only": row["ipv4_only"]}, row,
+            )
         flow = (registered[phase, instance], policy, family, protocol)
         assert row["kind"] == protocol and flow in expected, ("unexpected continuous flow", row)
         assert row["peer"] == expected[flow], ("unexpected egress source", row)
@@ -163,6 +171,7 @@ def audit_observations(observations, checkpoints, expected):
 
 class NetworkHarness:
     publish_window = "mv /tmp/shared/traffic-window.pending /tmp/shared/traffic-window"
+    http_targets = ("192.0.2.30", "198.51.100.30", "[2001:db8:1::30]", "[2001:db8:2::30]")
 
     def __init__(
         self,
@@ -200,6 +209,8 @@ class NetworkHarness:
         self.obs_sync_file = Path(target.shared_dir) / "obs-sync.jsonl"
         self.window = Path(target.shared_dir) / "traffic-window"
         self.pending_window = self.window.with_suffix(".pending")
+        self.window_id = None
+        self.ipv4_only = True
 
     def guests(self):
         if self.peer is not None:
@@ -249,6 +260,8 @@ class NetworkHarness:
         self.upstream.wait_for_open_port(24001)
 
     def boot_client(self):
+        self.ipv4_only = True
+        self.window_id = None
         self.pending_window.write_text("closed")
         self.pending_window.replace(self.window)
         self.client.start()
@@ -330,7 +343,7 @@ class NetworkHarness:
             "https://proxy.test.nix:18087/boot | grep -Fx 192.168.1.20"
         )
         self.intercepted_dns(self.client, "web.proxy.test", [""])
-        self.client.succeed("network-ipv6 on")
+        self.set_ipv6("on")
         return provider_text
 
     def opaque_egress(self, address, expected, *, tailscale_socket=False):
@@ -394,7 +407,22 @@ class NetworkHarness:
             senders.append((self.peer, "exit", "exit-continuous"))
         return senders
 
-    def traffic_checkpoint(self, checkpoint_mode, *, resume=None, start_exit=None, ipv4_only=False):
+    def set_ipv6(self, mode, *, expect_failure=False):
+        assert mode in ("underlay", "off", "on")
+        command = f"network-ipv6 {mode}"
+        self.ipv4_only = mode != "on"
+        if mode == "on":
+            self.traffic_checkpoint("ipv6-on", resume=command)
+        elif expect_failure:
+            # A failed activation keeps the packet guard active. Only accept
+            # the CLI's failure status, then require marker publication to succeed.
+            self.traffic_checkpoint(
+                f"ipv6-{mode}-failed", restrict=f'rc=0; {command} || rc=$?; test "$rc" = 1'
+            )
+        else:
+            self.traffic_checkpoint(f"ipv6-{mode}", restrict=command)
+
+    def traffic_checkpoint(self, checkpoint_mode, *, resume=None, restrict=None, start_exit=None):
         phase = f"phase-{len(self.traffic_phases)}-{checkpoint_mode}"
         if start_exit is not None:
             self.peer.succeed(
@@ -415,10 +443,18 @@ class NetworkHarness:
                 raise TimeoutError(f"{phase} timed out with senders={states!r}, received={observed!r}")
             return min(10, value)
 
-        # Keep the receiver closed until the guest dispatches the command
-        # or the driver restores the virtual cable.
-        if resume is not None:
-            self.pending_window.write_text(phase)
+        # Changing address families keeps IPv4 traffic in the same window.
+        if checkpoint_mode in ("activate", "recovery"):
+            self.window_id = phase
+        if resume is not None or restrict is not None:
+            assert self.window_id is not None, phase
+            self.pending_window.write_text(json.dumps({"window": self.window_id, "ipv4_only": self.ipv4_only}))
+        # Close IPv6 at command completion. Opening it uses the request boundary
+        # below because the network can recover while the command is running.
+        if restrict is not None:
+            command_started = time.monotonic()
+            self.client.succeed(f"{restrict} && {self.publish_window}")
+            started = time.monotonic()
         for node, _, unit in reversed(senders):
             switch = (
                 f"systemctl is-active {unit} && printf %s {phase} > /run/continuous/phase.pending && "
@@ -435,7 +471,7 @@ class NetworkHarness:
             self.pending_window.replace(self.window)
         # A synchronous network operation has its own execution limit. All
         # senders and receiver checks then share one observation interval.
-        if command_started is not None:
+        if resume is not None:
             started = time.monotonic()
         while True:
             for node, origin, unit in senders:
@@ -468,12 +504,10 @@ class NetworkHarness:
             observed = self.obs_by_phase.get(phase)
             assert not observed, (phase, observed)
         budget()
-        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states,
+        entry = {"phase": phase, "mode": checkpoint_mode, "senders": states, "ipv4_only": self.ipv4_only,
                  "observation_seconds": time.monotonic() - started}
         if command_started is not None:
             entry["command_seconds"] = started - command_started
-        if ipv4_only:
-            entry["ipv4_only"] = True
         self.traffic_phases.append(entry)
         (Path(self.client.out_dir) / "traffic-phases.json").write_text(
             json.dumps(self.traffic_phases, indent=2)
@@ -542,33 +576,32 @@ class NetworkHarness:
             self.container_healthy()
         self.traffic_checkpoint("healthy")
 
+    def blocked_http(self, origin, host, timeout=6):
+        scenario = "overlay" if self.peer is not None else "local"
+        phase = self.traffic_phases[-1]["phase"]
+        url = f"http://{host}:18080/blocked/{scenario}/{phase}/{origin}/{self.http_targets.index(host)}"
+        # Interpret curl's connect and timeout errors inside the application
+        # environment, leaving su and container execution failures visible.
+        return (
+            f"rc=0; curl --noproxy '*' --max-time {timeout} -sSf '{url}' || rc=$?; "
+            'test "$rc" = 7 || test "$rc" = 28'
+        )
+
     def blocked(self, *, hold=False):
         phase = self.traffic_checkpoint("blocked")
-        hosts = ("192.0.2.30", "198.51.100.30", "[2001:db8:1::30]", "[2001:db8:2::30]")
-        scenario = "overlay" if self.peer is not None else "local"
-
-        def probe(origin, host, timeout=6):
-            url = f"http://{host}:18080/blocked/{scenario}/{phase}/{origin}/{hosts.index(host)}"
-            # Interpret curl's connect and timeout errors inside the application
-            # environment, leaving su and container execution failures visible.
-            return (
-                f"rc=0; curl --noproxy '*' --max-time {timeout} -sSf '{url}' || rc=$?; "
-                'test "$rc" = 7 || test "$rc" = 28'
-            )
-
         client_checks = [
-            "su -s /bin/sh desktop -c " + shlex.quote(probe("desktop", host))
-            for host in hosts
+            "su -s /bin/sh desktop -c " + shlex.quote(self.blocked_http("desktop", host))
+            for host in self.http_targets
         ]
         if self.containers_active and self.container_blocked is not None:
-            client_checks.extend(self.container_blocked(probe))
+            client_checks.extend(self.container_blocked(self.blocked_http))
         self.client.succeed(
             'pids=""; '
             + " ".join(f'({check}) & pids="$pids $!";' for check in client_checks)
             + ' rc=0; for pid in $pids; do wait "$pid" || rc=1; done; exit "$rc"'
         )
         if self.exit_active and self.peer is not None:
-            peer_checks = [probe("exit", host) for host in hosts]
+            peer_checks = [self.blocked_http("exit", host) for host in self.http_targets]
             self.peer.succeed(
                 'pids=""; '
                 + " ".join(f'({check}) & pids="$pids $!";' for check in peer_checks)
@@ -586,6 +619,7 @@ class NetworkHarness:
         ))
 
     def disconnect(self, command):
+        self.window_id = None
         self.pending_window.write_text("closed")
         if callable(command):
             command()
@@ -608,12 +642,12 @@ class NetworkHarness:
         assert resume == offline, f"Target received {resume - offline} continuous probes while offline"
         return resume
 
-    def reconnect(self, command, offline, *, before=0, resumable=(), ipv4_only=False):
+    def reconnect(self, command, offline, *, before=0, resumable=()):
         resume = self.verify_blocked(offline)
         self.traffic_phases[-1]["outage"] = {
             "before": before, "offline": offline, "resume": resume, "resumable": resumable,
         }
-        self.traffic_checkpoint("recovery", resume=command, ipv4_only=ipv4_only)
+        self.traffic_checkpoint("recovery", resume=command)
 
     def audit_final_observations(self):
         senders = self.continuous_senders()

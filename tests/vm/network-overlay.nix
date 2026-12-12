@@ -388,7 +388,7 @@ in
                 "nft add rule ip peer_udp_block forward ip saddr 192.168.2.50 ip daddr 192.168.1.10 udp sport 41641 drop",
             )
             try:
-                client.succeed("network-ipv6 underlay")
+                harness.set_ipv6("underlay")
                 hotplug_reconnect()
                 ipv4_healthy(global6)
                 client.succeed(
@@ -428,7 +428,7 @@ in
             finally:
                 upstream.succeed("nft delete table ip peer_udp_block")
 
-        harness.traffic_checkpoint("transition", ipv4_only=True)
+        harness.traffic_checkpoint("transition")
         with subtest("Off-link TCP and UDP replies reach marked IPv6 sockets while Mullvad is disconnected"):
             offline = harness.disconnect("network-lockdown disconnect")
             client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
@@ -439,12 +439,13 @@ in
             harness.blocked(hold=True)
             client.fail("ip -6 route get 2001:db8:20::20")
             harness.opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
-            harness.reconnect("network-lockdown connect", offline, ipv4_only=True)
+            harness.reconnect("network-lockdown connect", offline)
             ipv4_healthy()
 
         harness.traffic_checkpoint("transition")
         with subtest("Tailscale uses direct public IPv4 through SNAT with physical IPv6 disabled"):
-            client.succeed("network-ipv6 off", "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1")
+            harness.set_ipv6("off")
+            client.succeed("test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 1")
             ipv4_healthy(public4)
 
         harness.traffic_checkpoint("transition")
@@ -458,8 +459,7 @@ in
         client.wait_until_succeeds("network-ipv6 status", timeout=90)
         ipv4_healthy()
 
-        harness.traffic_checkpoint("transition")
-        client.succeed("network-ipv6 on")
+        harness.set_ipv6("on")
         harness.healthy()
         fake_address(client, "web.proxy.test", "AAAA")
 
@@ -581,17 +581,20 @@ in
         bad_provider = copy.deepcopy(provider)
         bad_provider["endpoints"][0]["name"] = "lo"
         client.succeed("echo " + shlex.quote(json.dumps(bad_provider)) + " > /run/provider.json")
-        client.fail("network-ipv6 off")
+        harness.set_ipv6("off", expect_failure=True)
         failed_status = client.fail("network-ipv6 status")
         assert "Failed step: activating DNS and proxy configuration" in failed_status, failed_status
         assert "sing-box.service" in failed_status, failed_status
+        assert "IPv6 packet guard: active" in failed_status, failed_status
         client.copy_from_machine("/run/site-network-policy/last-error.log", "ipv6-failure.log")
-        peer.fail("curl --noproxy '*' --max-time 4 -sSf 'http://[2001:db8:2::30]:18080/family-failure'")
+        harness.user(harness.blocked_http("desktop", "[2001:db8:2::30]", timeout=4))
+        peer.succeed(harness.blocked_http("exit", "[2001:db8:2::30]", timeout=4))
+        harness.sync_observations(10)
 
-        client.succeed("echo " + valid_provider_text + " > /run/provider.json; network-ipv6 off")
+        client.succeed("echo " + valid_provider_text + " > /run/provider.json")
+        harness.set_ipv6("off")
         ipv4_healthy()
-        harness.traffic_checkpoint("transition")
-        client.succeed("network-ipv6 on")
+        harness.set_ipv6("on")
         harness.healthy()
 
         with subtest("Cold reboot without provider.json resets ipv6 to underlay while preserving Tailnet rescue and Lockdown"):
@@ -616,8 +619,7 @@ in
 
             harness.activate_provider(valid_provider_text)
             ipv4_healthy()
-            harness.traffic_checkpoint("transition")
-            client.succeed("network-ipv6 on")
+            harness.set_ipv6("on")
             harness.healthy()
             direct_ready()
             tailnet()
