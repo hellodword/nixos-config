@@ -232,28 +232,56 @@ in
 
         machine.send_key("meta_l-1")
         machine.send_key("meta_l-ctrl-right")
-        machine.send_key("meta_l-4")
-        expect_workspaces(4)
-
-        # Wait for Waybar to show just one digit button (3) before the active one (4).
-        with tempfile.TemporaryDirectory() as temporary:
-            deadline = time.monotonic() + 10
-            while True:
-                width, _, pixels = bar_pixels(machine, Path(temporary) / "workspaces.ppm")
-                active = [x for x in range(width) if pixels[3 * x : 3 * x + 3] == bytes.fromhex("64727d")]
-                if active and abs(active[0] - len(active)) < len(active) / 2:
-                    break
-                assert time.monotonic() < deadline, "Workspace 4 is not highlighted on the primary display"
-                time.sleep(0.1)
 
         # QMP absolute pointer coordinates span both logical outputs.
-        rects = [output["rect"] for output in display_layout(machine).values()]
+        layout = display_layout(machine)
+        rects = [output["rect"] for output in layout.values()]
         width = max(rect["x"] + rect["width"] for rect in rects)
         height = max(rect["y"] + rect["height"] for rect in rects)
-        machine.click(active[0] // 2, 12, width, height)
+        primary_rect = layout[primary]["rect"]
+        machine.move_pointer(primary_rect["width"] // 2, primary_rect["height"] // 2, width, height)
+
+        frames = {n: Path(machine.out_dir) / f"workspace-{n}.ppm" for n in (3, 4)}
+        deadline = time.monotonic() + 10
+
+        def workspace_row(number):
+            machine.send_key(f"meta_l-{number}")
+            expect_workspaces(number)
+            previous = None
+            while True:
+                # Sample the left end of the primary bar, away from the title and monitors.
+                screen_width, _, pixels = bar_pixels(machine, frames[number])
+                row = [pixels[3 * x : 3 * x + 3] for x in range(screen_width // 4)]
+                if row == previous:
+                    return row
+                previous = row
+                assert time.monotonic() < deadline, f"Workspace {number} buttons did not settle"
+                time.sleep(0.1)
+
+        # The two buttons exchange their active and inactive backgrounds.
+        while True:
+            three = workspace_row(3)
+            four = workspace_row(4)
+            changes = {}
+            for x, colors in enumerate(zip(three, four, strict=True)):
+                if colors[0] != colors[1]:
+                    changes.setdefault(colors, []).append(x)
+            candidates = [
+                left for colors, left in changes.items()
+                if (right := changes.get(colors[::-1])) and left[0] < left[-1] < right[0] < right[-1]
+            ]
+            if candidates:
+                button = max(candidates, key=len)
+                break
+            assert time.monotonic() < deadline, "No highlight exchange between workspaces 3 and 4"
+
+        center = button[len(button) // 2]
+        machine.click(center, 12, width, height)
         expect_workspaces(3)
         machine.send_key("meta_l-4")
         expect_workspaces(4)
+        for frame in frames.values():
+            frame.unlink()
 
     def click_eye(machine, color, expected):
         with tempfile.TemporaryDirectory() as temporary:
@@ -882,6 +910,7 @@ in
             [
                 (machine, "session", "journalctl -b _UID=1000 -n 100 --no-pager"),
                 (machine, "idle", machine.session_query("systemctl --user status swayidle")),
+                (machine, "workspaces", machine.session_query("swaymsg -t get_workspaces")),
             ],
             [machine],
         )
