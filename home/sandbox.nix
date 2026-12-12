@@ -12,6 +12,7 @@ let
   apps = (nixosConfig.site.apps.enable or false) && !(config.site.apps.firefoxOnly or false);
   firefoxEnabled = (nixosConfig.site.apps.enable or false) || (config.site.apps.firefoxOnly or false);
   productivity = nixosConfig.site.productivity.enable or false;
+  kdeconnectIndicator = apps && (nixosConfig.site.desktop.enable or false);
   kdeconnectBinaries = [
     "kdeconnect-app"
     "kdeconnect-cli"
@@ -245,6 +246,14 @@ let
     optionalBinaries = [ "google-chrome-stable" ];
     profile = generatedProfiles.google-chrome;
   };
+  kdeconnect = wrap {
+    package = pkgs.kdePackages.kdeconnect-kde;
+    binaries = kdeconnectBinaries;
+    # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
+    optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
+    optionalLibexecBinaries = [ "kdeconnectd" ];
+    profile = generatedProfiles.kdeconnect;
+  };
   directBrowser =
     name: command:
     pkgs.writeShellScriptBin name ''
@@ -291,6 +300,18 @@ in
         message = "Sandboxed desktop applications require NixOS programs.firejail.enable = true.";
       }
     ];
+    services.kdeconnect = lib.mkIf kdeconnectIndicator {
+      indicator = true;
+      package = kdeconnect;
+    };
+    systemd.user.services.kdeconnect-indicator = lib.mkIf kdeconnectIndicator {
+      # Let the portal finish its FUSE mount before Firejail checks mounts for the indicator and XDG daemon.
+      Unit = {
+        Wants = [ "xdg-desktop-portal.service" ];
+        After = [ "xdg-desktop-portal.service" ];
+        Before = [ "app-org.kde.kdeconnect.daemon@autostart.service" ];
+      };
+    };
     home.packages =
       lib.optionals firefoxEnabled [
         firefox
@@ -300,14 +321,7 @@ in
       ]
       ++ lib.optionals apps [
         chrome
-        (wrap {
-          package = pkgs.kdePackages.kdeconnect-kde;
-          binaries = kdeconnectBinaries;
-          # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
-          optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
-          optionalLibexecBinaries = [ "kdeconnectd" ];
-          profile = generatedProfiles.kdeconnect;
-        })
+        kdeconnect
         (wrap {
           package = swayXwayland {
             package = pkgs.bitwarden-desktop;

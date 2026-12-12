@@ -954,6 +954,10 @@ source "$@"
         self.assertEqual(profiles["kdeconnectd"], all_profiles["kdeconnect"])
         for name in kdeconnect:
             self.assertEqual(profiles[name], profiles["kdeconnectd"], name)
+        self.assertEqual(
+            [Path(shlex.split(cmd)[0]).resolve(strict=True) for cmd in config["kdeconnectIndicatorExecStart"]],
+            [executables["kdeconnect-indicator"]],
+        )
         for entry, *entry_binaries in (
             ("share/applications/firefox.desktop", "firefox"),
             ("etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop", "kdeconnectd"),

@@ -63,6 +63,7 @@ rec {
   lint = import ./lint.nix { inherit pkgs; };
   sandbox =
     let
+      home = laptop.config.home-manager.users.${userName};
       fixture = pkgs.runCommand "sandbox-probe-1" { } ''
         mkdir -p "$out"/{bin,libexec,share/applications,etc/xdg/autostart,share/dbus-1/services}
         for path in bin/sandbox-probe bin/optional bin/wrangler libexec/kdeconnectd; do
@@ -241,7 +242,8 @@ rec {
         builtins.toJSON {
           inherit fixture profile storeFile;
           persistRoot = laptop.config.site.storage.persistRoot;
-          firejailProfiles = laptop.config.home-manager.users.${userName}.site.sandbox.firejailProfiles;
+          firejailProfiles = home.site.sandbox.firejailProfiles;
+          kdeconnectIndicatorExecStart = home.systemd.user.services.kdeconnect-indicator.Service.ExecStart;
           userPackages = pkgs.buildEnv {
             name = "sandbox-user-packages";
             paths = builtins.filter (
@@ -253,7 +255,7 @@ rec {
                 "remmina"
                 "kdeconnect-kde"
               ]
-            ) laptop.config.home-manager.users.${userName}.home.packages;
+            ) home.home.packages;
             pathsToLink = [
               "/bin"
               "/etc/xdg/autostart"
@@ -262,7 +264,7 @@ rec {
             ];
           };
           terminfo = import ./terminfo.nix { inherit pkgs; };
-          bat = pkgs.lib.getExe laptop.config.home-manager.users.${userName}.programs.bat.package;
+          bat = pkgs.lib.getExe home.programs.bat.package;
           sandboxSource = ../scripts/devtools/sandbox.py;
           runtime = pkgs.hello;
           bwrap = "${pkgs.bubblewrap}/bin/bwrap";
@@ -279,9 +281,7 @@ rec {
           netcat = pkgs.lib.getExe' pkgs.netcat-openbsd "nc";
           restic = pkgs.lib.getExe devTools.restic;
           kittyDir = "${pkgs.kitty}/lib/kitty";
-          bashInit =
-            pkgs.writeText "sandbox-test-bashrc"
-              laptop.config.home-manager.users.${userName}.programs.bash.initExtra;
+          bashInit = pkgs.writeText "sandbox-test-bashrc" home.programs.bash.initExtra;
           real = wrappers pkgs // {
             tool = pkgs.lib.getExe (
               import ./tool-sandbox.nix { inherit pkgs; } {
