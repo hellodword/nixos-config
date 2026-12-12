@@ -242,6 +242,28 @@ in
             backing = "/persist" + link
             user(machine, f"test -L {link} && test -f {backing} && test -w {backing} && test {link} -ef {backing}")
 
+    def assert_initial_gtk_settings(machine):
+        machine.succeed("journalctl --sync")
+        for account in ("sddm", "desktop"):
+            _, _, uid, _, _, home, _ = machine.succeed(f"getent passwd {account}").strip().split(":")
+            journal = machine.succeed(
+                f"journalctl -b --no-pager -o json _UID={uid} USER_UNIT=systemd-tmpfiles-setup.service "
+                "JOB_TYPE=start --output-fields=JOB_ID,USER_INVOCATION_ID,JOB_RESULT"
+            )
+            jobs = [json.loads(line) for line in journal.splitlines()]
+            assert jobs and not jobs[0].get("JOB_RESULT"), (account, jobs)
+            first = jobs[0]
+            results = [
+                job["JOB_RESULT"] for job in jobs
+                if job.get("JOB_RESULT") and job["JOB_ID"] == first["JOB_ID"]
+                and job["USER_INVOCATION_ID"] == first["USER_INVOCATION_ID"]
+            ]
+            assert results == ["done"], (account, jobs)
+            machine.succeed(
+                f"cd {shlex.quote(home)}/.config/gtk-2.0 && test -f gtkrc && test ! -L gtkrc && "
+                f"test \"$(stat -c %u:%a gtkrc)\" = {uid}:600 && cmp /etc/gtk-2.0/gtkrc gtkrc"
+            )
+
     def exercise_persistence(machine):
         machine.wait_for_unit("persist.mount")
         machine.wait_for_unit("home-manager-desktop.service")
@@ -254,6 +276,7 @@ in
         machine.succeed(r"uname -r | grep -E '^${swayKernelPrefix}\.' && modprobe vboxdrv && test -c /dev/vboxdrv")
 
         login_session(machine, screenshot="sddm-" + machine.name)
+        assert_initial_gtk_settings(machine)
         machine.wait_until_succeeds(
             machine.session_query("printf 'wallet-fixture' | timeout 20 secret-tool store --label=Desktop-test purpose desktop-test"),
             timeout=60,
@@ -262,8 +285,7 @@ in
 
         user(
             machine,
-            "cd ~/.config/gtk-2.0 && test -f gtkrc && test ! -L gtkrc && test -w gtkrc && "
-            "test \"$(stat -c %a gtkrc)\" = 600 && cmp /etc/gtk-2.0/gtkrc gtkrc && "
+            "cd ~/.config/gtk-2.0 && test -w gtkrc && "
             "tmp=$(mktemp ./gtkrc.XXXXXX) && "
             "sed 's/^gtk-font-name=.*/gtk-font-name=\"Noto Sans 12\"/' gtkrc > \"$tmp\" && mv \"$tmp\" gtkrc",
         )
