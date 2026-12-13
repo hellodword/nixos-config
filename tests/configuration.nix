@@ -184,9 +184,6 @@ lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate n
         ]
       ) hmUser.home.packages;
     in
-    assert lib.assertMsg (
-      builtins.length gitTools == 2
-    ) "expected standalone git-backup and git-signing packages";
     pkgs.runCommand "git-backup"
       {
         nativeBuildInputs = [
@@ -219,6 +216,19 @@ lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate n
         git backup -f local-only
         git push laptop-git-backup HEAD:refs/heads/main
         test "$(git rev-parse HEAD)" = "$(git --git-dir="$HOME/backups/git/local-only" rev-parse refs/heads/main)"
+
+        if git signing; then
+          echo "git signing accepted a missing signing key" >&2
+          exit 1
+        fi
+        if git config --get commit.gpgsign || git config --get tag.gpgsign; then
+          echo "git signing changed settings without a signing key" >&2
+          exit 1
+        fi
+        git config --global user.signingkey fixture@example.invalid
+        git signing
+        test "$(git config --local --bool --get commit.gpgsign)" = true
+        test "$(git config --local --bool --get tag.gpgsign)" = true
         touch "$out"
       '';
 }

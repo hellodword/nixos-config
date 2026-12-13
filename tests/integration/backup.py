@@ -478,8 +478,12 @@ class RepositoryTest(unittest.TestCase):
                     # Changed exact selection still finds the stable host/tag parent.
                     (source / "data/new-file").write_text("new")
                     run("backup")
-                    log = (state / "last-command.log").read_text()
-                    self.assertIn('"files_unmodified":7', log.replace(" ", ""))
+                    second = json.loads((state / "backup-success.json").read_text())
+                    snapshot, = json.loads(subprocess.check_output([binary, "snapshots", "--json", second["snapshot"]], env=current))
+                    self.assertEqual(snapshot["parent"], first["snapshot"])
+                    self.assertEqual(snapshot["summary"]["files_new"], 1)
+                    # Restic counts the data files and identity/secret.key, excluding the symlink.
+                    self.assertEqual(snapshot["summary"]["files_unmodified"], len(contents) + 1)
                     # Removing the prior snapshot must not strand future backups.
                     subprocess.run([binary, "forget", first["snapshot"]], env=current, check=True, capture_output=True)
                     run("backup")
