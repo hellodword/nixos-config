@@ -86,7 +86,7 @@ nix run ./infra#ci -- evaluate \
 | 检查 | 负责验证 |
 | --- | --- |
 | `lint` | 源码格式、静态检查、工作流及配置文件语法，见[基础检查](#基础检查) |
-| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，`bat` `ro-full` 只读视图与 PTY 分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，`devc` 规则挂载，以及全部声明式 Firejail `.profile` 与生产环境自由软件包的包装器、`.desktop`、自启及 D-Bus 入口校验 |
+| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，`bat` `ro-full` 只读视图与 PTY 分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，以及全部声明式 Firejail `.profile` 与生产环境自由软件包的包装器、`.desktop`、自启及 D-Bus 入口校验 |
 | `backup` | 文件选取、持久状态、调度、通知；真实 Restic 备份和恢复、独立策略、中断、锁与损坏检测 |
 | `vps` | 分别使用 laptop 客户端和 VPS 服务端的真实 Trojan/Hysteria2 认证、订阅授权与换钥、出口 DNS 并发应答与缓存隔离、原生客户端配置、Wrangler HTTPS 交付与客户端识别、证书 Worker 边界 |
 | `identity` | 公钥推导、已有身份自动注册、SSH 签名、Git 验签，以及换钥期间新旧身份共存 |

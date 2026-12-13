@@ -110,15 +110,7 @@ rec {
         inherit inputs pkgs;
         system = pkgs.stdenv.hostPlatform.system;
       };
-      cliPackages =
-        (import ../home/cli-packages.nix {
-          pkgs = recordedPkgs // {
-            docker = pkgs.writeShellScriptBin "docker" ''
-              [[ $# == 3 && $1 == image && $2 == inspect ]] || exit 1
-              printf '%s\n' "$DOCKER_INSPECT_JSON"
-            '';
-          };
-        }).home.packages;
+      cliPackages = (import ../home/cli-packages.nix { pkgs = recordedPkgs; }).home.packages;
       cliPackage =
         name: pkgs.lib.findFirst (pkg: pkg.name == name) (throw "missing CLI package ${name}") cliPackages;
       hostAdb = pkgs.lib.findFirst (
@@ -274,7 +266,6 @@ rec {
           adbServerExecStart = laptop.config.systemd.user.services.adb-server.serviceConfig.ExecStart;
           systemctl = "${pkgs.systemd}/bin/systemctl";
           realpath = "${pkgs.coreutils}/bin/realpath";
-          devc = pkgs.lib.getExe' (cliPackage "devc-suite") "devc";
           qrencode = pkgs.lib.getExe (cliPackage "qrencode");
           qrencodePng = pkgs.lib.getExe (cliPackage "qrencode-png");
           colmena = pkgs.lib.getExe devTools.colmena;
