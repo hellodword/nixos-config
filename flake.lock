@@ -257,11 +257,11 @@
         ]
       },
       "locked": {
-        "lastModified": 1796554698,
-        "narHash": "sha256-HD+gzu9E9NDrh3T5CaZiCwP5JRKhu3PpNLgGcw9EtDk=",
+        "lastModified": 1797180189,
+        "narHash": "sha256-hhm/mu8BU4J3NYffSz8I7B/NChaKE8M5kbU0f/xFMGY=",
         "owner": "nix-community",
         "repo": "nix-index-database",
-        "rev": "8b44a868d76dad6f757029e918541b3803a3539d",
+        "rev": "994c41041a6b4f1e58d01fe07f69a881553678e7",
         "type": "github"
       },
       "original": {
@@ -436,11 +436,11 @@
     "sing-box-geoip": {
       "flake": false,
       "locked": {
-        "lastModified": 1796726312,
-        "narHash": "sha256-3dStvKBMWu7FxTfXuv/CXYq4tQ3RT/TbzteQWYLsnkY=",
+        "lastModified": 1797227246,
+        "narHash": "sha256-dy2CMHVzcoqYuLTdRBzzxWTrEQiTuv2pUxPhESgCIl8=",
         "owner": "lyc8503",
         "repo": "sing-box-rules",
-        "rev": "f8361709e7f554fc6060befd4520f293edec2680",
+        "rev": "3a90f84f72cfd8e8fd8dc9dfa6f4f5f26a7f0ac2",
         "type": "github"
       },
       "original": {
@@ -453,11 +453,11 @@
     "sing-box-geosite": {
       "flake": false,
       "locked": {
-        "lastModified": 1796726317,
-        "narHash": "sha256-/dQ+HSqcJ4ZPAyPNJzWxyi6VDbsh0N6XaiJ3OaBQwTI=",
+        "lastModified": 1797227250,
+        "narHash": "sha256-7xnYfgaZaMKy/hTujwPu391uzhrw5WVlH6vKLcAiFdI=",
         "owner": "lyc8503",
         "repo": "sing-box-rules",
-        "rev": "a8ae3bab95bdb89729fa969b2539e7e539b44670",
+        "rev": "b6742ad63b9a8a9d905bc0db51c1f49148c499a9",
         "type": "github"
       },
       "original": {
