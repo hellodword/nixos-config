@@ -20,6 +20,10 @@
     network-overlay = {
       inherit (network-local) status;
       trace = "The Exit Node DNS trace does not identify the direct rule";
+      udp = "Tailscale netcheck did not establish UDP connectivity";
+      direct = "Tailscale reached the peer only through DERP";
+      direct4 = "Tailscale used DERP instead of direct public IPv4";
+      direct6 = "Tailscale used DERP instead of direct IPv6";
     };
     files = {
       mime = "Temporary share media type or range response differs";

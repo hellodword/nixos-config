@@ -193,7 +193,9 @@ in
   };
   testScript = ''
     import copy
+    from datetime import timedelta
     import json
+    import re
     import runpy
     import shlex
 
@@ -254,11 +256,42 @@ in
         peer6 = peer.succeed("tailscale ip -6").strip()
         public4 = r"203\.0\.113\.20"
         global6 = r"\[2001:db8:20::50\]"
+        pong = rf"pong from peer(?:\.fixture\.ts\.net\.?)? \(({re.escape(peer4)}|{re.escape(peer6)})\) via "
+        relayed = set()
 
-        def direct_ready(endpoint=f"({public4}|{global6})"):
-            direct_ping = "tailscale ping --c 10 --until-direct=true " + peer4
+        def peer_ready(endpoint=f"({public4}|{global6})", *, relay=False):
+            options = "--c 1 --until-direct=false" if relay else "--c 10 --until-direct=true"
+            expected = r"DERP\(fixture\)" if relay else endpoint + r":[0-9]+"
+
+            def probe(last):
+                code, reply = client.execute(f"tailscale ping {options} {peer4} 2>&1")
+                assert code in (0, 1), code
+                if code == 1 and reply.strip() in ("no matching peer", "unknown peer"):
+                    return False
+                lines = reply.splitlines()
+                assert lines, reply
+                result = lines.pop()
+                timeout = f'ping "{peer4}" timed out'
+                for line in lines:
+                    assert line == timeout or re.fullmatch(pong + r"DERP\(fixture\) in \S+", line), line
+                if code == 0:
+                    if result == timeout:
+                        return False
+                    assert re.fullmatch(pong + expected + r" in \S+", result), result
+                    return True
+                if result == "no reply":
+                    return False
+
+                # A relay-only path gets the full discovery window once per address family.
+                assert not relay and result == "direct connection not established" and any(line != timeout for line in lines), reply
+                if not last and endpoint not in relayed:
+                    return False
+                relayed.add(endpoint)
+                checks.expect(False, {public4: "direct4", global6: "direct6"}.get(endpoint, "direct"))
+                return True
+
             try:
-                client.wait_until_succeeds(direct_ping + f" | grep -E 'via {endpoint}:[0-9]+'", timeout=90)
+                retry(probe, timeout=timedelta(seconds=60 if relay else 90))
             except Exception as error:
                 runtime["collect_failure"](
                     error,
@@ -279,7 +312,7 @@ in
                 )
                 raise
 
-        direct_ready()
+        peer_ready()
         client.succeed("ip -4 route get " + peer4 + " | grep 'dev tailscale0'")
         client.succeed("ip -6 route get " + peer6 + " | grep 'dev tailscale0'")
 
@@ -293,7 +326,8 @@ in
 
         tailnet()
         check = json.loads(client.succeed("mullvad-exclude tailscale netcheck --format=json"))
-        assert check["UDP"] and check["PreferredDERP"] == 999, check
+        assert check["PreferredDERP"] == 999, check
+        checks.expect(check["UDP"], "udp")
         harness.user("dig +short controlplane.tailscale.com A | grep -Fx 192.0.2.30")
         harness.user("dig +short peer.fixture.ts.net A | grep -Fx " + peer4)
         target.succeed("grep '192.168.1.10 .*GET /key' /var/log/nginx/access.log")
@@ -336,21 +370,21 @@ in
             "nft add rule inet relay_fixture output udp dport 41641 drop"
         )
         try:
-            client.wait_until_succeeds("tailscale ping --c 1 --until-direct=false " + peer4 + " | grep 'DERP(fixture)'", timeout=60)
+            peer_ready(relay=True)
             tailnet()
             harness.healthy()
             exit_dns()
         finally:
             client.succeed("nft delete table inet relay_fixture")
             peer.succeed("nft delete table inet relay_fixture")
-        direct_ready()
+        peer_ready()
         tailnet()
 
         def ipv4_healthy(endpoint=f"({public4}|{global6})"):
             client.wait_until_succeeds("network-ipv6 status", timeout=60)
             for machine in (client, peer):
                 harness.ipv4_only_node_healthy(machine)
-            direct_ready(endpoint)
+            peer_ready(endpoint)
             tailnet(ipv6=False)
             exit_dns()
             harness.intercepted_dns(peer, "exit.proxy.test", [""])
@@ -435,7 +469,7 @@ in
             offline = harness.disconnect("network-lockdown disconnect")
             harness.disconnected(checks)
             harness.proxy_inactive()
-            direct_ready()
+            peer_ready()
             tailnet(ipv6=False)
             peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
             harness.blocked(hold=True)
@@ -459,7 +493,7 @@ in
         with subtest("IPv4-only mode covers interfaces added after a reconnect scan"):
             hotplug_reconnect()
         client.wait_until_succeeds("network-ipv6 status", timeout=90)
-        ipv4_healthy()
+        ipv4_healthy(public4)
 
         harness.set_ipv6("on")
         harness.healthy()
@@ -481,7 +515,7 @@ in
         with subtest("Core daemon interruption blocks client and Exit Node WAN while keeping direct Tailnet alive"):
             client.succeed("systemctl stop sing-box")
             try:
-                direct_ready()
+                peer_ready()
                 tailnet()
                 harness.blocked()
             finally:
@@ -497,7 +531,7 @@ in
             try:
                 client.succeed("systemctl kill -s SIGKILL --kill-whom=main mullvad-daemon")
                 client.succeed("ip link delete wg0-mullvad || test ! -e /sys/class/net/wg0-mullvad")
-                direct_ready()
+                peer_ready()
                 tailnet()
                 harness.blocked()
             finally:
@@ -602,7 +636,7 @@ in
 
         client.succeed("echo " + valid_provider_text + " > /run/provider.json")
         harness.set_ipv6("off")
-        ipv4_healthy()
+        ipv4_healthy(public4)
         harness.set_ipv6("on")
         harness.healthy()
 
@@ -621,7 +655,7 @@ in
             )
             harness.proxy_inactive()
             harness.ready_underlay()
-            direct_ready()
+            peer_ready()
             tailnet(ipv6=False)
             peer.succeed(f"curl --noproxy '*' --max-time 6 -fsS http://{client4}:18080/tailnet | grep -Fx {peer4}")
             harness.blocked(hold=True)
@@ -630,7 +664,7 @@ in
             ipv4_healthy()
             harness.set_ipv6("on")
             harness.healthy()
-            direct_ready()
+            peer_ready()
             tailnet()
 
         harness.audit_final_observations()
