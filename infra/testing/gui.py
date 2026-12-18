@@ -551,29 +551,28 @@ def visible(
             raise
 
 
+_GREETER_PID = "pgrep -u sddm -n -f '^([^ ]*/)?sddm-greeter(-qt[0-9]+)?( |$)'"
+
+
 def qt_password_focus(machine, pid, deadline):
-    started = time.monotonic()
-    last = ""
+    last = "no activeFocusItem event after view creation"
     while time.monotonic() < deadline:
-        text = machine.succeed("journalctl -b _PID=" + pid + " --no-pager -o cat", timeout=remaining(deadline))
+        journal = machine.succeed(
+            f'test "$({_GREETER_PID})" = {pid} && journalctl -b _PID={pid} --no-pager -o cat',
+            timeout=remaining(deadline),
+        )
+        _, view, events = journal.rpartition("Adding view for")
         changes = [
-            line
-            for line in text.splitlines()
+            line for line in events.splitlines()
             if "activeFocusItem" in line and (" -> " in line or " remains " in line)
         ]
-        if changes:
+        if view and changes:
             last = re.split(r" -> | remains ", changes[-1])[-1].strip()
-            if re.search(r"(?:Password|Text)(?:Field|Input|Edit)", last, re.I):
+            # The embedded SDDM theme's password box focuses its inner TextInput.
+            if re.match(r'QQuick\w*TextInput\([^)]*\bid="txtMain"', last):
                 return
-            if (
-                time.monotonic() - started >= 3.0
-                and not re.search(r"(?:^|\b)(?:0x0|null|nullptr|QQuickRootItem)\b", last, re.I)
-            ):
-                return
-        elif time.monotonic() - started >= 2.5:
-            return
-        time.sleep(0.1)
-    raise AssertionError("Password control has no active focus: " + last)
+        time.sleep(min(0.1, max(0, deadline - time.monotonic())))
+    raise AssertionError(f"SDDM greeter {pid} has no password focus (qt.quick.focus): {last}")
 
 
 def login(machine, *, user="desktop", password="synthetic-fixture-only", screenshot=None):
@@ -581,14 +580,14 @@ def login(machine, *, user="desktop", password="synthetic-fixture-only", screens
     machine.wait_for_unit("display-manager.service")
     machine.wait_for_unit(f"home-manager-{user}.service")
     pid = machine.wait_until_succeeds(
-        "pid=$(pgrep -u sddm -n -f sddm-greeter) && "
+        f"pid=$({_GREETER_PID}) && "
         'journalctl -b _PID="$pid" --no-pager -o cat | grep -F \'Adding view for\' >/dev/null && '
         'echo "$pid"',
         timeout=60,
     ).strip()
     journal = machine.succeed(f"journalctl -b _PID={pid} --no-pager -o cat", timeout=10)
     if "Fallback to embedded theme" in journal:
-        raise AssertionError(f"SDDM greeter {pid} could not display Breeze:\n{journal}")
+        raise AssertionError(f"SDDM greeter {pid} could not display its configured theme:\n{journal}")
     visible(machine, rf"(?i)\b{re.escape(user)}\b", timeout=90, region=(0.25, 0.15, 0.5, 0.7), consecutive=2)
     if screenshot is not None:
         machine.screenshot(screenshot)
