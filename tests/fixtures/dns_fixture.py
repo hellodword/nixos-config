@@ -82,7 +82,8 @@ class Resolver:
 
 
 @contextlib.contextmanager
-def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", address="127.0.0.1", port=0):
+def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", address="127.0.0.1", port=0,
+                     *, on_https_sent=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     context.set_alpn_protocols(["h2"] if protocol == "https" else ["dot"])
@@ -122,11 +123,15 @@ def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", ad
                                 bodies[event.stream_id].extend(event.data)
                                 conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                             elif isinstance(event, h2.events.StreamEnded):
-                                reply = resolver.response(bytes(bodies.pop(event.stream_id)))
+                                response = resolver.response(bytes(bodies.pop(event.stream_id)))
                                 conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "application/dns-message")])
+                                reply = response
                                 while reply:
                                     chunk, reply = reply[:conn.max_outbound_frame_size], reply[conn.max_outbound_frame_size:]
                                     conn.send_data(event.stream_id, chunk, end_stream=not reply)
+                                if on_https_sent is not None:
+                                    self.request.sendall(conn.data_to_send())
+                                    on_https_sent(response)
                         self.request.sendall(conn.data_to_send())
             except (OSError, EOFError):
                 pass

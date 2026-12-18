@@ -666,14 +666,14 @@ in
         """
             controller.succeed(shlex.join(["python3", "-c", textwrap.dedent(probe_batch), json.dumps(probe_cases)]), timeout=30)
 
-        def request(path, expected, domain="origin.fixture.example", front=None):
+        def request(path, expected, domain="origin.fixture.example", front=None, *, retries=5):
             node = path | {"tls": path["tls"] | {"certificate_path": "${tls.ca.cert}"}}
             config = {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": 11080}],
                       "outbounds": [node, front] if front else [node]}
             controller.succeed("printf %s " + shlex.quote(json.dumps(config)) + " > /run/client.json")
             controller.succeed("systemctl stop vps-client.service || true; systemd-run --unit=vps-client --collect sing-box run -c /run/client.json")
             controller.wait_for_open_port(11080)
-            result = controller.succeed("curl --retry 5 --retry-all-errors --retry-delay 1 --max-time 10 --fail -sS --socks5-hostname 127.0.0.1:11080 http://" + domain + ":18080/").strip()
+            result = controller.succeed(f"curl --retry {retries} --retry-all-errors --retry-delay 1 --max-time 10 --fail -sS --socks5-hostname 127.0.0.1:11080 http://" + domain + ":18080/").strip()
             assert result == expected, (path["tag"], result, expected)
         with subtest("Each entry reaches native and userspace exits through both protocols"):
             expected = {"edge-native": "192.0.2.10", "west-native": "192.0.2.11", "us": "198.51.100.30", "west-wg": "10.88.0.2", "west-openvpn": "10.89.0.2"}
@@ -749,8 +749,10 @@ in
             controller.succeed("systemctl stop vps-dns-0.service")
             request(path, "198.51.100.30", "transport.fixture.example")
             controller.succeed("systemctl start vps-dns-0.service")
-            request(path, "198.51.100.30", "sf.fixture.example")
-            controller.succeed("grep sf.fixture.example /run/vps-dns-1.jsonl")
+            controller.wait_for_open_port(24443, addr="198.51.100.30", timeout=30)
+            request(path, "198.51.100.30", "sf.fixture.example", retries=0)
+            controller.wait_until_succeeds("grep -Fx '1 NOERROR' /run/vps-sf-replies", timeout=10)
+            assert controller.succeed("cat /run/vps-sf-replies").splitlines() == ["0 SERVFAIL", "1 NOERROR"]
         with subtest("Path selection preserves healthy connections and survives carrier loss in auto mode"):
             controller.succeed("systemctl stop vps-client.service")
             controller.succeed("systemd-run --unit=vps-client --collect sing-box run -c /run/vps/failover.json")
