@@ -685,10 +685,11 @@ class InventoryProtocol(unittest.TestCase):
             server_root = root / "server"
             server_root.mkdir()
             log = stack.enter_context((server_root / "sing-box.log").open("w"))
+            client_root = root / "client"
+            client_root.mkdir()
+            expected = {exit_id: [] for exit_id in calls}
 
             def connect(path):
-                client_root = root / "client"
-                client_root.mkdir(exist_ok=True)
                 mixed = free_port()
                 outbound = copy.deepcopy(path)
                 outbound.update(server="127.0.0.1", server_port=ports[path["type"]],
@@ -700,6 +701,22 @@ class InventoryProtocol(unittest.TestCase):
                 (client_root / "network.json").write_text(json.dumps(client))
                 with (client_root / "sing-box.log").open("w") as client_log, proxy_process(CLIENT_SING_BOX, client_root, client_log, mixed):
                     return socks_http(mixed, "198.51.100.1", origin)
+
+            def check_revoked(path):
+                if path["type"] == "trojan":
+                    # Trojan closes the TLS stream after the SOCKS handshake.
+                    start = (server_root / "sing-box.log").stat().st_size
+                    with self.assertRaisesRegex(EOFError, "^connection closed without an HTTP response$"):
+                        connect(path)
+                    events = (server_root / "sing-box.log").read_bytes()[start:].decode()
+                    protocol, reason = "inbound/trojan", "bad request: fallback disabled"
+                else:
+                    with self.assertRaisesRegex(OSError, "^SOCKS connection rejected$"):
+                        connect(path)
+                    events = (client_root / "sing-box.log").read_text()
+                    protocol, reason = "outbound/hysteria2", "authentication failed"
+                self.assertTrue(any(protocol in line and reason in line for line in events.splitlines()), path["tag"])
+                self.assertEqual(calls, expected)
 
             previous = None
             for subscription_key in (primary["key"], "a5" * 32):
@@ -713,24 +730,22 @@ class InventoryProtocol(unittest.TestCase):
                 providers = {name: {mode: vps.provider(name, mode) for mode in model.MODES} for name in inventory["subscriptions"]}
                 with proxy_process(SERVER_SING_BOX, server_root, log, ports["trojan"]):
                     if previous:
-                        # Rotating primary revokes all of its old paths; guest keeps its original subscription.
-                        for mode in ("hy2", "trojan"):
-                            for path in previous["primary"][mode]["outbounds"]:
-                                with self.subTest(revoked=path["tag"]), self.assertRaises((OSError, EOFError)):
-                                    connect(path)
                         providers["guest"] = previous["guest"]
                     for name, subscription in inventory["subscriptions"].items():
                         for exit_id in subscription["exits"]:
                             for mode, provider in providers[name].items():
                                 path = next(p for p in provider["outbounds"] if p["tag"] in provider["exits"][exit_id]["paths"])
                                 with self.subTest(subscription=name, path=path["tag"], rotated=previous is not None):
-                                    expected = {exit_: len(requests) + (exit_ == exit_id) for exit_, requests in calls.items()}
                                     front_calls.clear()
                                     self.assertEqual(connect(path), "proxy")
                                     self.assertEqual(front_calls, [("127.0.0.1", ports["trojan"])] if mode == "trojan-chain" else [])
-                                    self.assertEqual({exit_: len(requests) for exit_, requests in calls.items()}, expected)
-                                    self.assertEqual(calls[exit_id][-1], ("198.51.100.1", origin))
+                                    expected[exit_id].append(("198.51.100.1", origin))
+                                    self.assertEqual(calls, expected)
+                                    if previous and name == "primary" and mode in ("hy2", "trojan"):
+                                        old = next(p for p in previous[name][mode]["outbounds"] if p["tag"] == path["tag"])
+                                        check_revoked(path | {"password": old["password"]})
                 previous = providers
+            self.assertEqual(calls, expected)
 
 
 if __name__ == "__main__":
