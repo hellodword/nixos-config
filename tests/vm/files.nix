@@ -194,18 +194,20 @@ in
             wait_for_file_services(user_pw)
             for account in ("admin", "user"):
                 assert browser_read(account) == "browser upload"
+
+        with subtest("a password change revokes the existing browser session"):
             server.succeed("printf '%s' 'changed$test-password' > /run/files-fixture/user; systemctl restart site-files-accounts")
             user_pw = "changed$test-password"
             wait_for_file_services(user_pw)
             assert request("-u " + shlex.quote(f"user:{user_pw}"), "/user/browser.txt") == "browser upload"
-            # A credential change revokes sessions issued under the old account set.
+            login("admin", admin_pw)
+            assert browser_read("admin") == "browser upload"
             status = client.succeed(
                 "curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt "
                 + identity
-                + "-b /tmp/user.cookies -w '%{http_code}' -o /tmp/old-session 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
+                + "-b /tmp/user.cookies -w '%{http_code}' -o /dev/null 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
             )
             assert status in ("401", "403"), status
-            login("admin", admin_pw)
             login("user", user_pw)
             assert browser_read("user") == "browser upload"
 
