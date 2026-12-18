@@ -267,8 +267,10 @@ in
     def exercise_persistence(machine):
         machine.wait_for_unit("persist.mount")
         machine.wait_for_unit("home-manager-desktop.service")
+        status, detail = machine.execute("test -d /run/current-system/sw/share/icons/breeze_cursors/cursors")
+        assert status in (0, 1), (status, detail)
+        checks.expect(status == 0, "cursor")
         machine.succeed(
-            "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors && "
             "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
@@ -287,10 +289,12 @@ in
             machine,
             "cd ~/.config/gtk-2.0 && test -w gtkrc && "
             "tmp=$(mktemp ./gtkrc.XXXXXX) && "
-            "sed 's/^gtk-font-name=.*/gtk-font-name=\"Noto Sans 12\"/' gtkrc > \"$tmp\" && mv \"$tmp\" gtkrc",
+            "sed '/^gtk-font-name=/d' gtkrc > \"$tmp\" && "
+            "printf '\\ngtk-font-name=\"Noto Sans 12\"\\n' >> \"$tmp\" && mv \"$tmp\" gtkrc",
         )
-        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,10,")
-        assert user(machine, "kreadconfig6 --file kdeglobals --group General --key fixed").startswith("Sarasa Term SC,11,")
+        for key, default in (("font", "Noto Sans,10,"), ("fixed", "Sarasa Term SC,11,")):
+            value = user(machine, f"kreadconfig6 --file kdeglobals --group General --key {key}")
+            checks.expect(value.startswith(default), "fonts", (key, value))
         user(machine, "kwriteconfig6 --file ~/.config/kdeglobals --group General --key font 'Noto Sans,12,-1,5,50,0,0,0,0,0'")
         assert_kconfig_links(machine)
         user(
@@ -330,7 +334,8 @@ in
         assert user(machine, "kreadconfig6 --file kdeglobals --group VMTest --key State").strip() == "first-login"
         assert user(machine, "kreadconfig6 --file kdeglobals --group General --key font").startswith("Noto Sans,12,")
         user(machine, "grep -Fx 'gtk-font-name=\"Noto Sans 12\"' ~/.config/gtk-2.0/gtkrc")
-        assert user(machine, "kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name").strip() == "Noto Sans 10"
+        font = user(machine, "kreadconfig6 --file gtk-3.0/settings.ini --group Settings --key gtk-font-name").strip()
+        checks.expect(font == "Noto Sans 10", "fonts", font)
         user(
             machine,
             "kwriteconfig6 --file /home/desktop/.config/kdeglobals --group VMTest --key State after-reboot && "

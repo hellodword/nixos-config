@@ -20,6 +20,10 @@
       nss = "The browser could not import or select the device identity through NSS";
       diagnostics = "HTTPS request diagnostics or body truncation differ";
     };
+    boot-persist = {
+      cursor = "Breeze cursor resources are missing";
+      fonts = "Default GTK or KDE fonts differ";
+    };
   },
 }:
 let
