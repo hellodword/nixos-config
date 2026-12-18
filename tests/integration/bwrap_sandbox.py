@@ -1116,6 +1116,7 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
         self.assertNotEqual(mounted.returncode, 0)
         self.assertIn(str(key), mounted.stderr)
         self.assertFalse((self.repo / "executed").exists())
+        key.unlink()
         # Keep stdin open until we see EOF on stdout. A surviving sandbox would
         # still be blocked in the shell's read builtin after the supervisor died.
         script = '''
