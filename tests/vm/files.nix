@@ -83,9 +83,6 @@ in
         user_pw = "user$test-password"
 
         start_all()
-        server.wait_for_unit("site-files-browser.service")
-        server.wait_for_unit("site-files-dav.service")
-        server.wait_until_succeeds("test -S /run/site-files-browser/filebrowser.sock && test -S /run/site-files-dav/dufs.sock")
         server.wait_for_unit("site-files-smb.service")
         server.wait_for_unit("docker.service")
         server.succeed("site-files-certificate")
@@ -107,6 +104,23 @@ in
 
         def request(args, path="/", port=8443):
             return client.succeed(base + (identity if port == 8443 else "") + args + " " + shlex.quote(f"https://files.test:{port}{path}"))
+
+        def wait_for_file_services(user_password):
+            server.wait_for_unit("site-files-browser.service")
+            server.wait_for_unit("site-files-dav.service")
+            probe = base + identity + "-o /dev/null "
+            page = client.wait_until_succeeds(
+                probe + "-L -w '%{http_code} %{content_type}' https://files.test:8443/", timeout=90
+            )
+            assert page.split(";", 1)[0] == "200 text/html", page
+            dav = client.wait_until_succeeds(
+                probe + "-w '%{http_code}' -X PROPFIND -H 'Depth: 0' -u "
+                + shlex.quote(f"user:{user_password}") + " https://files.test:8443/user/",
+                timeout=90,
+            )
+            assert dav == "207", dav
+
+        wait_for_file_services(user_pw)
 
         with subtest("HTTP redirects preserve the actual port and TLS authenticates devices"):
             for port in (8443, 8444):
@@ -177,16 +191,13 @@ in
                 status = client.succeed("curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt " + identity + "-o /dev/null -w '%{http_code}' " + target)
                 assert status in allowed, (target, status)
             server.succeed("systemctl restart site-files-accounts")
-            server.wait_for_unit("site-files-browser.service")
-            server.wait_for_unit("site-files-dav.service")
-            client.wait_until_succeeds(
-                base + identity + "-b /tmp/admin.cookies 'https://files.test:8443/api/resources?source=files&path=/browser.txt&content=true'"
-            )
+            wait_for_file_services(user_pw)
+            for account in ("admin", "user"):
+                assert browser_read(account) == "browser upload"
             server.succeed("printf '%s' 'changed$test-password' > /run/files-fixture/user; systemctl restart site-files-accounts")
             user_pw = "changed$test-password"
-            server.wait_for_unit("site-files-browser.service")
-            server.wait_for_unit("site-files-dav.service")
-            client.wait_until_succeeds(base + identity + "-u " + shlex.quote(f"user:{user_pw}") + " https://files.test:8443/user/browser.txt")
+            wait_for_file_services(user_pw)
+            assert request("-u " + shlex.quote(f"user:{user_pw}"), "/user/browser.txt") == "browser upload"
             # A credential change revokes sessions issued under the old account set.
             status = client.succeed(
                 "curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt "
