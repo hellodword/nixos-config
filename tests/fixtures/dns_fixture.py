@@ -83,7 +83,7 @@ class Resolver:
 
 @contextlib.contextmanager
 def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", address="127.0.0.1", port=0,
-                     *, on_https_sent=None):
+                     *, on_query=None, on_sent=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     context.set_alpn_protocols(["h2"] if protocol == "https" else ["dot"])
@@ -99,13 +99,20 @@ def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", ad
                 raise
 
     class Handler(socketserver.BaseRequestHandler):
+        def respond(self, wire):
+            if on_query is not None:
+                on_query(wire, self.client_address[0])
+            return resolver.response(wire)
+
         def handle(self):
             try:
                 if protocol == "tls":
                     while True:
                         size = struct.unpack("!H", read_exact(self.request, 2))[0]
-                        reply = resolver.response(read_exact(self.request, size))
+                        reply = self.respond(read_exact(self.request, size))
                         self.request.sendall(struct.pack("!H", len(reply)) + reply)
+                        if on_sent is not None:
+                            on_sent(reply, self.client_address[0])
                 else:
                     conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=False))
                     conn.initiate_connection()
@@ -123,15 +130,15 @@ def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", ad
                                 bodies[event.stream_id].extend(event.data)
                                 conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                             elif isinstance(event, h2.events.StreamEnded):
-                                response = resolver.response(bytes(bodies.pop(event.stream_id)))
+                                response = self.respond(bytes(bodies.pop(event.stream_id)))
                                 conn.send_headers(event.stream_id, [(":status", "200"), ("content-type", "application/dns-message")])
                                 reply = response
                                 while reply:
                                     chunk, reply = reply[:conn.max_outbound_frame_size], reply[conn.max_outbound_frame_size:]
                                     conn.send_data(event.stream_id, chunk, end_stream=not reply)
-                                if on_https_sent is not None:
+                                if on_sent is not None:
                                     self.request.sendall(conn.data_to_send())
-                                    on_https_sent(response)
+                                    on_sent(response, self.client_address[0])
                         self.request.sendall(conn.data_to_send())
             except (OSError, EOFError):
                 pass

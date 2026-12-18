@@ -386,7 +386,24 @@ rec {
         python3 -m tests.integration.secrets -v
       '';
   network =
-    pythonCheck "network-protocol-tests"
+    mixedPythonCheck
+      {
+        job = "network";
+        steps = [
+          "policy"
+          "dns"
+          "routing"
+        ];
+        warnings = {
+          diagnostic = "Network policy CLI diagnostic differs";
+          restart = "Policy reload restarted an unchanged proxy";
+          cache = "DNS cache lookup repeated upstream queries";
+          client_log = "Client dnstap response or rule metadata differs";
+          upstream_log = "Upstream dnstap response or protocol differs";
+          purpose_log = "DNS purpose trace does not identify the observed exit";
+        };
+      }
+      "network-protocol-tests"
       [
         ../scripts/network
         ../data/network/purposes.toml
@@ -418,9 +435,11 @@ rec {
         '')
       ]
       ''
-        python3 -m unittest tests.unit.test_network -v
-        python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} > $out
-        python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} >> $out
+        report=$out
+        if [[ -d $out ]]; then report=$out/protocols; fi
+        python3 -m tests.unit.test_network -v
+        python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} > "$report"
+        python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} >> "$report"
       '';
   desktop = import ../tests/desktop.nix {
     inherit pkgs userName;

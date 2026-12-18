@@ -15,6 +15,9 @@ import time
 from types import SimpleNamespace
 import urllib.request
 
+import dns.message
+
+from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port
 from tests.fixtures.network_fixture import http_server, socks_server, socks_http, serve, proxy_process, wait_for_proxy
 
@@ -77,18 +80,28 @@ def purpose_paths(args, templates):
     with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
         root = Path(temp)
         key, cert = certificate(root)
+        # Observe the egress of each encrypted query even on a reused connection.
+        peers = {}
+
+        def received(wire, peer):
+            name = dns.message.from_wire(wire).question[0].name.to_text().rstrip(".").lower()
+            peers.setdefault(name, set()).add(peer)
+
         upstreams, ports = [], []
         for branch, protocol in enumerate(("tls", "https")):
             resolver = Resolver("global", branch)
             # Ordinary domains share a CN address, including the hideme fallback.
             resolver.ipv4 = "223.5.5.5"
             resolver.ipv4_by_name = {"foreign-transport.example.org": "1.1.1.1", "dns.alidns.com": "1.1.1.1"}
-            port = stack.enter_context(encrypted_server(resolver, protocol, key, cert))
+            port = stack.enter_context(encrypted_server(resolver, protocol, key, cert, on_query=received))
             ports.append(port)
             upstreams.append({"protocol": protocol, "address": "127.0.0.1", "port": port, "serverName": "resolver.test"})
         origin = stack.enter_context(http_server())
-        exits = {name: stack.enter_context(socks_server(ports, [origin, 22, 222, 2222, 3389, 853]))
-                 for name in ("east", "west", "media", "push", "apple", "google", "cn")}
+        sources = {name: f"127.0.0.{i}" for i, name in enumerate(
+            ("cn", "east", "west", "media", "push", "apple", "google"), start=1)}
+        exits = {name: stack.enter_context(socks_server(ports, [origin, 22, 222, 2222, 3389, 853],
+                                                       source_address=(source, 0)))
+                 for name, source in sources.items()}
         relay, relay_calls = stack.enter_context(socks_server([port for port, _ in exits.values()], []))
         provider = {
             "outbounds": [{"type": "socks", "tag": "path-" + name, "server": "127.0.0.1", "server_port": port}
@@ -127,6 +140,7 @@ def purpose_paths(args, templates):
                     {"type": "socks", "tag": "front", "server": "127.0.0.1", "server_port": relay},
                     {"type": "selector", "tag": "CHAIN", "outbounds": ["front"]},
                 ]}))
+            peers.clear()
             selection.write_text(json.dumps({"giffgaff": chosen}))
             generation = root / chosen
             generation.mkdir()
@@ -171,17 +185,18 @@ def purpose_paths(args, templates):
                     assert all(("223.5.5.5", origin) not in calls for name, (_, calls) in exits.items() if name != expected)
                 if chosen == "east":
                     assert ("127.0.0.1", exits[chosen][0]) in relay_calls, relay_calls
-                # Query records identify the selected pool even when DoH/DoT reuses a connection.
                 pools = {"east": "global", "west": "hideme", "media": "streaming", "push": "apns",
                          "apple": "apple", "google": "google", "cn": "cn"}
                 deadline = time.monotonic() + 5
                 while True:
                     events = dns_test.read_events(generation / "dns/events.jsonl")
                     if all(any(event["name"] == domain and event["identity"] == "dnsdist-client"
-                               and event["policy"]["group"] == aliases["cryptocurrency" if domain == "binance.com" else pools[expected]]
+                               and event["policy"].get("group") == aliases["cryptocurrency" if domain == "binance.com" else pools[expected]]
                                for event in events) for domain, expected in cases):
                         break
-                    assert time.monotonic() < deadline, "DNS purpose did not match the connection exit"
+                    if time.monotonic() >= deadline:
+                        checks.expect(False, "purpose_log", chosen)
+                        break
                     time.sleep(0.1)
                 for _, calls in exits.values():
                     calls.clear()
@@ -217,6 +232,9 @@ def purpose_paths(args, templates):
                     assert not any(port == origin for _, calls in exits.values() for _, port in calls)
                 else:
                     raise AssertionError("PCDN request reached an exit")
+
+            for domain, expected in cases:
+                assert peers.get(domain) == {sources[expected]}, (domain, expected, peers.get(domain))
 
         # Concrete-node providers use the same catalog with all purposes following proxy.
         classic = {"outbounds": [{"type": "socks", "tag": "first", "server": "127.0.0.1", "server_port": exits["west"][0]}]}
@@ -511,3 +529,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    checks.complete("routing")

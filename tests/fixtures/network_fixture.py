@@ -102,7 +102,7 @@ def http_server(address="127.0.0.1", port=0):
 
 
 @contextlib.contextmanager
-def socks_server(dns_port, http_port, address="127.0.0.1", port=0):
+def socks_server(dns_port, http_port, address="127.0.0.1", port=0, *, source_address=None):
     calls = []
     connections = []
     dns_ports = [dns_port] if isinstance(dns_port, int) else list(dns_port)
@@ -140,7 +140,7 @@ def socks_server(dns_port, http_port, address="127.0.0.1", port=0):
                     sock.recv(8192)
                     sock.sendall(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nproxy")
                     return
-                with socket.create_connection(("127.0.0.1", port), timeout=3) as upstream:
+                with socket.create_connection(("127.0.0.1", port), timeout=3, source_address=source_address) as upstream:
                     while True:
                         ready, _, _ = select.select([sock, upstream], [], [], 3)
                         if not ready:

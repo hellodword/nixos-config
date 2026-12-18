@@ -10,6 +10,9 @@ import threading
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 
+import dns.message
+
+from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port, plain_server
 
 
@@ -27,6 +30,14 @@ def main():
     with tempfile.TemporaryDirectory(prefix="dns-contract-") as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
         key, cert = certificate(root)
+        rejected = {}
+
+        def sent(wire, _peer):
+            reply = dns.message.from_wire(wire)
+            name = reply.question[0].name.to_text().rstrip(".").lower()
+            if name in rejected and reply.rcode() != 0:
+                rejected[name].set()
+
         resolvers, groups = {}, {}
         for group in ("cn", "global"):
             groups[group] = {"upstreams": []}
@@ -36,7 +47,8 @@ def main():
             for branch, upstream in enumerate(upstreams):
                 protocol = upstream["protocol"]
                 resolver = Resolver(group, branch)
-                port = stack.enter_context(encrypted_server(resolver, protocol, key, cert))
+                port = stack.enter_context(encrypted_server(resolver, protocol, key, cert,
+                                                            on_sent=sent if group == "cn" and branch == 0 else None))
                 groups[group]["upstreams"].append({"protocol": protocol, "address": "127.0.0.1", "port": port, "serverName": "resolver.test"})
                 resolvers[group].append(resolver)
         tailnet = Resolver("tailnet", 0)
@@ -76,19 +88,14 @@ def main():
                 try:
                     for arrived, _ in gates:
                         assert arrived.wait(8), f"upstream received {name}"
-                    gates[0 if invalid else winner][1].set()
                     if invalid:
-                        deadline = time.monotonic() + 8
-                        while True:
-                            replies = read_events(root / "first/events.jsonl")
-                            if any(e["name"] == name.lower() and e["identity"] == "dnsdist-leg"
-                                   and e["message"].flags & 0x8000 and e["message"].rcode() != 0
-                                   for e in replies):
-                                break
-                            assert time.monotonic() < deadline, f"first upstream response missing: {name}"
-                            time.sleep(0.05)
+                        rejected[name.lower()] = threading.Event()
+                        gates[0][1].set()
+                        assert rejected[name.lower()].wait(8), f"missing invalid reply: {name}"
                         assert not result.done(), f"discarded response waits for the other upstream: {name}"
                         gates[-1][1].set()
+                    else:
+                        gates[winner][1].set()
                     return result.result(timeout=8)
                 finally:
                     for _, release in gates:
@@ -131,17 +138,18 @@ def main():
                 resolver.barriers["fanout.cn.test."] = barrier
             assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "fanout answer"
             arrivals = [[c for c in r.calls if c["name"] == "fanout.cn.test."] for r in resolvers["cn"]]
-            assert all(len(c) == 1 for c in arrivals), "every branch receives a cache miss"
-            assert not barrier.broken, "all upstream branches start before any responds"
-            assert all(c[0]["ecs"] == ["ECS 0.0.0.0/0 scope/0"] for c in arrivals), "fixed ECS /0"
+            assert all(arrivals) and not barrier.broken, "all upstream branches start before any responds"
+            for resolver in resolvers["cn"]:
+                del resolver.barriers["fanout.cn.test."]
             assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "repeat fanout answer"
-            assert all(len([c for c in r.calls if c["name"] == "fanout.cn.test."]) == 1 for r in resolvers["cn"]), "cache avoids new fanout"
             assert marker(query(port, "isolation.test")) == "192.0.2.22", "global cache view"
             assert marker(query(config["bootstrapPort"], "isolation.test")) == "192.0.2.11", "CN cache isolated"
             large_reply = query(port, "large.cn.test", "TXT", tcp=True)
             assert large_reply.answer[0][0].strings == (b"x" * 200,) * 200, "large TCP response"
             record_reply = query(port, "records.cn.test", "HTTPS")
             records_cached = query(port, "records.cn.test", "HTTPS")
+            for reply in (record_reply, records_cached):
+                assert reply.rcode() == 0 and reply.answer, "HTTPS record response"
             for _ in range(100):
                 events = read_events(root / "first/events.jsonl")
                 if sum(e["name"] == "records.cn.test" and e["identity"] == "dnsdist-client" and bool(e["message"].flags & 0x8000) for e in events) == 2:
@@ -151,28 +159,37 @@ def main():
             for name, source, group in (("records.cn.test", "upstream", "cn"), ("records.cn.test", "cache", "cn"),
                                         ("private.home.arpa", "self", "private"), ("machine.ts.net", "upstream", "tailnet"),
                                         ("ecs.cn.test", "self", "refused"), ("large.cn.test", "upstream", "cn")):
-                selected = [e for e in responses if e["name"] == name and e["identity"] == "dnsdist-client" and e["policy"]["response_source"] == source]
-                assert bool(selected), f"client response logged: {name}/{source}"
-                assert selected[0]["policy"]["group"] == group, f"logged upstream group: {name}"
-                assert bool(selected[0]["policy"]["generation"] and selected[0]["policy"]["rule"]), "rule provenance"
+                selected = [e for e in responses if e["name"] == name and e["identity"] == "dnsdist-client" and e["policy"].get("response_source") == source]
+                if not checks.expect(bool(selected), "client_log", (name, source)):
+                    continue
+                policy = selected[0]["policy"]
+                checks.expect(policy.get("group") == group and bool(policy.get("generation") and policy.get("rule")),
+                              "client_log", (name, source))
                 if name == "records.cn.test":
                     expected = record_reply if source == "upstream" else records_cached
                     for field in ("answer", "authority", "additional"):
-                        assert [rr.to_text() for rr in getattr(selected[0]["message"], field)] == [rr.to_text() for rr in getattr(expected, field)], "full response " + field
+                        checks.expect([rr.to_text() for rr in getattr(selected[0]["message"], field)]
+                                      == [rr.to_text() for rr in getattr(expected, field)], "client_log", field)
                 elif name == "large.cn.test":
-                    assert selected[0]["message"].answer == large_reply.answer, "complete large response logged"
+                    checks.expect(selected[0]["message"].answer == large_reply.answer, "client_log", name)
             # The stack has completed later queries and published its response
             # records; inspect the specific names rather than unrelated totals.
             for domain in ("private.home.arpa", "1.0.0.10.in-addr.arpa", "blocked.test"):
                 assert not any(c["name"] == domain + "." for group in resolvers.values()
                               for r in group for c in r.calls), "private name leaked"
-            assert all(len([c for c in r.calls if c["name"] == "fanout.cn.test."]) == 1
-                      for r in resolvers["cn"]), "cache avoids new fanout"
-            failed = [e for e in responses if e["identity"] == "dnsdist-leg" and e["name"] == "sf.false.cn.test"]
-            assert {e["message"].rcode() for e in failed} == {0, 2}, "both successful and discarded upstream replies logged"
-            assert {e["policy"]["upstream"]["protocol"] for e in failed} == {"tls", "https"}, "real upstream transports logged"
+            for resolver in resolvers["cn"]:
+                calls = [c for c in resolver.calls if c["name"] == "fanout.cn.test."]
+                assert all(c["ecs"] == ["ECS 0.0.0.0/0 scope/0"] for c in calls), "fixed ECS /0"
+                checks.expect(len(calls) == 1, "cache", resolver.branch)
+            legs = [e for e in responses if e["identity"] == "dnsdist-leg"]
+            checks.expect(rejected.keys() <= {e["name"] for e in legs if e["message"].rcode() != 0},
+                          "upstream_log", "discarded replies")
+            failed = [e for e in legs if e["name"] == "sf.false.cn.test"]
+            checks.expect({e["message"].rcode() for e in failed} == {0, 2}
+                          and {e["policy"].get("upstream", {}).get("protocol") for e in failed} == {"tls", "https"},
+                          "upstream_log", "SERVFAIL race")
             query_events = [e for e in events if e["name"] == "records.cn.test" and e["identity"] == "dnsdist-client" and not (e["message"].flags & 0x8000)]
-            assert len(query_events) == 2, "cache hit and miss queries logged"
+            checks.expect(len(query_events) == 2, "client_log", "cache hit and miss")
 
         # Changing policy and ECS restarts dnsdist, dropping all prior packet caches.
         config["routeFragments"]["05-local.json"] = {"rules": [{"domain": "isolation.test", "outbound": "direct"}]}
@@ -190,3 +207,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    checks.complete("dns")

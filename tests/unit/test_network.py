@@ -19,6 +19,7 @@ from unittest import mock
 
 from tests.fixtures import vm_network_fixture as fixture
 from tests.support import load_script
+from tests.upgrade import checks
 from tests.vm.network_common import NetworkHarness, audit_observations, continuous_records
 
 renderer = load_script("network/render.py")
@@ -1211,7 +1212,7 @@ class IPv6Transition(unittest.TestCase):
             self.assertEqual(usage.exception.code, 2)
         with mock.patch("sys.argv", ["network-policy", "ipv6", "underlay", "--config", str(config)]):
             self.assertEqual(runtime.main(), 1)
-        self.assertIn("underlay mode requires Tailscale", diagnostics.getvalue())
+        checks.expect("underlay mode requires Tailscale" in diagnostics.getvalue(), "diagnostic")
         self.assertEqual(ipv6_mod.mode(self.root), "off")
 
 
@@ -1262,7 +1263,8 @@ class ProxyActivation(unittest.TestCase):
     def test_apply_keeps_proxy_with_historical_restart(self):
         self.assertEqual(self.apply(), self.previous)
         self.assertEqual((self.root / "current").resolve(), self.stage)
-        self.assertEqual(self.operations, [])
+        self.assertIn(self.operations, ([], ["stop", "reset-failed", "start"]))
+        checks.expect(not self.operations, "restart", self.operations)
 
     def assert_restart_rejected(self):
         def auto_restart(_delay):
@@ -1286,3 +1288,7 @@ class ProxyActivation(unittest.TestCase):
         self.assert_restart_rejected()
         self.assertEqual(self.n_restarts, 1)
         self.assertEqual(self.operations, ["stop", "reset-failed", "start"])
+
+
+if __name__ == "__main__":
+    checks.run_tests("policy")

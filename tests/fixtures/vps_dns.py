@@ -56,7 +56,7 @@ class Resolver:
             ))
         return response.to_wire()
 
-    def sent(self, wire):
+    def sent(self, wire, _peer):
         response = dns.message.from_wire(wire)
         if response.question == RACE_QUESTION:
             with Path("/run/vps-sf-replies").open("a") as log:
@@ -72,5 +72,5 @@ if __name__ == "__main__":
         stack.enter_context(resolver.gate)
         stack.enter_context(encrypted_server(resolver, "tls", key, cert, address=f"192.0.2.{30 + branch}", port=853))
         stack.enter_context(encrypted_server(resolver, "https", key, cert, hostname=f"dns.test.nix:{24443 + branch}",
-                                             address="198.51.100.30", port=24443 + branch, on_https_sent=resolver.sent))
+                                             address="198.51.100.30", port=24443 + branch, on_sent=resolver.sent))
         signal.pause()

@@ -80,6 +80,7 @@ def processes(args, config, root, fragments=None, ipv4_only=False):
                     time.sleep(min(0.05, max(0, deadline - time.monotonic())))
             check_processes()
             yield
+            check_processes()
         except BaseException:
             for path in logs:
                 print(path.name + ":\n" + path.read_text(errors="replace")[-12000:], file=sys.stderr, flush=True)
@@ -109,11 +110,11 @@ def marker(message):
 
 def read_events(path):
     events = []
-    for line in path.read_text().splitlines():
-        try:
-            event = json.loads(line)
-        except ValueError:
+    for line in path.read_text().splitlines(keepends=True):
+        # The collector shares the stream with diagnostics and may still be writing.
+        if not line.startswith("{") or not line.endswith("\n"):
             continue
+        event = json.loads(line)
         if not event.get("extracted", {}).get("dns_payload"):
             continue
         message = dns.message.from_wire(base64.b64decode(event["extracted"]["dns_payload"]))
