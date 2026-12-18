@@ -86,12 +86,15 @@ def open_action(machine, user, visible, action, *, shortcut=False):
     machine.send_key("ret", delay=KEY_DELAY)
 
 
-def blocked(machine, user, visible, action, label, *, shortcut=False):
+def blocked(machine, user, visible, action, label, *, shortcut=False, allow_confirmation=False):
     with machine.input_lock:
         open_action(machine, user, visible, action, shortcut=shortcut)
+        guard = re.escape(action) + r"\s+is waiting for:.*" + re.escape(label)
+        pattern = guard
+        if allow_confirmation:
+            pattern += "|" + re.escape(action) + r":?\s*2\s*/\s*2.*" + re.escape(action)
         try:
-            visible(machine, re.escape(action) + r"\s+is waiting for:.*" + re.escape(label),
-                    timeout=30, region=REGION, layout="block")
+            lines = visible(machine, pattern, timeout=30, region=REGION, layout="block")
         except Exception as error:
             # These guests contain only synthetic workloads. Retain process
             # identity when a real application's guard fails, including wrappers.
@@ -104,6 +107,7 @@ def blocked(machine, user, visible, action, label, *, shortcut=False):
         user(machine, "systemctl --user is-active graphical-session.target")
         machine.send_key("esc", delay=KEY_DELAY)
         machine.wait_until_fails(r"pgrep -u 1000 -f '^([^ ]*/)?\.?rofi(-wrapped)?( |$)'", timeout=15)
+        return bool(re.search(guard, " ".join(line["text"] for line in lines)))
 
 
 def confirm(machine, user, visible, action, *, shortcut=False):

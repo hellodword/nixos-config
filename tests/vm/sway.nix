@@ -173,16 +173,33 @@ in
     def user(machine, command, timeout=60):
         return machine.succeed(machine.session_query(command), timeout=timedelta(seconds=timeout + 10))
 
+    def observed(predicate, timeout=30):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.2)
+        return True
+
+    def user_probe(machine, command, feature):
+        status, output = machine.execute(machine.session_query(command), timeout=60)
+        assert status in (0, 1), (command, status, output)
+        return checks.expect(status == 0, feature, (command, output))
+
+    def present(machine, command):
+        status, output = machine.execute(command, timeout=10)
+        assert status in (0, 1), (command, status, output)
+        return status == 0
+
     def wait_for_user_units(machine, *units):
         checks = [f"systemctl --user is-active {shlex.quote(unit)}" for unit in units]
         machine.wait_until_succeeds(machine.session_query(" && ".join(checks)), timeout=60)
 
     def waybar_invocation(machine):
-        invocation = user(
-            machine,
-            "systemctl --user is-active --quiet waybar.service && "
-            "systemctl --user show waybar.service --property=InvocationID --value",
-        ).strip()
+        state = user(machine, "systemctl --user show waybar.service -p ActiveState --value").strip()
+        if not checks.expect(state == "active", "waybar", state):
+            return None
+        invocation = user(machine, "systemctl --user show waybar.service -p InvocationID --value").strip()
         assert re.fullmatch(r"[0-9a-f]{32}", invocation) and int(invocation, 16), invocation
         return invocation
 
@@ -210,23 +227,19 @@ in
     def display_layout(machine):
         return json.loads(user(machine, "swaymsg -t get_outputs | jq " + shlex.quote(layout_query)))
 
-    def assert_display_layout(machine, expected):
-        query = '(' + layout_query + ') == ' + json.dumps(expected)
-        machine.wait_until_succeeds(machine.session_query("swaymsg -t get_outputs | jq -e " + shlex.quote(query)), timeout=30)
-
-    def bar_pixels(machine, raw):
+    def bar_pixels(machine, raw, rows=1):
         machine.capture_ppm(raw)
         width, height = gui["ppm_dimensions"](raw)
-        pixels = subprocess.check_output(["magick", str(raw), "-crop", f"{width}x1+0+3", "-depth", "8", "RGB:-"], timeout=10)
+        pixels = subprocess.check_output(["magick", str(raw), "-crop", f"{width}x{rows}+0+3", "-depth", "8", "RGB:-"], timeout=10)
+        assert len(pixels) == width * rows * 3
         return width, height, pixels
 
     def exercise_workspace_move(machine, primary):
         def expect_workspaces(left):
             expected = {primary: [left, True], "HEADLESS-1": [1, False]}
-            query = '[.[] | select(.visible) | {key: .output, value: [.num, .focused]}] | from_entries == ' + json.dumps(expected)
-            machine.wait_until_succeeds(
-                machine.session_query("swaymsg -t get_workspaces | jq -e " + shlex.quote(query)), timeout=timedelta(seconds=30),
-            )
+            query = '[.[] | select(.visible) | {key: .output, value: [.num, .focused]}] | from_entries'
+            command = "swaymsg -t get_workspaces | jq " + shlex.quote(query)
+            return checks.expect(observed(lambda: json.loads(user(machine, command)) == expected), "workspaces", expected)
 
         for number in (1, 3, 4):
             user(
@@ -255,7 +268,8 @@ in
 
         def workspace_row(number):
             machine.send_key(f"meta_l-{number}")
-            expect_workspaces(number)
+            if not expect_workspaces(number):
+                return None
             previous = None
             while True:
                 # Sample the left end of the primary bar, away from the title and monitors.
@@ -264,13 +278,18 @@ in
                 if row == previous:
                     return row
                 previous = row
-                assert time.monotonic() < deadline, f"Workspace {number} buttons did not settle"
+                if not checks.expect(time.monotonic() < deadline, "highlight", f"Workspace {number} buttons did not settle"):
+                    return None
                 time.sleep(0.1)
 
         # The two buttons exchange their active and inactive backgrounds.
         while True:
             three = workspace_row(3)
+            if three is None:
+                return
             four = workspace_row(4)
+            if four is None:
+                return
             changes = {}
             for x, colors in enumerate(zip(three, four, strict=True)):
                 if colors[0] != colors[1]:
@@ -282,7 +301,8 @@ in
             if candidates:
                 button = max(candidates, key=len)
                 break
-            assert time.monotonic() < deadline, "No highlight exchange between workspaces 3 and 4"
+            if not checks.expect(time.monotonic() < deadline, "highlight", "No highlight exchange between workspaces 3 and 4"):
+                return
 
         center = button[len(button) // 2]
         machine.click(center, 12, width, height)
@@ -292,46 +312,101 @@ in
         for frame in frames.values():
             frame.unlink()
 
-    def click_eye(machine, color, expected):
+    def eye_position(machine, color, rows=1):
+        with tempfile.TemporaryDirectory() as temporary:
+            width, height, pixels = bar_pixels(machine, Path(temporary) / "eye.ppm", rows)
+        for y in range(rows):
+            row = pixels[y * width * 3 : (y + 1) * width * 3]
+            if color in row:
+                positions = [x for x in range(width) if row[3 * x : 3 * x + 3] == color]
+                if positions:
+                    return positions[len(positions) // 2], y + 12, width, height
+        return None
+
+    def click_eye(machine, position, expected):
+        machine.click(*position)
+        x, _, _, _ = position
         with tempfile.TemporaryDirectory() as temporary:
             raw = Path(temporary) / "eye.ppm"
-            width, height, pixels = bar_pixels(machine, raw)
-            positions = [x for x in range(width) if pixels[3 * x : 3 * x + 3] == bytes.fromhex(color)]
-            assert positions, "Idle inhibitor button is not visible"
-            x = positions[len(positions) // 2]
-            machine.click(x, 12, width, height)
             deadline = time.monotonic() + 10
             while time.monotonic() < deadline:
-                machine.capture_ppm(raw, timeout=gui["remaining"](deadline))
+                machine.capture_ppm(raw)
                 pixel = subprocess.check_output(
                     ["magick", str(raw), "-crop", f"1x1+{x}+3", "-depth", "8", "RGB:-"],
-                    timeout=gui["remaining"](deadline),
+                    timeout=10,
                 )
-                if pixel == bytes.fromhex(expected):
+                assert len(pixel) == 3
+                if pixel == expected:
                     return
                 time.sleep(0.1)
-            raise AssertionError("Idle inhibitor button did not change state")
+            checks.expect(False, "indicator", (expected, pixel))
 
-    def wallpaper_visible(machine):
-        selected = Path(user(machine, "cat ~/.local/state/site-wallpaper/current").strip()).name
-        expected = {"personal.png": (40, 160, 70), "second.jpg": (40, 70, 180)}[selected]
+    def exercise_locking(machine):
+        off, on = bytes.fromhex("2d3436"), bytes.fromhex("ecf0f1")
+        position = eye_position(machine, off)
+        marked = not checks.expect(position is not None, "indicator", "idle button background")
+        if marked:
+            # Keep the running bar intact. Launch the same configuration with only
+            # the button background marked, so both clicks use Waybar's inhibitor.
+            style = '@import url("file:///home/desktop/.config/waybar/style.css");\nwindow#waybar #idle_inhibitor { background: #fa02c1; }'
+            user(machine, "printf %s " + shlex.quote(style) + " > $XDG_RUNTIME_DIR/indicator.css && "
+                 "systemd-run --user --collect --unit=waybar-locator ${hostPkgs.waybar}/bin/waybar "
+                 "-c ~/.config/waybar/config -s $XDG_RUNTIME_DIR/indicator.css")
+            marker = bytes.fromhex("fa02c1")
+            assert observed(lambda: eye_position(machine, marker, 96) is not None), "Waybar idle button unavailable"
+            position = eye_position(machine, marker, 96)
+        assert position is not None
+        machine.succeed(f"rm -f {lock_ready}")
+        machine.resume_idle()
+        user(machine, "systemctl --user is-active swayidle.service")
+        if marked:
+            machine.click(*position)
+        else:
+            click_eye(machine, position, on)
+        machine.sleep(14)
+        machine.fail(process("swaylock"))
+        machine.succeed(f"test ! -s {lock_ready}")
+        machine.send_key("meta_l-semicolon", delay=key_delay)
+        unlock(machine, "sway-manual-lock", timeout=30)
+        machine.succeed(f"rm {lock_ready}")
+        if marked:
+            button = eye_position(machine, marker, 96)
+            assert button is not None, "Waybar idle button disappeared"
+            machine.click(*button)
+        else:
+            click_eye(machine, eye_position(machine, on) or position, off)
+        machine.move_pointer(960, 540, 1920, 1080)
+        machine.send_key("ctrl", delay=key_delay)
+        unlock(machine, "sway-idle-lock", timeout=25)
+        machine.inhibit_idle()
+        if marked:
+            user(machine, "systemctl --user stop waybar-locator.service")
+
+    def wallpaper_visible(machine, name):
+        path = "~/.local/state/site-wallpaper/current"
+        selected = Path(user(machine, f"if test -f {path}; then cat {path}; fi").strip()).name
+        checks.expect(selected == name, "rotation", (name, selected))
+        expected = {"personal.png": (40, 160, 70), "second.jpg": (40, 70, 180)}.get(selected)
+        if expected is None:
+            return
         user(machine, "swaymsg workspace 9")
         with tempfile.TemporaryDirectory() as temporary:
             raw = Path(temporary) / "background.ppm"
             deadline = time.monotonic() + 20
             while True:
-                machine.capture_ppm(raw, timeout=gui["remaining"](deadline))
+                machine.capture_ppm(raw)
                 width, height = gui["ppm_dimensions"](raw)
                 pixel = subprocess.check_output(
                     ["magick", str(raw), "-crop", f"1x1+{width // 3}+{height // 2}", "-depth", "8", "RGB:-"],
-                    timeout=gui["remaining"](deadline),
+                    timeout=10,
                 )
-                if len(pixel) == 3 and all(abs(a - b) < 5 for a, b in zip(pixel, expected)):
+                assert len(pixel) == 3
+                if all(abs(a - b) < 5 for a, b in zip(pixel, expected)):
                     break
-                assert time.monotonic() < deadline, (selected, list(pixel))
+                if not checks.expect(time.monotonic() < deadline, "wallpaper", (selected, list(pixel))):
+                    break
                 time.sleep(0.2)
         user(machine, "swaymsg workspace 1")
-        return selected
 
     def power_workloads(machine):
         machine.succeed(
@@ -366,6 +441,14 @@ in
             + path,
             timeout=10,
         )
+
+    def input_screenshot(machine, name):
+        try:
+            machine.screenshot(machine.name + "-" + name)
+        except subprocess.CalledProcessError as error:
+            if error.cmd[0] != "pnmtopng" or error.returncode != 1:
+                raise
+            checks.expect(False, "screenshot", (name, error.stderr))
 
     def input_actions(machine, actions, window, request_id=None, observe=None):
         started = time.monotonic()
@@ -418,7 +501,9 @@ in
                     event("focused", window=last)
                     for index, action in enumerate(actions):
                         if "powerGuard" in action:
-                            power_menu["blocked"](machine, user, visible, "Log out", action["powerGuard"])
+                            assert action["powerGuard"] == "Firefox", action
+                            guarded = power_menu["blocked"](machine, user, visible, "Log out", "Firefox", allow_confirmation=True)
+                            checks.expect(guarded, "logout", "Firefox")
                         elif "pinyin" in action:
                             event("activating", action=index)
                             state = gui["input_method"](machine, machine.session_query, True, deadline)
@@ -427,7 +512,7 @@ in
                             if observe is None:
                                 received(index, "preedit")
                             if "candidateScreenshot" in action:
-                                machine.screenshot(machine.name + "-" + action["candidateScreenshot"])
+                                input_screenshot(machine, action["candidateScreenshot"])
                             machine.send_chars(" ", delay=key_delay)
                             received(index, "committed")
                             event("deactivating")
@@ -505,7 +590,7 @@ in
             ),
             timeout=60,
         )
-        machine.screenshot(machine.name + "-kitty-prompt")
+        input_screenshot(machine, "kitty-prompt")
         input_actions(machine, [{"text": "sh /tmp/kitty-capture\n"}], "kitty")
         machine.wait_until_succeeds("test -f /home/desktop/application-workspace/terminal-ready", timeout=30)
 
@@ -519,6 +604,8 @@ in
             machine.send_chars("exit\n", delay=key_delay)
             machine.wait_until_fails(process("kitty"), timeout=30)
             machine.send_key("meta_l-shift-d", delay=key_delay)
+            if not checks.expect(observed(lambda: present(machine, process("rofi"))), "launcher", "run shortcut"):
+                return
             power_menu["ready"](machine, visible, "run")
             user(machine, "printf '%s\\n' 'printf launched > ~/application-workspace/rofi-command.txt; sleep 2' > /tmp/rofi-launch")
             command = "kitty --title Rofi-command sh /tmp/rofi-launch"
@@ -528,36 +615,58 @@ in
                     "systemd-run --user --collect --unit=rofi-command-clipboard --property=Type=forking desktop-copy "
                     + shlex.quote(command),
                 )
-                machine.wait_until_succeeds(
-                    machine.session_query('test "$(wl-paste --no-newline)" = ' + shlex.quote(command)),
-                    timeout=10,
-                )
+                def clipboard_ready():
+                    status, content = machine.execute(machine.session_query("wl-paste --no-newline"), timeout=10)
+                    assert status in (0, 1), status
+                    return status == 0 and content == command
+
+                if not checks.expect(observed(clipboard_ready, timeout=10), "launcher", "clipboard"):
+                    machine.send_key("esc", delay=key_delay)
+                    return
                 machine.send_key("ctrl-v", delay=key_delay)
-                visible(machine, r"run:?\s+" + re.escape(command), region=power_menu["REGION"])
+                pasted = r"run:?\s+" + re.escape(command)
+                deadline = time.monotonic() + 10
+
+                def command_visible(lines):
+                    return bool(re.search(pasted, " ".join(line["text"] for line in lines)))
+
+                lines = visible(machine, pasted, region=power_menu["REGION"], check=lambda lines:
+                                command_visible(lines) or (time.monotonic() >= deadline and any(
+                                    re.match(r"^run:?\s", line["text"]) for line in lines)))
+                if not checks.expect(command_visible(lines), "launcher", lines):
+                    machine.send_key("esc", delay=key_delay)
+                    return
                 machine.send_key("ctrl-ret", delay=key_delay)
-                machine.wait_until_succeeds("grep -Fx launched /home/desktop/application-workspace/rofi-command.txt", timeout=30)
+                launched = "test -f /home/desktop/application-workspace/rofi-command.txt"
+                if checks.expect(observed(lambda: present(machine, launched)), "launcher", command):
+                    checks.expect(machine.succeed("cat /home/desktop/application-workspace/rofi-command.txt") == "launched",
+                                  "launcher", command)
+                elif present(machine, process("rofi")):
+                    machine.send_key("esc", delay=key_delay)
             finally:
                 user(machine, "systemctl --user stop rofi-command-clipboard.service")
         machine.wait_until_fails(process("kitty"), timeout=30)
 
     def exercise_sway_session(machine):
-        user(
+        user_probe(
             machine,
             "gdbus call --session --dest org.freedesktop.portal.Desktop "
             "--object-path /org/freedesktop/portal/desktop "
             "--method org.freedesktop.DBus.Properties.Get org.freedesktop.portal.Settings version",
+            "portal",
         )
-        assert user(machine, "xdg-mime query default application/pdf").strip() == "firefox.desktop"
-        assert user(machine, "xdg-mime query default text/html").strip() == "firefox.desktop"
+        for mime in ("application/pdf", "text/html"):
+            association = user(machine, f"xdg-mime query default {mime}").strip()
+            checks.expect(association == "firefox.desktop", "associations", (mime, association))
 
         user(machine, "timeout 20 pw-cli info 0")
         wait_for_user_units(machine, "pipewire.service", "wireplumber.service")
 
-        assert wallpaper_visible(machine) == "personal.png"
-        user(machine, "systemctl --user start site-wallpaper.service")
-        assert wallpaper_visible(machine) == "second.jpg"
+        wallpaper_visible(machine, "personal.png")
+        user_probe(machine, "systemctl --user start site-wallpaper.service", "rotation")
+        wallpaper_visible(machine, "second.jpg")
         user(machine, "swaymsg reload")
-        assert wallpaper_visible(machine) == "second.jpg"
+        wallpaper_visible(machine, "second.jpg")
 
         primary = json.loads(user(machine, "swaymsg -t get_outputs"))[0]["name"]
         kanshi_cfg = (
@@ -565,19 +674,20 @@ in
             f"profile dual {{\n  output {primary} mode 1920x1080 position 0,0 scale 1.0\n"
             "  output HEADLESS-1 position 1920,0 scale 1.5\n}\n"
         )
-        user(machine, "printf '%s' " + shlex.quote(kanshi_cfg) + " > ~/.config/kanshi/config && kanshictl reload")
+        user(machine, "printf '%s' " + shlex.quote(kanshi_cfg) + " > ~/.config/kanshi/config")
+        user_probe(machine, "kanshictl reload", "displays")
         saved_single = display_layout(machine)
         waybar_before_hotplug = waybar_invocation(machine)
         user(machine, "swaymsg create_output")
-        machine.wait_until_succeeds(
-            machine.session_query(
-                "swaymsg -t get_outputs | jq -e '.[] | select(.name == \"HEADLESS-1\" and .active and .scale == 1.5 and .rect.x == 1920)'"
-            ),
-            timeout=30,
-        )
-        exercise_workspace_move(machine, primary)
+        def dual_layout():
+            output = display_layout(machine).get("HEADLESS-1")
+            return output is not None and output["scale"] == 1.5 and output["rect"]["x"] == 1920
+
+        checks.expect(observed(dual_layout), "displays", "dual layout")
+        if checks.expect({primary, "HEADLESS-1"} <= display_layout(machine).keys(), "workspaces", "dual outputs"):
+            exercise_workspace_move(machine, primary)
         user(machine, "swaymsg output HEADLESS-1 unplug")
-        assert_display_layout(machine, saved_single)
+        checks.expect(observed(lambda: display_layout(machine) == saved_single), "displays", "single layout")
         user(machine, "swaymsg workspace number 1 && systemctl --user stop 'workspace-test-*.service'")
         machine.wait_until_fails(process("kitty"), timeout=timedelta(seconds=30))
 
@@ -603,22 +713,14 @@ in
             timeout=30,
         )
         machine.succeed("test $(od -An -tx1 -N8 /run/user/1000/screenshot.png | tr -d ' \\n') = 89504e470d0a1a0a")
-        user(machine, "desktop-shot screen save; test -s ~/Pictures/$(ls -t ~/Pictures | head -n1)")
+        screenshots = "find ~/Pictures -maxdepth 1 -type f -name '*.png'"
+        before = set(user(machine, screenshots).splitlines())
+        user(machine, "desktop-shot screen save")
+        [saved] = set(user(machine, screenshots).splitlines()) - before
+        user(machine, f"${hostPkgs.imagemagick}/bin/magick png:{shlex.quote(saved)} null:")
 
-        machine.resume_idle()
-        click_eye(machine, "2d3436", "ecf0f1")
-        machine.sleep(14)
-        machine.fail(process("swaylock"))
-        machine.succeed(f"rm -f {lock_ready}")
-        machine.send_key("meta_l-semicolon", delay=key_delay)
-        unlock(machine, "sway-manual-lock", timeout=30)
-        machine.succeed(f"rm {lock_ready}")
-        click_eye(machine, "ecf0f1", "2d3436")
-        machine.move_pointer(960, 540, 1920, 1080)
-        machine.send_key("ctrl", delay=key_delay)
-        unlock(machine, "sway-idle-lock", timeout=25)
-        machine.inhibit_idle()
-        assert waybar_invocation(machine) == waybar_before_hotplug, "Waybar restarted during hotplug or locking"
+        exercise_locking(machine)
+        checks.expect(waybar_invocation(machine) == waybar_before_hotplug, "waybar", "hotplug or locking")
 
         power_workloads(machine)
         exercise_launchers(machine)
@@ -767,6 +869,7 @@ in
             receipt = json.loads(raw_result)
             if receipt.get("result") != "passed":
                 raise AssertionError("firefox failed: " + json.dumps(receipt.get("failure") or receipt, ensure_ascii=False))
+            checks.expect(receipt["outcome"]["screenshot"], "screenshot", "firefox.png")
 
         poll_script = (
             "${hostPkgs.python3}/bin/python3 -c "
@@ -870,8 +973,8 @@ in
         machine.wait_for_unit("persist.mount")
         machine.wait_for_unit("home-manager-desktop.service")
         machine.wait_for_unit("application-website.service")
+        checks.expect(present(machine, "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors"), "cursor")
         machine.succeed(
-            "test -d /run/current-system/sw/share/icons/breeze_cursors/cursors && "
             "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
@@ -886,27 +989,24 @@ in
         login(machine, screenshot="sddm-" + machine.name)
         machine.wait_until_succeeds(process("sway"), timeout=180)
         gui["wait_for_session"](machine, "sway", machine.session_command)
-        wait_for_user_units(
-            machine,
-            "graphical-session.target",
-            "desktop-health.timer",
-            "site-sway.target",
-            "waybar.service",
-            "kanshi.service",
-        )
+        wait_for_user_units(machine, "graphical-session.target", "site-sway.target")
+        machine.inhibit_idle()
+        for unit, feature in (("desktop-health.timer", "health"), ("waybar.service", "waybar"), ("kanshi.service", "displays")):
+            command = f"systemctl --user show {unit} -p ActiveState --value"
+            checks.expect(observed(lambda query=command: user(machine, query).strip() == "active", timeout=60), feature, unit)
         with tempfile.TemporaryDirectory() as directory:
             raw = Path(directory) / "resolution.ppm"
             machine.capture_ppm(raw)
             assert gui["ppm_dimensions"](raw) == (1920, 1080), "Sway tests require a 1920x1080 desktop"
 
         user(machine, "fcitx5-remote -c; mkdir -p ~/application-workspace/artifacts")
-        user(
+        user_probe(
             machine,
             "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 "
             "SetConfig sv fcitx://config/addon/classicui 'a{sv}' 2 Theme s catppuccin-mocha-pink DarkTheme s catppuccin-mocha-pink",
+            "theme",
         )
         user(machine, "busctl --user call org.fcitx.Fcitx5 /controller org.fcitx.Fcitx.Controller1 Save")
-        machine.inhibit_idle()
 
         for name, action in (
             ("sway-session", lambda: exercise_sway_session(machine)),

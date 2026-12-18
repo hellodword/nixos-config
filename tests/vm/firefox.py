@@ -174,7 +174,7 @@ def run_firefox():
                 observe=committed,
             )
             assert field.get_attribute("value") == "你好", repr(field.get_attribute("value"))
-            browser.save_screenshot(str(ARTIFACTS / "firefox.png"))
+            screenshot = browser.save_screenshot(str(ARTIFACTS / "firefox.png"))
             ui_input({"powerGuard": "Firefox"}, window="firefox|navigator")
         except Exception:
             with cleanup_step("Firefox diagnostics"):
@@ -183,7 +183,7 @@ def run_firefox():
         finally:
             with cleanup_step("closing Firefox"):
                 browser.quit()
-    return {"profile": str(profile), "page": "loaded and rendered", "input": "你好"}
+    return {"profile": str(profile), "page": "loaded and rendered", "input": "你好", "screenshot": screenshot}
 
 
 def main():

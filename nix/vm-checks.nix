@@ -24,6 +24,23 @@
       cursor = "Breeze cursor resources are missing";
       fonts = "Default GTK or KDE fonts differ";
     };
+    sway = {
+      inherit (boot-persist) cursor;
+      portal = "Desktop portal settings are unavailable";
+      associations = "Default PDF or HTML application differs";
+      health = "The desktop health timer is inactive";
+      rotation = "Wallpaper selection or rotation differs";
+      wallpaper = "The selected wallpaper is not displayed";
+      displays = "Kanshi output layout or hotplug recovery differs";
+      workspaces = "Workspace movement or switching differs";
+      waybar = "Waybar is inactive or restarted";
+      highlight = "Waybar workspace highlighting or button placement differs";
+      indicator = "Waybar idle inhibitor appearance differs";
+      launcher = "Rofi command paste or launch failed";
+      logout = "Logout reached confirmation with Firefox still running";
+      theme = "The Fcitx candidate theme could not be selected";
+      screenshot = "An input screenshot could not be saved";
+    };
   },
 }:
 let
