@@ -339,21 +339,41 @@ rec {
         }
       );
     in
-    pkgs.runCommand "sandbox-contracts"
+    import ../tests/upgrade.nix
       {
-        inherit contract;
-        passthru.liveContract = pkgs.writeText "sandbox-live.json" (builtins.toJSON live);
-        nativeBuildInputs = [
-          pkgs.python3
-          pkgs.gitMinimal
-          pkgs.util-linux
-          home.programs.bash.package
-        ];
+        inherit pkgs;
+        job = "sandbox";
+        warnings = {
+          adb = "ADB client service control or device listing differs";
+          qr = "QR wrapper output format differs";
+          pager = "bat terminal or pager presentation differs";
+          marks = "Kitty or VTE shell markers or directory tracking differ";
+          prompt = "Bash prompt status or elapsed time differs";
+          git = "Bash prompt Git, backup or session indicator differs";
+        };
       }
-      ''
-        python3 ${../tests/integration/bwrap_sandbox.py} "$contract"
-        touch "$out"
-      '';
+      (
+        mode:
+        pkgs.runCommand "sandbox-contracts"
+          {
+            inherit contract;
+            passthru.liveContract = pkgs.writeText "sandbox-live.json" (builtins.toJSON live);
+            nativeBuildInputs = [
+              pkgs.python3
+              pkgs.gitMinimal
+              pkgs.util-linux
+              home.programs.bash.package
+            ];
+          }
+          ''
+            mkdir -p tests/integration
+            ${mode.setup}
+            cp ${../tests/integration/bwrap_sandbox.py} tests/integration/bwrap_sandbox.py
+            python3 -m tests.integration.bwrap_sandbox "$contract"
+            ${mode.finish [ "sandbox" ]}
+            touch "$out"
+          ''
+      );
   inherit (import ./vps-checks.nix { inherit inputs; }) vps;
   backup =
     mixedPythonCheck

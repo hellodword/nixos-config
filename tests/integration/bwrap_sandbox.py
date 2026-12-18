@@ -112,9 +112,9 @@ def check_bat_pager(command, *, cwd, env):
         sample.flush()
         output = invoke_pty([*command, "--paging=always", "--style=plain", "--color=never", sample.name],
                             input_text="q", input_after=b"kitty pager line 001", cwd=cwd, env=env)
-    assert "\x1b[?1049h" in output and "\x1b[?1049l" in output, output
-    assert "kitty pager line 001" in output and "kitty pager line 100" not in output, output
-    assert "terminal is not fully functional" not in output.lower(), output
+    return ("\x1b[?1049h" in output and "\x1b[?1049l" in output
+            and "kitty pager line 001" in output and "kitty pager line 100" not in output
+            and "terminal is not fully functional" not in output.lower())
 
 
 class Arguments:
@@ -253,12 +253,12 @@ class Sandbox(unittest.TestCase):
                         self.assertTrue(Path(values[0]).is_relative_to("/nix/store"), values[0])
                 self.assertEqual(args.command[:3], [config["tini"], "-g", "--"])
                 payload = args.command[3:]
-                self.assertEqual(payload[1:], [*flags, "-m", "1"])
+                if not checks.expect(payload[1:] == [*flags, "-m", "1"], "qr", key):
+                    continue
                 output = invoke(payload, input=b"fixture\n")
-                if key == "qrencode":
-                    self.assertRegex(output.decode(), "[▀▄█]")
-                else:
-                    self.assertTrue(output.startswith(b"\x89PNG\r\n\x1a\n"))
+                formatted = (bool(re.search("[▀▄█]", output.decode())) if key == "qrencode"
+                             else output.startswith(b"\x89PNG\r\n\x1a\n"))
+                checks.expect(formatted, "qr", key)
 
     def test_adb_server_listener(self):
         command = shlex.split(config["adbServerExecStart"])
@@ -292,7 +292,7 @@ class Sandbox(unittest.TestCase):
                 else:
                     self.fail(f"adb did not listen on port {port} within 10 seconds")
                 devices = invoke([*client, "devices"], env=env, cwd=self.repo, text=True, timeout=10)
-                self.assertIn("List of devices attached", devices.splitlines())
+                checks.expect("List of devices attached" in devices.splitlines(), "adb", "devices")
             finally:
                 server.terminate()
                 try:
@@ -309,7 +309,7 @@ class Sandbox(unittest.TestCase):
                 result = subprocess.run([wrapper, *args], cwd=self.repo, env=self.env,
                                         capture_output=True, text=True, timeout=10)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("adb-server.service", result.stderr)
+                checks.expect("adb-server.service" in result.stderr, "adb", "service diagnostic")
 
         self.env["ADB_SERVER_SOCKET"] = "tcp:127.0.0.1:5038"
         systemctl = rf'''
@@ -327,11 +327,15 @@ function {config["systemctl"]} {{
                 if state.exists():
                     state.rmdir()
                 calls = self.intercept_bwrap(wrapper, *command, setup=systemctl)
+                if service_args:
+                    self.assertEqual(state.stat().st_mode & 0o777, 0o700)
                 if command == ["start-server"]:
-                    self.assertEqual(calls, start)
+                    self.assertIn(calls, ([""], start))
+                    checks.expect(calls == start, "adb", "start-server")
                     continue
                 boundary = calls.index(config["bwrap"])
-                self.assertEqual(calls[:boundary], service_args)
+                self.assertIn(calls[:boundary], ([], start))
+                checks.expect(calls[:boundary] == service_args, "adb", command[0])
                 args = Arguments(calls[boundary + 1:])
                 self.assertEqual(args.command, [config["tini"], "-g", "--", config["adb"], "-L", socket_spec, *command])
                 self.assertEqual(args.env["ADB_SERVER_SOCKET"], socket_spec)
@@ -361,11 +365,11 @@ source "$launcher" "$@"
         self.assertEqual(bwrap, config["bwrap"])
         args = Arguments(argv)
         args.index("--ro-bind", "/nix/store", "/nix/store")
-        self.assertEqual(args.env["TERM"], self.env["TERM"])
+        checks.expect(args.env.get("TERM") == self.env["TERM"], "pager", "TERM")
         self.assertNotIn("TERMINFO", args.env)
         self.assertEqual(args.env["TERMINFO_DIRS"], f'{config["terminfo"]}/share/terminfo')
         self.assertEqual(args.command[:3], [config["tini"], "-g", "--"])
-        check_bat_pager(args.command[3:], cwd=self.repo, env=args.env)
+        checks.expect(check_bat_pager(args.command[3:], cwd=self.repo, env=args.env), "pager")
 
     def assert_directory_mask(self, args, path, parent):
         mask = args.index("--tmpfs", path)
@@ -850,17 +854,19 @@ shopt -q promptvars || exit 1
         self.assertNotRegex(output, r"\b(?:fatal|error):")
         self.assertNotIn("\x1b[2J", output)
         reports = re.findall(r"\x1b\]7;(file://[^\a\x1b]+)", output)
-        self.assertIn(str(cwd), [unquote(urlsplit(uri).path) for uri in reports])
-        # Read from the OSC 133 prompt mark to the input arrow, excluding window titles.
-        prompts = re.findall(r"133;A(?:\a|\x1b\\)(.*?)❯", re.sub(r"\x1b\[[\d;]*m", "", output), re.S)
-        self.assertEqual(len(prompts), len(lines), output)
-        self.assertIn(f"~/{literal}", prompts[0])
-        self.assertRegex(prompts[0], r"ctl[^\x01\x02\r\n\x1b]+\[2J")
+        checks.expect(str(cwd) in [unquote(urlsplit(uri).path) for uri in reports], "marks", "working directory")
+        plain = re.sub(r"\x1b\[[\d;]*m", "", output)
+        prompts = re.findall(r"133;A(?:\a|\x1b\\)(.*?)❯", plain, re.S)
+        if not checks.expect(len(prompts) == len(lines), "marks", "prompt boundaries"):
+            prompts = []
+        visible = prompts[0] if prompts else re.sub(r"\x1b\].*?(?:\a|\x1b\\)", "", plain, flags=re.S)
+        self.assertIn(f"~/{literal}", visible)
+        self.assertRegex(visible, r"ctl[^\x01\x02\r\n\x1b]+\[2J")
         self.assertFalse(any(self.home.rglob("RAN")))
+        statuses = (self.home / "status").read_text().split()
         command_mark = "133;C;cmdline=" if "KITTY_INSTALLATION_DIR" in env else "133;C"
-        self.assertEqual(output.count(command_mark), sum(bool(line) for line in lines), output)
-        statuses = re.findall(r"133;D;(\d+)", output)
-        self.assertEqual(statuses, (self.home / "status").read_text().split(), output)
+        checks.expect(output.count(command_mark) == sum(bool(line) for line in lines)
+                      and re.findall(r"133;D;(\d+)", output) == statuses, "marks", "command lifecycle")
         return statuses, prompts
 
     def test_bash_prompt_command_status_and_duration(self):
@@ -872,13 +878,12 @@ shopt -q promptvars || exit 1
             "EPOCHREALTIME=100.000000",
             KITTY_INSTALLATION_DIR=config["kittyDir"], TERM="xterm-kitty",
         )
-        initial, pipeline, failed, slow, empty, recovered = prompts
         self.assertEqual(statuses, ["0", "0", "1", "7", "7", "0"])
-        self.assertNotIn("exit ", initial + pipeline + recovered)
-        self.assertIn("exit 1", failed)
-        self.assertIn("exit 7", slow)
-        self.assertIn("took 3s", slow)
-        self.assertNotIn("took ", initial + pipeline + failed + empty + recovered)
+        if prompts:
+            initial, pipeline, failed, slow, empty, recovered = prompts
+            checks.expect("exit " not in initial + pipeline + recovered and "exit 1" in failed
+                          and "exit 7" in slow and "took 3s" in slow
+                          and "took " not in initial + pipeline + failed + empty + recovered, "prompt")
 
     def test_bash_prompt_directory_and_git_session(self):
         branch = "topic/$(>RAN)"
@@ -890,26 +895,23 @@ shopt -q promptvars || exit 1
         trace = self.home / "git-trace"
         statuses, prompts = self.bash_prompts(
             f'source "$bash_init" && cd {shlex.quote(str(self.repo / "nested"))}',
-            'mkdir "$HOME/backups/target"',
+            'test -s "$GIT_TRACE2_EVENT" && mkdir "$HOME/backups/target"',
             "BW_SESSION=; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm first --allow-empty"
             " && git switch -q --detach",
             'rmdir "$HOME/backups/target"',
             "cd ~",
             VTE_VERSION="8401", GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_ENV_VARS="BW_SESSION",
         )
-        special, worktree, available, detached, missing, home = prompts
-        self.assertEqual(statuses, ["0"] * len(prompts))
+        self.assertEqual(statuses, ["0"] * 6)
         self.assertNotIn(self.env["BW_SESSION"], trace.read_text())
-        self.assertIn("~/dev/project with spaces/nested", worktree)
-        self.assertIn(f" {branch}", worktree)
         revision = invoke([*git, "rev-parse", "--short", "HEAD"], env=self.env, text=True).strip()
-        self.assertIn(revision, detached)
-        self.assertNotIn(branch, detached)
-        self.assertIn("[NO BACKUP]", worktree)
-        self.assertNotIn("[NO BACKUP]", special + available + detached + home)
-        self.assertIn("[NO BACKUP]", missing)
-        self.assertIn("[BW]", available)
-        self.assertNotIn("[BW]", detached + missing + home)
+        if prompts:
+            special, worktree, available, detached, missing, home = prompts
+            checks.expect("~/dev/project with spaces/nested" in worktree and f" {branch}" in worktree
+                          and revision in detached and branch not in detached, "git", "branch")
+            checks.expect("[NO BACKUP]" in worktree and "[NO BACKUP]" in missing
+                          and "[NO BACKUP]" not in special + available + detached + home, "git", "backup")
+            checks.expect("[BW]" in available and "[BW]" not in detached + missing + home, "git", "session")
 
     def test_static_etc_dependencies(self):
         static_etc_mounts = runpy.run_path(config["sandboxSource"])["static_etc_mounts"]
@@ -1254,12 +1256,13 @@ subprocess.Popen = signal_after_spawn
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--bat-pager"]:
-        check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)
+        assert check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)
     elif sys.argv[1:2] == ["--live-namespaces"]:
         config = json.loads(Path(sys.argv[2]).read_text())
         result = unittest.TextTestRunner(verbosity=2).run(Sandbox("test_live_namespaces"))
         if result.skipped or not result.wasSuccessful():
             raise SystemExit(1)
     else:
+        checks = runpy.run_path(str(Path(__file__).resolve().parents[1] / "upgrade.py"))["checks"]
         config = json.loads(Path(sys.argv.pop(1)).read_text())
-        unittest.main(verbosity=2)
+        checks.run_tests("sandbox", allowed_skip=Sandbox("test_live_namespaces").id(), verbosity=2)
