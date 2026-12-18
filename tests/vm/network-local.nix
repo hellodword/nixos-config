@@ -206,7 +206,8 @@ in
                 f'observed=$(curl -4 --noproxy "*" --max-time 6 -sSf http://{name}:18080/container) && test "$observed" = {source}'
             )
             for command in ("docker exec ordinary", compose_exec)
-            for name, source in (("web.direct.test", "192.168.1.10"), ("web.proxy.test", "192.168.1.20"))
+            for name, source in (("web.direct.test", "192.168.1.10"), ("web.proxy.test", "192.168.1.20"),
+                                 ("198.51.100.30", "192.168.1.20"))
         ]
         if ipv6:
             checks.append(
@@ -307,7 +308,9 @@ in
 
             target.succeed("ip route replace ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
             try:
-                target.fail("curl --max-time 2 -fsS ${caches.hostStore.uri}/nix-cache-info")
+                harness.blocked_ingress(target, "192.168.1.30", "${caches.hostStore.listenAddress}",
+                                        ${toString caches.hostStore.port}, path="/nix-cache-info")
+                harness.audit_ingress()
             finally:
                 target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
             client.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
@@ -319,8 +322,8 @@ in
             target.succeed("curl --noproxy '*' --max-time 6 -fsS http://192.168.1.10:18084 | grep -Fx 'container service'")
             target.succeed("curl --interface 192.0.2.30 --noproxy '*' --max-time 6 -fsS http://192.168.1.10:18085 | grep -Fx 'container service'")
             for port in (18080, 18084):
-                target.fail(f"curl --interface 192.0.2.30 --noproxy '*' --max-time 2 -fsS http://192.168.1.10:{port}/public")
-            target.fail("curl --interface 192.0.2.30 --proxy socks5h://192.168.1.10:10800 --max-time 2 -fsS http://web.proxy.test:18080/public")
+                harness.blocked_ingress(target, "192.0.2.30", "192.168.1.10", port)
+            harness.blocked_ingress(target, "192.0.2.30", "192.168.1.10", 10800, proxy=True)
 
             # Lightweight TCP/UDP firewall & verified broadcast delivery on KDE Connect's 1714-1764 range.
             target.succeed("curl --noproxy '*' --max-time 6 -fsS http://192.168.1.10:1716/kdeconnect | grep -Fx 192.168.1.30")
@@ -355,8 +358,9 @@ in
                 timeout=15,
             )
             for wan_node, wan_ip in ((target, "192.0.2.30"), (upstream, "203.0.113.20")):
-                wan_node.fail(f"curl --interface {wan_ip} --noproxy '*' --max-time 2 -fsS http://192.168.1.10:1716/public")
-                wan_node.fail(udp_probe_cmd("192.168.1.10", 1716, wan_ip, payload="kdeconnect-public", source_ip=wan_ip))
+                harness.blocked_ingress(wan_node, wan_ip, "192.168.1.10", 1716)
+                harness.blocked_ingress(wan_node, wan_ip, "192.168.1.10", 1716, udp=True)
+            harness.audit_ingress()
 
         def assert_bark_delivered(message):
             notification_events = [
@@ -376,7 +380,9 @@ in
             harness.ipv4_only_node_healthy(client)
             if harness.containers_active:
                 container_web(ipv6=False)
-                client.fail(compose_exec + " curl -6 --noproxy '*' --max-time 4 -fsS 'http://[2001:db8:2::30]:18080/container'")
+                client.succeed(compose_exec + " sh -c " + shlex.quote(
+                    harness.blocked_http("compose", "[2001:db8:2::30]", timeout=4)
+                ))
             harness.traffic_checkpoint("ipv4")
 
         harness.start_infrastructure()
@@ -628,7 +634,7 @@ in
             dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
 
             harness.user("dig blocked.test | grep NXDOMAIN")
-            harness.http("blocked.test", True)
+            harness.user(harness.blocked_http("desktop", "blocked.test", errors=(6,)))
             for hostname, sources in (
                 ("web.direct.test", {"192.168.1.10", "2001:db8:10::10"}),
                 ("web.proxy.test", {"192.168.1.20", "2001:db8:10::20"}),
@@ -727,7 +733,11 @@ in
             "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
             "network-dns-log --name after-rotation.direct.test | grep 192.0.2.30"
         )
-        upstream.fail("nc -z -w2 192.168.1.10 5300")
+        harness.user("dig +tcp @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
+        upstream.succeed("python3 -c " + shlex.quote(
+            "import errno, socket; s=socket.socket(); s.settimeout(2); "
+            "result=s.connect_ex(('192.168.1.10',5300)); assert result == errno.ECONNREFUSED, result"
+        ))
 
         # Single unbound UDP socket policy switch, ICMP lockdown, and nftables reload.
         code = "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(4); "
@@ -748,12 +758,18 @@ in
                     ("AF_INET", "192.168.1.10", "192.0.2.30"),
                     ("AF_INET6", "2001:db8:10::10", "2001:db8:1::30"),
                 ):
-                    code = f"import socket; s=socket.socket(socket.{family}, socket.SOCK_DGRAM); s.settimeout(3); "
-                    code += f"s.bind(({source!r},19081)); s.sendto(b'excluded-port-reuse',({destination!r},18081)); "
-                    code += f"assert s.recv(100).decode()=={source!r}"
-                    command = "python3 -c " + shlex.quote(code)
+                    code = f"import errno, socket; s=socket.socket(socket.{family}, socket.SOCK_DGRAM); s.settimeout(3); "
+                    code += f"s.bind(({source!r},19081)); address=({destination!r},18081)\n"
+                    command = "python3 -c " + shlex.quote(
+                        code + f"s.sendto(b'excluded-port-reuse', address); assert s.recv(100).decode()=={source!r}"
+                    )
                     client.succeed("mullvad-exclude setpriv --reuid=desktop --regid=desktop --init-groups " + command)
-                    harness.user(command, True)
+                    harness.user("python3 -c " + shlex.quote(
+                        code + f"try: s.sendto(b'/blocked/port-reuse/{family}', address)\n"
+                        "except PermissionError as error: assert error.errno == errno.EPERM, error\n"
+                        "else: raise AssertionError('ordinary sender reused an excluded socket tuple')"
+                    ))
+                harness.sync_observations(10)
             client.succeed("systemctl --no-block start " + unit)
             client.succeed("systemctl --no-block restart site-network-connect sing-box")
             harness.healthy()
@@ -809,7 +825,7 @@ in
                     "su -s /bin/sh desktop -c "
                     + shlex.quote("curl --noproxy '*' --max-time 6 -sSf http://198.51.100.30:18080/daemon-loss")
                 )
-                assert status != 0 or observed == "192.168.1.20"
+                assert status in (7, 28) or (status == 0 and observed == "192.168.1.20"), (status, observed)
                 client.succeed("ip link delete wg0-mullvad || test ! -e /sys/class/net/wg0-mullvad")
                 harness.blocked()
             finally:
@@ -847,6 +863,7 @@ in
         )
         client.succeed("journalctl --namespace=network --sync; journalctl --sync")
 
+        harness.audit_ingress()
         for preserve_fakeip in (True, False):
             harness.set_ipv6("on")
             harness.healthy()

@@ -31,7 +31,7 @@ def udp_probe_cmd(
         "s.settimeout(2.0); "
         + bcast_stmt
         + bind_stmt
-        + f"s.sendto({payload.encode()!r}, ({host!r}, {port})); "
+        + f"assert s.sendto({payload.encode()!r}, ({host!r}, {port})) == {len(payload.encode())}; "
         + "data = s.recv(256).decode().strip(); "
         + f"assert data == {expected!r}, (data, {expected!r})"
     )
@@ -82,7 +82,9 @@ def format_provider_text(provider):
 def continuous_records(observations):
     for row in observations:
         data = row["data"]
-        assert not data.startswith("GET /blocked/"), ("blocked HTTP request delivered", row)
+        assert not data.startswith(("GET /blocked/", "/blocked/")), ("blocked probe delivered", row)
+        if data.startswith("GET /daemon-loss "):
+            assert row["peer"] == "192.168.1.20", ("unprotected request after daemon loss", row)
         if data.startswith("/continuous/"):
             window = row.get("window")
             assert isinstance(window, str) and window and window != "closed", ("delivery outside an open window", row)
@@ -278,6 +280,7 @@ class NetworkHarness:
         self.exit_continuous = False
         self.containers_active = False
         self.traffic_phases = []
+        self.ingress_probes = 0
         self.obs_offset = 0
         self.obs_by_phase: dict[str, Counter[tuple[str, str, str, str]]] = {}
         self.obs_sync_file = Path(target.shared_dir) / "obs-sync.jsonl"
@@ -381,8 +384,48 @@ class NetworkHarness:
         runner = self.client.fail if fail else self.client.succeed
         return runner("su -s /bin/sh desktop -c " + shlex.quote(command))
 
-    def http(self, host, fail=False):
-        return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check", fail)
+    def http(self, host):
+        return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check")
+
+    def blocked_ingress(self, sender, source, host, port, *, udp=False, proxy=False, path="/public"):
+        # The source port identifies this attempt even after Docker rewrites the destination.
+        self.ingress_probes += 1
+        sport = 21000 + self.ingress_probes
+        protocol = "udp" if udp else "tcp"
+        match = f"ip saddr {source} {protocol} sport {sport}"
+        rules = ["add table ip ingress_probes"] if self.ingress_probes == 1 else []
+        for hook, priority in (("prerouting", -301), ("input", 300), ("forward", 300)):
+            if self.ingress_probes == 1:
+                rules.append(f"add chain ip ingress_probes {hook} {{ type filter hook {hook} priority {priority}; }}")
+            destination = f"ip daddr {host} {protocol} dport {port}" if hook == "prerouting" else ""
+            rules.append(f"add rule ip ingress_probes {hook} {match} {destination} counter")
+        self.client.succeed("nft -f - <<'NFT'\n" + "\n".join(rules) + "\nNFT")
+        if udp:
+            sender.succeed("python3 -c " + shlex.quote(
+                "import socket\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)\n"
+                f"s.bind(({source!r}, {sport}))\ns.settimeout(2)\n"
+                f"data = b'blocked'; assert s.sendto(data, ({host!r}, {port})) == len(data)\n"
+                "try: reply = s.recvfrom(256)\n"
+                "except TimeoutError: pass\n"
+                "else: raise AssertionError(reply)"
+            ))
+        else:
+            request = (f"--noproxy '' --proxy socks5h://{host}:{port} http://web.proxy.test:18080/public" if proxy
+                       else f"--noproxy '*' http://{host}:{port}{path}")
+            sender.succeed(
+                f"rc=0; opened=$(curl --interface {source} --local-port {sport} --max-time 2 "
+                f"-sS -o /dev/null -w '%{{num_connects}}' {request}) || rc=$?; "
+                'test "$rc" = 28 && test "$opened" = 0'
+            )
+
+    def audit_ingress(self):
+        # Keep all counters until reboot so a late delivery also fails the audit.
+        table = json.loads(self.client.succeed("nft -j list table ip ingress_probes"))
+        rules = [item["rule"] for item in table["nftables"] if "rule" in item]
+        assert len(rules) == self.ingress_probes * 3, table
+        for rule in rules:
+            packets = rule["expr"][-1]["counter"]["packets"]
+            assert (packets > 0) == (rule["chain"] == "prerouting"), rule
 
     def intercepted_dns(self, node, name, prefixes, *, dual=False):
         expected = fake_address(node, name)
@@ -607,7 +650,8 @@ class NetworkHarness:
         )
         fake_address(machine, "web.proxy.test")
         assert machine.succeed("dig +short web.proxy.test AAAA").strip() == ""
-        machine.fail("curl -6 --noproxy '*' --max-time 4 -sSf 'http://[2001:db8:2::30]:18080/ipv4-mode'")
+        origin = "exit" if machine is self.peer else "host"
+        machine.succeed(self.blocked_http(origin, "[2001:db8:2::30]", timeout=4))
 
     def healthy(self):
         paths = (
@@ -658,15 +702,18 @@ class NetworkHarness:
             self.container_healthy()
         self.traffic_checkpoint("healthy")
 
-    def blocked_http(self, origin, host, timeout=6):
+    def blocked_http(self, origin, host, timeout=6, *, errors=(7, 28)):
         scenario = "overlay" if self.peer is not None else "local"
         phase = self.traffic_phases[-1]["phase"]
-        url = f"http://{host}:18080/blocked/{scenario}/{phase}/{origin}/{self.http_targets.index(host)}"
-        # Interpret curl's connect and timeout errors inside the application
-        # environment, leaving su and container execution failures visible.
+        target = self.http_targets.index(host) if host in self.http_targets else host
+        url = f"http://{host}:18080/blocked/{scenario}/{phase}/{origin}/{target}"
+        # Interpret curl errors inside the application environment. A timeout
+        # after a partial HTTP response is not a block.
         return (
-            f"rc=0; curl --noproxy '*' --max-time {timeout} -sSf '{url}' || rc=$?; "
-            'test "$rc" = 7 || test "$rc" = 28'
+            f"rc=0; result=$(curl --noproxy '*' --max-time {timeout} -sSf -o /dev/null "
+            f"-w '%{{http_code}} %{{size_download}}' '{url}') || rc=$?; "
+            'test "$result" = "000 0" && ('
+            + " || ".join(f'test "$rc" = {code}' for code in errors) + ")"
         )
 
     def blocked(self, *, hold=False):

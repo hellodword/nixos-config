@@ -405,7 +405,10 @@ in
                 )
                 for prefix in ("", "network-exclude "):
                     harness.user(prefix + "python3 -c " + shlex.quote(connect))
-                    harness.user(prefix + "curl -6 --noproxy '*' --max-time 4 -fsS 'http://[2001:db8:2::30]:18080/user'", True)
+                    origin = "excluded" if prefix else "desktop"
+                    harness.user(prefix + "sh -c " + shlex.quote(
+                        harness.blocked_http(origin, "[2001:db8:2::30]", timeout=4)
+                    ))
                 upstream.succeed("systemd-run --unit=underlay-observer ${common.fixture} host --bind 100.110.23.2 2001:db8:20::20")
                 upstream.wait_for_open_port(18082, addr="2001:db8:20::20")
                 client.succeed("ip address add 100.110.23.1/24 dev eth2")
@@ -418,10 +421,11 @@ in
                             == "100.110.23.1"
                         )
                         harness.user(prefix + udp_probe_cmd("100.110.23.2", 18081, "100.110.23.1"))
-                    upstream.fail(
-                        "curl --noproxy '*' --max-time 2 -fsS http://100.110.23.1:18080/cgnat",
-                        udp_probe_cmd("100.110.23.1", 18081, "100.110.23.2"),
-                    )
+                    upstream.succeed("curl --noproxy '*' --max-time 5 -fsS http://192.168.1.10:18080/cgnat | grep -Fx 192.168.1.20")
+                    upstream.succeed(udp_probe_cmd("192.168.1.10", 18081, "192.168.1.20"))
+                    harness.blocked_ingress(upstream, "100.110.23.2", "100.110.23.1", 18080, path="/cgnat")
+                    harness.blocked_ingress(upstream, "100.110.23.2", "100.110.23.1", 18081, udp=True)
+                    harness.audit_ingress()
                     client.fail("ip -4 route get 100.110.24.2")
                 finally:
                     client.succeed("ip address del 100.110.23.1/24 dev eth2")
@@ -467,10 +471,11 @@ in
         upstream.succeed("systemctl stop proxy")
         try:
             tailnet()
-            harness.http("198.51.100.30", True)
+            harness.user(harness.blocked_http("desktop", "198.51.100.30", errors=(28, 52)))
             assert harness.http("192.0.2.30") == "192.168.1.10"
-            peer.fail("curl --noproxy '*' --max-time 6 -sSf http://198.51.100.30:18080/exit-proxy-loss")
+            peer.succeed(harness.blocked_http("exit", "198.51.100.30", errors=(28, 52)))
             assert peer.succeed("curl --noproxy '*' --max-time 6 -sSf http://192.0.2.30:18080/exit-direct").strip() == "192.168.1.10"
+            harness.sync_observations(10)
         finally:
             upstream.succeed("systemctl start proxy")
         harness.healthy()
@@ -598,6 +603,7 @@ in
         harness.healthy()
 
         with subtest("Cold reboot without provider.json resets ipv6 to underlay while preserving Tailnet rescue and Lockdown"):
+            harness.audit_ingress()
             harness.traffic_checkpoint("power-transition")
             runtime["release_guest"](client)
             harness.boot_client()
