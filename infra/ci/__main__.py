@@ -178,6 +178,7 @@ def build_parser():
     cache_parser.add_argument(
         "operation",
         choices=[
+            "probe-target",
             "configure-client",
             "start",
             "serve",

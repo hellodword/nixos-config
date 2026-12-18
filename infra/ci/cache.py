@@ -2,6 +2,7 @@
 """Classify store paths via local Ed25519 signature provenance and publish signed OCI caches."""
 
 import base64
+import errno
 import fcntl
 from functools import cache
 import json
@@ -9,6 +10,7 @@ import netrc
 import os
 from pathlib import Path
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -20,7 +22,7 @@ import urllib.request
 import uuid
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 
 try:
     from .build import valid_paths
@@ -254,10 +256,68 @@ def path_info(paths):
     )
 
 
+def probe_identity(manifest):
+    cfg = manifest["cache"]
+    return [manifest["upgrade"]["head"], cfg["registry"], cfg["repository"], cfg["targetUri"], cfg["publicKey"]]
+
+
+def probe_target(state):
+    """Probe the direct upload endpoint once per upgrade runner, before initialization."""
+    manifest = load_manifest(state)
+    cfg = manifest["cache"]
+    marker = state / "cache/unreachable.json"
+    marker.unlink(missing_ok=True)
+    if (
+        "upgrade" not in manifest or cfg["mode"] != "incremental"
+        or urllib.request.getproxies().keys() & {"http", "https", "all"}
+    ):
+        return
+    registry = cfg["registry"]
+    endpoint = urllib.parse.urlsplit("//" + registry)
+    target = cfg["targetUri"]
+    if (
+        target not in cfg["readSubstituters"]
+        or target != f"http://127.0.0.2:37515/{registry}/{cfg['repository']}"
+        or not endpoint.hostname or endpoint.port == 0 or endpoint.username is not None
+        or endpoint.path or endpoint.query or endpoint.fragment
+    ):
+        return
+    try:
+        with socket.create_connection((endpoint.hostname, endpoint.port or 443), timeout=5, all_errors=True):
+            return
+    except ExceptionGroup as failures:
+        if not all(
+            isinstance(e, OSError) and e.errno in {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH}
+            for e in failures.exceptions
+        ):
+            raise
+    atomic_json(marker, probe_identity(manifest))
+
+
+def target_unreachable(state, manifest):
+    marker = state / "cache/unreachable.json"
+    if "upgrade" not in manifest or not marker.exists():
+        return False
+    if json.loads(marker.read_text()) != probe_identity(manifest):
+        raise RuntimeError("Registry probe does not match the upgrade candidate")
+    return True
+
+
 class Publisher:
     def __init__(self, state, configuration):
         self.state = Path(state)
         self.configuration = configuration
+        manifest = load_manifest(self.state)
+        self.upgrade = manifest.get("upgrade")
+        self.dry_run = target_unreachable(self.state, manifest)
+        if self.dry_run:
+            cfg = manifest["cache"]
+            if (
+                configuration["registry"] != cfg["registry"] or configuration["repository"] != cfg["repository"]
+                or configuration["public_key"] != cfg["publicKey"] or configuration.get("no_ssl")
+                or not os.environ.get("ORANC_USERNAME") or not os.environ.get("ORANC_PASSWORD")
+            ):
+                raise RuntimeError("Missing or inconsistent registry publication settings")
         self.inventory = configuration["inventory"]
         self.outputs = set(self.inventory["outputs"])
         self.derivations = set(self.inventory["derivations"])
@@ -272,6 +332,10 @@ class Publisher:
             raise RuntimeError("ORANC_SIGNING_KEY does not match the declared cache public key")
         self.public_key = actual
         self.target_key_name = actual.split(":", 1)[0]
+        if self.dry_run:
+            key = base64.b64decode(self.signing_key.split(":", 1)[1], validate=True)
+            if Ed25519PrivateKey.from_private_bytes(key[:32]).public_key().public_bytes_raw() != key[32:]:
+                raise RuntimeError("Invalid cache signing key")
 
         trusted_list = list(configuration.get("trusted_public_keys") or [])
         if self.public_key not in trusted_list:
@@ -281,7 +345,8 @@ class Publisher:
         self.seen = set()
         self.pending = {}
         self.published = set()
-        self.phase = "background"
+        self.background_phase = f"publish-{configuration.get('group') or 'dependencies'}" if self.dry_run else "background"
+        self.phase = self.background_phase
         self.retry_failures = 0
         self.next_background_upload = 0.0
 
@@ -323,6 +388,8 @@ class Publisher:
             sig_state, signer_name = classify_path_info_signature(
                 store_path, info, self.trusted_keys
             )
+            if self.dry_run and sig_state == "MALFORMED":
+                raise RuntimeError(f"Invalid store path metadata: {store_path}")
             if sig_state == "VALID":
                 if signer_name == self.target_key_name:
                     target_hits.add(store_path)
@@ -392,6 +459,8 @@ class Publisher:
         ]
         if settings.get("no_ssl"):
             command.append("--no-ssl")
+        if self.dry_run:
+            command.append("--dry-run")
         ordered = [
             path
             for path, _info in sorted(
@@ -413,6 +482,8 @@ class Publisher:
             parallel = max(1, min(UPLOAD_PARALLEL, len(batch)))
             nar_bytes = sum(self.pending[p]["narSize"] for p in batch)
             started = time.monotonic()
+            if self.dry_run:
+                subprocess.run(["nix-store", "--verify-path", *batch], check=True, timeout=timeout)
             try:
                 result = subprocess.run(
                     [*command, "--parallel", str(parallel)],
@@ -434,7 +505,7 @@ class Publisher:
                         "timedOut": True,
                     },
                 )
-                if drain:
+                if drain or self.upgrade:
                     raise TimeoutError(
                         f"oranc push timed out after {timeout}s ({len(batch)} paths)"
                     ) from error
@@ -452,10 +523,11 @@ class Publisher:
                     "narBytes": nar_bytes,
                     "seconds": time.monotonic() - started,
                     "returncode": result.returncode,
+                    **({"dryRun": True, "candidate": self.upgrade["head"]} if self.dry_run else {}),
                 },
             )
             if result.returncode != 0:
-                if drain:
+                if drain or self.upgrade:
                     result.check_returncode()
                 self.retry_failures += 1
                 self.next_background_upload = time.monotonic() + min(
@@ -464,10 +536,11 @@ class Publisher:
                 return
             self.retry_failures = 0
             self.next_background_upload = 0.0
-            self.published.update(batch)
             for path in batch:
                 del self.pending[path]
-            atomic_json(self.state / "published-paths.json", sorted(self.published))
+            if not self.dry_run:
+                self.published.update(batch)
+                atomic_json(self.state / "published-paths.json", sorted(self.published))
 
 
 def enqueue(state):
@@ -521,6 +594,7 @@ def start_publisher(
     trusted_public_keys,
     oranc="oranc",
     no_ssl=False,
+    group_name=None,
 ):
     state = Path(state).resolve()
     directory = state / "cache"
@@ -537,6 +611,7 @@ def start_publisher(
             "trusted_public_keys": list(trusted_public_keys),
             "oranc": oranc,
             "no_ssl": no_ssl,
+            "group": group_name,
         },
     )
     hook = directory / "post-build-hook"
@@ -593,19 +668,24 @@ def serve(state):
                 if requests:
                     active_request = requests[0]
                     request = json.loads(active_request.read_text())
+                    if publisher.dry_run and request["phase"] != publisher.background_phase:
+                        raise RuntimeError("Cache checkpoint does not match the publication phase")
                     publisher.phase = request["phase"]
                     publisher.retry_failures = 0
                     publisher.next_background_upload = 0.0
                     publisher.collect_queue()
                     publisher.reconcile()
                     publisher.upload(drain=True)
-                    atomic_json(directory / "responses" / active_request.name, {"result": "success"})
+                    reply = {"result": "success"}
+                    if publisher.dry_run and request["finish"]:
+                        reply["dryRunCandidate"] = publisher.upgrade["head"]
+                    atomic_json(directory / "responses" / active_request.name, reply)
                     active_request.unlink()
                     active_request = None
                     if request["finish"]:
                         atomic_json(directory / "status.json", {"result": "success"})
                         return
-                    publisher.phase = "background"
+                    publisher.phase = publisher.background_phase
                     next_poll = time.monotonic() + 1.0
                 else:
                     now = time.monotonic()
@@ -639,6 +719,7 @@ def checkpoint(state, phase, *, finish=False):
     request_id = uuid.uuid4().hex + ".json"
     started = time.monotonic()
     returncode = 1
+    details = {}
     try:
         atomic_json(directory / "requests" / request_id, {"phase": phase, "finish": finish})
         response = directory / "responses" / request_id
@@ -655,6 +736,8 @@ def checkpoint(state, phase, *, finish=False):
         reply = json.loads(response.read_text())
         if reply["result"] == "failure":
             raise RuntimeError(f"Cache publisher failed: {reply['error']}; see publisher.log")
+        if "dryRunCandidate" in reply:
+            details["dryRunCandidate"] = reply["dryRunCandidate"]
         returncode = 0
         if finish:
             (directory / "post-build-hook").unlink(missing_ok=True)
@@ -664,6 +747,7 @@ def checkpoint(state, phase, *, finish=False):
             {
                 "kind": "cache-checkpoint",
                 "phase": phase,
+                **details,
                 "seconds": time.monotonic() - started,
                 "returncode": returncode,
             },
@@ -728,6 +812,7 @@ def configure_client(state, *, publish=False):
     subs = list(cache_cfg.get("readSubstituters") or [])
     keys = list(cache_cfg.get("trustedPublicKeys") or [])
     target_uri = (cache_cfg.get("targetUri") or "").rstrip("/")
+    offline = publish and target_unreachable(state, manifest)
     parsed_netrc = netrc.netrc(str(netrc_path)) if netrc_path.exists() else None
 
     active_subs = []
@@ -754,6 +839,10 @@ def configure_client(state, *, publish=False):
                     auth_header = {"Authorization": f"Basic {encoded}"}
 
         req = urllib.request.Request(cleaned + "/nix-cache-info", headers=auth_header)
+        if offline and cleaned == target_uri:
+            if not auth_header:
+                raise RuntimeError("Missing credentials for the target cache")
+            continue
         try:
             with urllib.request.urlopen(req, timeout=30) as response:
                 body = response.read().decode()
@@ -806,7 +895,9 @@ def run_cache_command(
     if state is None:
         raise ValueError(f"cache {operation} requires state")
     state = Path(state).resolve()
-    if operation == "configure-client":
+    if operation == "probe-target":
+        probe_target(state)
+    elif operation == "configure-client":
         configure_client(state, publish=publish)
     elif operation == "start":
         manifest = load_manifest(state)
@@ -825,6 +916,7 @@ def run_cache_command(
             trusted_public_keys=cfg["trusted_public_keys"],
             oranc=cfg["oranc"],
             no_ssl=cfg["no_ssl"],
+            group_name=group_name,
         )
     elif operation == "serve":
         serve(state)

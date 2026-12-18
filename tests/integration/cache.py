@@ -345,10 +345,46 @@ def check_upgrade_cache(work, entry, secret, public):
         source = vm / "timings-suite.jsonl"
         (vm / "timings.jsonl").rename(source)
         report.merge_timings(coordinator, [source])
-        report.verify_results(coordinator)
-        assert "Fixture warning" in render(coordinator)
-
         output, = entry["outputs"]
+
+        # A bound socket with no listener refuses connections before any registry request.
+        with socket.socket() as endpoint, patch.object(cache.urllib.request, "getproxies", return_value={}):
+            endpoint.bind(("127.0.0.1", 0))
+            registry = f"127.0.0.1:{endpoint.getsockname()[1]}"
+            target = f"http://127.0.0.2:37515/{registry}/fixture/cache"
+            offline = manifest | {"cache": {
+                "mode": "incremental", "registry": registry, "repository": "fixture/cache",
+                "targetUri": target, "readSubstituters": [uri, target],
+                "publicKey": public, "trustedPublicKeys": [public],
+            }}
+            (coordinator / "manifest.json").write_text(json.dumps(offline))
+            (coordinator / "oranc.netrc").write_text("machine 127.0.0.2 login fixture password fixture\n")
+            cache.probe_target(coordinator)
+            assert cache.configure_client(coordinator, publish=True) == [uri]
+            with (
+                patch.dict(os.environ, {"ORANC_USERNAME": "fixture", "ORANC_PASSWORD": "fixture"}),
+                publishing(
+                    coordinator, {"outputs": [output], "derivations": [], "excluded": []},
+                    secret=secret, registry=registry, repository="fixture/cache",
+                    public_key=public, trusted_public_keys=[public],
+                ),
+            ):
+                checkpoint(coordinator, "publish-dependencies", finish=True)
+        assert not (coordinator / "published-paths.json").exists()
+        assert any(e.get("dryRun") and e["paths"] == 1 for e in read_records(coordinator / "timings.jsonl"))
+        report.verify_results(coordinator)
+        summary = render(coordinator)
+        assert "Fixture warning" in summary and "Registry unreachable" in summary
+        missing = read_records(coordinator / "timings.jsonl")
+        next(e for e in missing if e["kind"] == "target").pop("upgradeResult")
+        (coordinator / "timings.jsonl").write_text("".join(json.dumps(e) + "\n" for e in missing))
+        try:
+            report.verify_results(coordinator)
+        except ValueError as error:
+            assert entry["name"] in str(error)
+        else:
+            raise AssertionError("Accepted an upgrade warning without the required VM result")
+
         run(["nix", "copy", "--to", f"{uri}?secret-key={secret}&compression=none", output])
         run(["nix-store", "--delete", output])
         for name, source in [("restored", "cache restored"), ("local", "local reuse")]:

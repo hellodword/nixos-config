@@ -543,6 +543,10 @@ cmd_setup_cache() {
 
   if [[ -n "$signing_key" && "$cache_mode" != "none" ]]; then
     publish_flag=true
+    if jq -e '.upgrade != null' "$NIX_CI_STATE/manifest.json" >/dev/null; then
+      docker exec "$NIX_CI_CONTAINER" bash -euo pipefail -c \
+        '"$(cat /ci/tools)/bin/nix-ci" cache probe-target --state /ci'
+    fi
     ORANC_SIGNING_KEY="$signing_key" \
     SKIP_INITIALIZE="$skip_initialize" \
       bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i \
@@ -565,7 +569,11 @@ fi
 if [[ "$SKIP_INITIALIZE" != true ]]; then
   repository="$(jq -r '.cache.repository' /ci/manifest.json)"
   registry="$(jq -r '.cache.registry // "ghcr.io"' /ci/manifest.json)"
-  timeout 60 "$(cat /ci/oranc)" push --registry "$registry" --repository "$repository" --parallel 1 initialize --priority 41
+  flags=()
+  if [[ -f /ci/cache/unreachable.json ]] && jq -e '.upgrade != null' /ci/manifest.json >/dev/null; then
+    flags+=(--dry-run)
+  fi
+  timeout 60 "$(cat /ci/oranc)" push --registry "$registry" --repository "$repository" --parallel 1 "${flags[@]}" initialize --priority 41
 fi
 BASH
   fi

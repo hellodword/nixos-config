@@ -274,6 +274,7 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
 
     vm_groups = [group["name"] for group in manifest["groups"] if group["vm"]]
     cached = []
+    uncached = []
     if include_vms and vm_groups:
         plans = [event for event in events if event["kind"] == "vm-plan"]
         if len(plans) != 1 or plans[0]["candidate"] != upgrade["head"] or plans[0]["pass"] != "candidate":
@@ -304,6 +305,25 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
         raise RuntimeError("Unexpected upgrade group or orphaned attempt in candidate evidence")
 
     warnings = {}
+    pending_uploads = set()
+    for event in events:
+        if event["kind"] == "cache-error" or (
+            event["kind"] in {"cache-upload", "cache-checkpoint"} and event["returncode"] != 0
+        ):
+            raise RuntimeError("Cache publication failed")
+        if event["kind"] == "cache-upload" and event.get("dryRun"):
+            if event.get("candidate") != upgrade["head"]:
+                raise RuntimeError("Cache batch does not match the candidate")
+            pending_uploads.add(event["phase"])
+        if event["kind"] == "cache-checkpoint" and "dryRunCandidate" in event:
+            if event["dryRunCandidate"] != upgrade["head"] or event["phase"] not in {
+                "publish-dependencies", *(f"publish-{group}" for group in uncached),
+            }:
+                raise RuntimeError("Registry probe does not match the candidate")
+            pending_uploads.discard(event["phase"])
+            warnings[event["phase"]] = ["Registry unreachable. Signed cache publication skipped"]
+    if include_vms and pending_uploads:
+        raise RuntimeError(f"Missing cache publication checkpoint: {', '.join(sorted(pending_uploads))}")
     for attempt, items in expected.items():
         phase = items[0]["phase"]
         stage = "vm" if phase in vm_groups and phase not in cached else "build"
@@ -413,6 +433,11 @@ def check_vm_source(rows, name, filename, head):
             if group not in (None, phase) or event["returncode"] != 0:
                 raise RuntimeError(f"Invalid VM instantiation in {name}")
             group = phase
+        if (
+            (event.get("dryRun") or "dryRunCandidate" in event)
+            and (not group or event["phase"] != f"publish-{group}")
+        ):
+            raise RuntimeError(f"Invalid cache publication phase in {name}")
         if kind in ATTEMPT_EVENTS:
             if (
                 not group or event["phase"] != group or event.get("stage") != "vm"
@@ -526,12 +551,14 @@ def render(state):
             excluded_total = sum(e.get("excluded", 0) for e in publications)
             upstream_total = sum(e.get("upstreamHits", 0) for e in publications)
             target_total = sum(e.get("targetHits", 0) for e in publications)
-            successful = [e for e in uploads if e["returncode"] == 0]
+            successful = [e for e in uploads if e["returncode"] == 0 and not e.get("dryRun")]
             failed_any = (
                 any(e["returncode"] for e in checkpoints)
                 or any(e["kind"] == "cache-error" for e in selected)
             )
             status = "failed" if failed_any else ("complete" if checkpoints or uploads else "verified")
+            if not failed_any and (any(e.get("dryRun") for e in uploads) or any("dryRunCandidate" in e for e in checkpoints)):
+                status = "dry run"
             wait = sum(e["seconds"] for e in checkpoints) if checkpoints else None
             lines.append(
                 f"| {phase} | {candidates_total} | {excluded_total} | {upstream_total} | "
