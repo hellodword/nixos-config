@@ -107,6 +107,10 @@ def build_parser():
     )
     add_state_argument(eval_parser, state_required=False)
     add_project_arguments(eval_parser, include_scope=True)
+    eval_parser.add_argument(
+        "--upgrade", action="store_true",
+        help="Evaluate lib.ci.upgradeScopes for the prepared update candidate in --state",
+    )
 
     # 3b. instantiate
     inst_parser = subparsers.add_parser(
@@ -295,6 +299,7 @@ def main(argv=None):
             state=state,
             scope=args.scope,
             override_inputs=args.override_inputs,
+            upgrade=args.upgrade,
         )
         return 0
 

@@ -16,9 +16,9 @@ import time
 import urllib.parse
 
 try:
-    from .report import has_manifest, load_manifest, record, render, utc_now, verify_results
+    from .report import has_manifest, load_manifest, record, render, upgrade_declarations, utc_now, verify_results
 except ImportError:
-    from report import has_manifest, load_manifest, record, render, utc_now, verify_results
+    from report import has_manifest, load_manifest, record, render, upgrade_declarations, utc_now, verify_results
 
 SANITIZED_NIXPKGS_VARS = (
     "NIXPKGS_ALLOW_BROKEN",
@@ -394,7 +394,19 @@ def evaluate_jobs(command, expected, state, cwd=None, env=None):
     return results
 
 
-def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
+def scope_attribute(scope, upgrade):
+    return f"lib.ci.{'upgradeScopes' if upgrade else 'scopes'}.{scope}"
+
+
+def check_candidate(project_dir, head, overrides):
+    actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project_dir, text=True).strip()
+    if overrides or actual != head or subprocess.run(
+        ["git", "diff", "--quiet", "HEAD", "--"], cwd=project_dir,
+    ).returncode:
+        raise RuntimeError("Upgrade evaluation requires the clean candidate checkout without input overrides")
+
+
+def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, upgrade=False):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
     overrides = normalize_override_inputs(override_inputs)
@@ -406,6 +418,9 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
     started, start = utc_now(), time.monotonic()
     status = 1
     try:
+        if upgrade:
+            candidate = json.loads((state / "update/update.json").read_text())
+            check_candidate(project_dir, candidate["head"], overrides)
         with sanitized_nixpkgs_env() as eval_env:
             metadata = load_ci_metadata(
                 project_dir,
@@ -415,7 +430,11 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
             selected_scope = resolve_scope(metadata, scope)
             scope_meta = metadata["scopes"][selected_scope]
             system = scope_meta.get("system") or default_system()
-            scope_attr = f"lib.ci.scopes.{selected_scope}"
+            scope_attr = scope_attribute(selected_scope, upgrade)
+            if upgrade:
+                lane = metadata["update"]["lanes"][candidate["lane"]]
+                if lane["scope"] != selected_scope or candidate["scope"] != selected_scope:
+                    raise RuntimeError("Upgrade scope does not match the prepared candidate")
 
             job_names = set(
                 eval_flake_json(
@@ -439,6 +458,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
                     "2",
                     "--max-memory-size",
                     "5120",
+                    *(["--apply", "drv: { warnings = drv.upgradeWarnings or null; }"] if upgrade else []),
                     *nix_lock_and_override_flags(overrides, for_eval_jobs=True),
                     "--flake",
                     f"{flake_ref}#{scope_attr}.jobs",
@@ -554,6 +574,11 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
             "roots": roots,
             "cache": cache_config,
         }
+        if upgrade:
+            manifest_payload["upgrade"] = {
+                "head": candidate["head"], "lane": candidate["lane"],
+                "warnings": upgrade_declarations(resolved_groups, results.values()),
+            }
         temporary = destination.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(manifest_payload, indent=2) + "\n")
         temporary.replace(destination)
@@ -576,7 +601,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None):
         )
 
 
-def instantiate_job_pairs(*, project_dir, flake_ref, scope, pairs, overrides):
+def instantiate_job_pairs(*, project_dir, flake_ref, scope, pairs, overrides, upgrade=None):
     """Instantiate missing job derivations in /nix/store and verify content-addressed .drv parity."""
     try:
         from .build import valid_paths
@@ -587,11 +612,14 @@ def instantiate_job_pairs(*, project_dir, flake_ref, scope, pairs, overrides):
     if not deduped_pairs:
         return []
     target_drvs = [drv for _, drv in deduped_pairs]
-    existing = valid_paths(sorted(set(target_drvs)))
+    existing = set() if upgrade else valid_paths(sorted(set(target_drvs)))
     missing_pairs = [(name, drv) for name, drv in deduped_pairs if drv not in existing]
     if missing_pairs:
+        if upgrade:
+            check_candidate(project_dir, upgrade["head"], overrides)
+        scope_attr = scope_attribute(scope, upgrade)
         installables = [
-            f"{flake_ref}#lib.ci.scopes.{scope}.jobs.{name}"
+            f"{flake_ref}#{scope_attr}.jobs.{name}"
             for name, _ in missing_pairs
         ]
         command = [
@@ -654,6 +682,7 @@ def instantiate_targets(
     if not has_manifest(state):
         raise RuntimeError(f"CI manifest not found in {state}")
     manifest = load_manifest(state)
+    upgrade = manifest.get("upgrade")
 
     raw_project_dir = project_dir if project_dir is not None else manifest.get("projectDir")
     if not raw_project_dir:
@@ -677,7 +706,7 @@ def instantiate_targets(
             if set(expected_drvs) - valid_paths(expected_drvs):
                 private_items = eval_flake_json(
                     effective_project_dir,
-                    f"lib.ci.scopes.{scope}.cache.privateBuilds",
+                    f"{scope_attribute(scope, upgrade)}.cache.privateBuilds",
                     override_inputs=overrides,
                 )
                 actual_drvs = {item["drv"] for item in (private_items or []) if item.get("drv")}
@@ -701,13 +730,22 @@ def instantiate_targets(
             prep = entry.get("prepares")
             if prep and prep.get("name") and prep.get("drv"):
                 pairs.append((prep["name"], prep["drv"]))
-        return instantiate_job_pairs(
+        instantiated = instantiate_job_pairs(
             project_dir=effective_project_dir,
             flake_ref=flake_ref,
             scope=scope,
             pairs=pairs,
             overrides=overrides,
+            upgrade=upgrade,
         )
+        if upgrade:
+            for entry in group["entries"]:
+                outputs = subprocess.check_output(
+                    ["nix-store", "--query", "--outputs", entry["drv"]], text=True,
+                ).splitlines()
+                if sorted(outputs) != sorted(entry["outputs"]):
+                    raise RuntimeError(f"Candidate outputs differ from manifest for {entry['name']}")
+        return instantiated
 
     pairs = [
         (item["name"], item["drv"])
@@ -720,6 +758,7 @@ def instantiate_targets(
         scope=scope,
         pairs=pairs,
         overrides=overrides,
+        upgrade=upgrade,
     )
 
 

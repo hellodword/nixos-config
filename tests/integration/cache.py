@@ -311,6 +311,55 @@ def authenticated_recovery(
     netrc.unlink()
 
 
+def check_upgrade_cache(work, entry, secret, public):
+    """A VM verdict must survive both a runner handoff and a signed cache hit."""
+    candidate = {"head": "a" * 40, "lane": "fixture", "scope": "default"}
+    manifest = {
+        "scope": candidate["scope"],
+        "upgrade": {
+            "head": candidate["head"], "lane": candidate["lane"],
+            "warnings": {entry["name"]: ["Fixture warning"]},
+        },
+        "groups": [{"name": "suite", "vm": "nixos", "entries": [entry]}],
+    }
+
+    def runner(name):
+        state = work / name
+        (state / "update").mkdir(parents=True)
+        (state / "update/update.json").write_text(json.dumps(candidate))
+        (state / "manifest.json").write_text(json.dumps(manifest))
+        report.record(state, {
+            "attr": entry["name"], "drvPath": entry["drv"], "outputs": {"out": entry["outputs"][0]},
+            "extraValue": {"warnings": ["Fixture warning"]},
+        }, "evaluation.jsonl")
+        return state
+
+    uri = (work / "verdict-cache").as_uri()
+    config = f"substituters = {uri}\ntrusted-public-keys = {public}\nrequire-sigs = true\n"
+    with patch.dict(os.environ, {"NIX_CONFIG": config, "GITHUB_OUTPUT": ""}):
+        coordinator = runner("coordinator")
+        vm = runner("vm")
+        assert build.plan_vms(state=coordinator)["uncachedGroups"] == ["suite"]
+        assert report.run_phase(vm, "instantiate-suite", ["nix-store", "--query", "--outputs", entry["drv"]]) == 0
+        build.build_group(state=vm, group_name="suite")
+        source = vm / "timings-suite.jsonl"
+        (vm / "timings.jsonl").rename(source)
+        report.merge_timings(coordinator, [source])
+        report.verify_results(coordinator)
+        assert "Fixture warning" in render(coordinator)
+
+        output, = entry["outputs"]
+        run(["nix", "copy", "--to", f"{uri}?secret-key={secret}&compression=none", output])
+        run(["nix-store", "--delete", output])
+        for name, source in [("restored", "cache restored"), ("local", "local reuse")]:
+            state = runner(name)
+            assert build.plan_vms(state=state)["cachedGroups"] == ["suite"]
+            report.verify_results(state)
+            events = read_records(state / "timings.jsonl")
+            assert report.current_vm_results(manifest, events, "candidate")[0]["source"] == source
+            assert "Fixture warning" in render(state)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nixpkgs-input", choices=["nixpkgs", "nixpkgs-remote"], default="nixpkgs")
@@ -523,6 +572,10 @@ def _run_suite(args):
           vmDisk = pkgs.runCommand "${prefix}-vm-disk" { requiredSystemFeatures = [ "kvm" ]; } "printf disk > $out";
           vmLauncher = pkgs.runCommandLocal "${prefix}-vm-launcher" {} "ln -s ${vmDisk} $out";
           vmVerdict = pkgs.runCommand "${prefix}-vm-verdict" { requiredSystemFeatures = [ "kvm" "nixos-test" ]; } "printf pass > $out";
+          upgradeVm = pkgs.runCommand "${prefix}-upgrade-vm" {} ''
+            mkdir -p "$out"
+            echo '{"version":1,"mode":"upgrade","job":"upgradeVm","required":"passed","warnings":["Fixture warning"]}' > "$out/upgrade-result.json"
+          '';
           mediumRegular = mkItem "medium-regular" (builtins.concatStringsSep "" (builtins.genList (_: "m") 1024));
           tinyRegular = mkItem "tiny-regular" "t";
           innerPayload = builtins.toFile "${prefix}-inner-payload" "restricted inner payload";
@@ -537,7 +590,7 @@ def _run_suite(args):
             exit 17
           '';
         in builtins.mapAttrs (_: value: { path = value.outPath; drv = value.drvPath; })
-          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly referencedLocal vmDisk vmLauncher vmVerdict mediumRegular tinyRegular source restricted bundle driver root failure; }
+          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly referencedLocal vmDisk vmLauncher vmVerdict upgradeVm mediumRegular tinyRegular source restricted bundle driver root failure; }
           // {
             buildInput.path = buildInput;
             innerPayload.path = innerPayload;
@@ -693,6 +746,7 @@ def _run_suite(args):
                 .decode()
                 .strip()
             )
+            check_upgrade_cache(work, entry("upgradeVm", vm=True), upstream_secret, upstream_public)
 
             # Key 3: secondary shared OCI cache key (simulating core repo GHCR cache)
             shared_secret = work / "shared.secret"

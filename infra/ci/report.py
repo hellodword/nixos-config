@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Record CI timings and host/cgroup resources, verify manifest results, and render summaries."""
 
+from collections import defaultdict
 from datetime import datetime, timezone
 import fcntl
 import json
@@ -19,6 +20,7 @@ SOURCE_LABELS = {
     "skipped": "skipped",
     "failed": "failed",
 }
+ATTEMPT_EVENTS = {"build-start", "target", "build", "evidence-error", "evidence-missing"}
 
 
 def utc_now():
@@ -102,13 +104,23 @@ def monitor(state, pid=None):
             time.sleep(1)
 
 
-def read_records(path):
+def unique_fields(pairs):
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate fields in upgrade evidence")
+    return fields
+
+
+def read_records(path, *, complete=False):
     path = Path(path)
     if not path.exists():
         return []
+    contents = path.read_text()
+    if complete and contents and not contents.endswith("\n"):
+        raise RuntimeError(f"Truncated evidence in {path.name}")
     return [
-        json.loads(line)
-        for line in path.read_text().splitlines(keepends=True)
+        json.loads(line, object_pairs_hook=unique_fields if complete else None)
+        for line in contents.splitlines(keepends=True)
         if line.endswith("\n") and line.strip()
     ]
 
@@ -204,16 +216,144 @@ def current_vm_results(manifest, events, pass_name):
     return evaluate_group_targets(manifest, events, pass_name, vm_only=True)
 
 
+def upgrade_declarations(groups, inventory):
+    """Match the complete job list against the original nix-eval-jobs records."""
+    jobs = {}
+    warnings = {}
+    for item in inventory:
+        name = item["attr"]
+        if item.get("error") or name in jobs:
+            raise RuntimeError(f"Failed or duplicate upgrade evaluation: {name}")
+        jobs[name] = (item["drvPath"], sorted(item["outputs"].values()))
+        allowed = item["extraValue"]["warnings"]
+        if allowed is not None:
+            if (
+                not isinstance(allowed, list) or not allowed
+                or not all(isinstance(value, str) and value.strip() for value in allowed)
+                or len(set(allowed)) != len(allowed) or list(item["outputs"]) != ["out"]
+            ):
+                raise RuntimeError(f"Invalid upgrade check declaration: {name}")
+            warnings[name] = allowed
+    for group in groups:
+        if group["name"] == "private":
+            continue
+        for entry in group["entries"]:
+            if jobs.pop(entry["name"], None) != (entry["drv"], sorted(entry["outputs"])):
+                raise RuntimeError(f"Manifest disagrees with evaluation for {entry['name']}")
+    if jobs:
+        raise RuntimeError("Unscheduled jobs in upgrade evaluation")
+    return warnings
+
+
+def validate_result(job, result, allowed):
+    warnings = result.get("warnings") if isinstance(result, dict) else None
+    if not (
+        isinstance(warnings, list)
+        and all(isinstance(item, str) and item in allowed for item in warnings)
+        and warnings == sorted(set(warnings))
+        and type(result.get("version")) is int
+        and result == {
+            "version": 1, "mode": "upgrade", "job": job, "required": "passed", "warnings": warnings,
+        }
+    ):
+        raise ValueError(f"Invalid upgrade result for {job}")
+
+
+def upgrade_warnings(state, manifest, events, targets, include_vms):
+    """Match the latest successful attempts to the candidate, VM plan and declared checks."""
+    upgrade = manifest["upgrade"]
+    candidate = json.loads((state / "update/update.json").read_text())
+    if (
+        candidate["head"] != upgrade["head"] or candidate["lane"] != upgrade["lane"]
+        or candidate["scope"] != manifest["scope"]
+    ):
+        raise RuntimeError("Upgrade manifest does not match the prepared candidate")
+    inventory = read_records(state / "evaluation.jsonl", complete=True)
+    if not inventory or upgrade_declarations(manifest["groups"], inventory) != upgrade["warnings"]:
+        raise RuntimeError("Upgrade declarations do not match the candidate evaluation")
+
+    vm_groups = [group["name"] for group in manifest["groups"] if group["vm"]]
+    cached = []
+    if include_vms and vm_groups:
+        plans = [event for event in events if event["kind"] == "vm-plan"]
+        if len(plans) != 1 or plans[0]["candidate"] != upgrade["head"] or plans[0]["pass"] != "candidate":
+            raise RuntimeError("Missing or conflicting candidate VM plan")
+        cached = plans[0]["cachedGroups"]
+        uncached = plans[0]["uncachedGroups"]
+        if sorted(cached + uncached) != sorted(vm_groups):
+            raise RuntimeError("VM plan does not match the upgrade manifest")
+        instantiated = {
+            e["phase"].removeprefix("instantiate-"): e["returncode"] for e in events
+            if e["kind"] == "phase" and e["phase"].startswith("instantiate-")
+        }
+        if set(instantiated) != set(uncached) or any(type(rc) is not int or rc for rc in instantiated.values()):
+            raise RuntimeError("Missing or failed VM instantiation for the upgrade plan")
+
+    attempts = defaultdict(list)
+    for event in events:
+        if event["kind"] in ATTEMPT_EVENTS:
+            attempts[event["attempt"]].append(event)
+    expected = defaultdict(list)
+    for target in targets:
+        expected[target["attempt"]].append(target)
+    phases = {item["phase"] for item in targets}
+    if any(
+        not attempt or rows[0]["kind"] != "build-start" or rows[0]["phase"] not in phases
+        for attempt, rows in attempts.items()
+    ):
+        raise RuntimeError("Unexpected upgrade group or orphaned attempt in candidate evidence")
+
+    warnings = {}
+    for attempt, items in expected.items():
+        phase = items[0]["phase"]
+        stage = "vm" if phase in vm_groups and phase not in cached else "build"
+        records = attempts[attempt]
+        if (
+            [e["kind"] for e in records] != ["build-start"] + ["target"] * len(items) + ["build"]
+            or any(
+                e.get("candidate") != upgrade["head"] or e.get("stage") != stage
+                or e["phase"] != phase or e.get("pass") != "candidate"
+                for e in records
+            )
+            or type(records[-1]["returncode"]) is not int or records[-1]["returncode"] != 0
+        ):
+            raise RuntimeError(f"Incomplete or conflicting upgrade evidence for group {phase}")
+        remaining = {(item["name"], item["drv"], tuple(item["outputs"])) for item in items}
+        for event in records[1:-1]:
+            name = event["name"]
+            key = (name, event["drv"], tuple(event["outputs"]))
+            if (
+                key not in remaining or event.get("success") is not True
+                or event.get("vm") is not (phase in vm_groups)
+                or event["source"] not in {"executed", "local reuse", "concurrent reuse", "cache restored"}
+                or (phase in cached and event["source"] not in {"local reuse", "cache restored"})
+            ):
+                raise RuntimeError(f"Invalid upgrade target evidence for group {phase}")
+            remaining.remove(key)
+            if name in upgrade["warnings"]:
+                result = event.get("upgradeResult")
+                validate_result(name, result, upgrade["warnings"][name])
+                if result["warnings"]:
+                    warnings[name] = result["warnings"]
+            elif "upgradeResult" in event:
+                raise RuntimeError(f"Unexpected upgrade result for {name}")
+    return warnings
+
+
 def verify_results(state, pass_name="candidate", *, include_vms=True, skip_groups=()):
     state = Path(state)
     if not has_manifest(state):
         raise RuntimeError(f"CI manifest not found in {state}")
     manifest = load_manifest(state)
-    events = read_records(state / "timings.jsonl")
+    events = read_records(state / "timings.jsonl", complete="upgrade" in manifest)
+    if "upgrade" not in manifest and any("upgradeResult" in e or e.get("kind") == "vm-plan" for e in events):
+        raise RuntimeError("Upgrade results require an upgrade manifest")
     all_targets = evaluate_group_targets(manifest, events, pass_name)
     if not all_targets:
         raise RuntimeError(f"Manifest in {state} defines no required CI targets")
     skip_set = set(skip_groups or ())
+    if "upgrade" in manifest and (pass_name != "candidate" or skip_set):
+        raise RuntimeError("Upgrade verification requires all candidate groups")
     required_targets = [
         item
         for item in all_targets
@@ -241,6 +381,10 @@ def verify_results(state, pass_name="candidate", *, include_vms=True, skip_group
         for item in required_targets
         if not item["success"] or completed.get(item["attempt"], {}).get("returncode") != 0
     })
+    details = {}
+    if "upgrade" in manifest and not incomplete:
+        details["warnings"] = upgrade_warnings(state, manifest, events, required_targets, include_vms)
+        details["complete"] = include_vms
     record(
         state,
         {
@@ -248,11 +392,36 @@ def verify_results(state, pass_name="candidate", *, include_vms=True, skip_group
             "pass": pass_name,
             "expected": len(required_targets),
             "incomplete": incomplete,
+            **details,
         },
     )
     if incomplete:
         raise RuntimeError("Required CI targets incomplete: " + ", ".join(incomplete))
     print(f"{pass_name}: all {len(required_targets)} required targets succeeded", flush=True)
+
+
+def check_vm_source(rows, name, filename, head):
+    """Only the VM runner for this group can supply its instantiation and attempts."""
+    group = None
+    built = False
+    for event in rows:
+        kind = event["kind"]
+        if kind in {"vm-plan", "evaluation", "verification"} or (kind == "phase" and event["phase"] == "evaluate"):
+            raise RuntimeError(f"Stage 1 evidence in VM timings: {name}")
+        if kind == "phase" and event["phase"].startswith("instantiate-"):
+            phase = event["phase"].removeprefix("instantiate-")
+            if group not in (None, phase) or event["returncode"] != 0:
+                raise RuntimeError(f"Invalid VM instantiation in {name}")
+            group = phase
+        if kind in ATTEMPT_EVENTS:
+            if (
+                not group or event["phase"] != group or event.get("stage") != "vm"
+                or event.get("candidate") != head or event.get("pass") != "candidate"
+            ):
+                raise RuntimeError(f"Invalid VM timing source: {name}")
+            built |= kind == "build"
+    if not built or name not in {filename, f"timings-{group}.jsonl"}:
+        raise RuntimeError(f"Missing or mismatched VM instantiation in {name}")
 
 
 def merge_timings(state, sources, *, filename="timings.jsonl"):
@@ -261,7 +430,8 @@ def merge_timings(state, sources, *, filename="timings.jsonl"):
     state.mkdir(parents=True, exist_ok=True)
     destination = state / filename
     seen = set()
-    for existing in read_records(destination):
+    upgrade = load_manifest(state).get("upgrade")
+    for existing in read_records(destination, complete=bool(upgrade)):
         seen.add(json.dumps(existing, sort_keys=True, separators=(",", ":")))
 
     new_events = []
@@ -273,11 +443,12 @@ def merge_timings(state, sources, *, filename="timings.jsonl"):
             raise RuntimeError(f"Timings source not found: {source_path}")
         if source_path.resolve() == destination.resolve():
             continue
-        for raw_line in source_path.read_text(encoding="utf-8").splitlines():
-            stripped = raw_line.strip()
-            if not stripped:
-                continue
-            parsed = json.loads(stripped)
+        if upgrade:
+            rows = read_records(source_path, complete=True)
+            check_vm_source(rows, source_path.name, filename, upgrade["head"])
+        else:
+            rows = [json.loads(line) for line in source_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        for parsed in rows:
             canonical = json.dumps(parsed, sort_keys=True, separators=(",", ":"))
             if canonical not in seen:
                 seen.add(canonical)
@@ -297,6 +468,14 @@ def render(state):
     state = Path(state)
     events = read_records(state / "timings.jsonl")
     lines = ["## Nix build and VM results"]
+    verification = next((e for e in reversed(events) if e["kind"] in {"verification", "build-start"}), {})
+    manifest = load_manifest(state)
+    if verification.get("complete") and "upgrade" in manifest:
+        warnings = verification["warnings"]
+        count = sum(map(len, warnings.values()))
+        lines += ["", f"All {verification['expected']} required targets passed. Upgrade warnings: **{count}**."]
+        for job, messages in sorted(warnings.items()):
+            lines.extend(f"- `{job}` — {message}" for message in messages)
     phases = [event for event in events if event["kind"] == "phase"]
     if phases:
         lines += [
@@ -415,7 +594,6 @@ def render(state):
                     f"| {event['phase']} | `{event['path']}` | {status} | {duration(event['seconds'])} |"
                 )
 
-    manifest = load_manifest(state)
     passes = list(dict.fromkeys(event["pass"] for event in events if event["kind"] == "build-start"))
     if not passes and any(g.get("vm") for g in manifest.get("groups", [])):
         passes = ["candidate"]

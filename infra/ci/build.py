@@ -14,9 +14,9 @@ import time
 import uuid
 
 try:
-    from .report import has_manifest, load_manifest, read_records, record, utc_now, verify_results
+    from .report import has_manifest, load_manifest, read_records, record, unique_fields, utc_now, validate_result, verify_results
 except ImportError:
-    from report import has_manifest, load_manifest, read_records, record, utc_now, verify_results
+    from report import has_manifest, load_manifest, read_records, record, unique_fields, utc_now, validate_result, verify_results
 
 
 # Nix internal-json activity types (src/libutil/include/nix/util/logging.hh).
@@ -91,10 +91,34 @@ def resolve_prepared_entries(entries):
     return active, bypassed, elapsed
 
 
+def record_target(state, target, upgrade):
+    """Check reused VM outputs and mixed-check results before reporting success."""
+    if upgrade and target["success"]:
+        name = target["name"]
+        allowed = upgrade["warnings"].get(name)
+        try:
+            if (target["vm"] or allowed) and target["source"] in ("local reuse", "concurrent reuse"):
+                subprocess.run(["nix-store", "--verify-path", *target["outputs"]], check=True)
+            if allowed is not None:
+                output, = target["outputs"]
+                path = Path(output) / "upgrade-result.json"
+                if path.parent.is_symlink() or path.is_symlink() or not path.is_file():
+                    raise ValueError("Expected a regular upgrade result file")
+                result = json.loads(path.read_bytes(), object_pairs_hook=unique_fields)
+                validate_result(name, result, allowed)
+                target["upgradeResult"] = result
+        except (ValueError, OSError, subprocess.CalledProcessError) as error:
+            message = f"Missing or invalid upgrade evidence for {name}"
+            record(state, {**target, "kind": "evidence-error", "success": False, "error": message})
+            raise RuntimeError(message) from error
+    record(state, target)
+
+
 def plan_vms(*, state, pass_name="candidate", output_json=None):
     """Classify VM groups into cached (verified signature + NAR) vs uncached for dynamic matrices."""
     state = Path(state).resolve()
     manifest = load_manifest(state)
+    upgrade = manifest.get("upgrade")
     all_groups = manifest.get("groups", [])
     vm_groups = [group for group in all_groups if group.get("vm") is not None]
     all_vm_outputs = [
@@ -146,6 +170,8 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
             cached_groups.append(group_name)
             started = utc_now()
             context = {"pass": pass_name, "phase": group_name, "attempt": uuid.uuid4().hex}
+            if upgrade:
+                context.update(candidate=upgrade["head"], stage="build")
             record(state, {**context, "kind": "build-start", "started": started, "log": ""})
             try:
                 collect_vm_evidence(
@@ -155,19 +181,23 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
                 )
             except Exception as error:
                 record(state, {**context, "kind": "evidence-error", "error": str(error)})
+                if upgrade:
+                    raise
             for entry in entries:
-                record(
+                local = upgrade and not set(entry["outputs"]).intersection(pending_group_outputs)
+                record_target(
                     state,
                     {
                         **context,
                         "kind": "target",
                         **entry,
                         "vm": True,
-                        "source": "cache restored",
+                        "source": "local reuse" if local else "cache restored",
                         "success": True,
                         "buildSeconds": None,
                         "restoreSeconds": restore_seconds,
                     },
+                    upgrade,
                 )
             record(
                 state,
@@ -226,6 +256,7 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
                     pass_name=pass_name,
                     jobs=non_vm_group.get("maxJobs"),
                     kvm=bool(non_vm_group.get("kvm", False)),
+                    upgrade=upgrade,
                 )
                 link_job_outputs(state, manifest)
 
@@ -233,6 +264,8 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
         "uncachedGroups": uncached_groups,
         "cachedGroups": cached_groups,
     }
+    if upgrade:
+        record(state, {"kind": "vm-plan", "pass": pass_name, "candidate": upgrade["head"], **payload})
     if output_json is not None:
         out_path = Path(output_json)
         out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -302,6 +335,7 @@ def run_build(
     jobs=None,
     kvm=False,
     github_actions=False,
+    upgrade=None,
 ):
     """Execute one build group, stream Nix internal-json events, and classify target outcomes."""
     state = Path(state)
@@ -309,6 +343,8 @@ def run_build(
         return
     state.mkdir(parents=True, exist_ok=True)
     context = {"pass": pass_name, "phase": phase, "attempt": uuid.uuid4().hex}
+    if upgrade:
+        context.update(candidate=upgrade["head"], stage="vm" if any(e.get("vm") for e in entries) else "build")
     log_path = Path("logs") / pass_name / phase / (context["attempt"] + ".log")
     console_log = state / log_path
     console_log.parent.mkdir(parents=True, exist_ok=True)
@@ -522,7 +558,7 @@ def run_build(
             "buildSeconds": sum(a.get("stop", end) - a["start"] for a in built) if built else None,
             "restoreSeconds": sum(a.get("stop", end) - a["start"] for a in restored) if restored else None,
         }
-        record(state, result)
+        record_target(state, result, upgrade)
 
     record(state, batch)
     if returncode:
@@ -557,6 +593,7 @@ def build_group(*, state, group_name, pass_name="candidate", jobs=None, github_a
         jobs=effective_jobs,
         kvm=kvm,
         github_actions=github_actions,
+        upgrade=manifest.get("upgrade"),
     )
 
 
@@ -648,6 +685,7 @@ def prepare_exports(*, state, project_dir=None, override_inputs=None):
             scope=scope,
             pairs=[(item["name"], item["drv"]) for item in missing_targets],
             overrides=overrides,
+            upgrade=manifest.get("upgrade"),
         )
         subprocess.run(
             [
