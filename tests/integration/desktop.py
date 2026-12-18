@@ -392,8 +392,7 @@ def check_wallpaper(output, work, script):
         assert recovered in {oldest, newest}, recovered
 
         reset_logs()
-        first_rotate = invoke_wallpaper("rotate")
-        assert "Cannot decode wallpaper" in first_rotate.stderr or Path((state_dir / "current").read_text()) != recovered
+        invoke_wallpaper("rotate")
         rotated_once = Path((state_dir / "current").read_text())
         assert rotated_once in {oldest, newest} and rotated_once != recovered, (recovered, rotated_once)
         invoke_wallpaper("rotate")
