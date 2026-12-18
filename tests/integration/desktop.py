@@ -3,6 +3,7 @@
 import argparse
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import io
 import json
 import math
@@ -17,8 +18,11 @@ import tempfile
 import threading
 import time
 
+from unittest.mock import patch
+
 from PIL import Image
 
+from tests.upgrade import checks
 
 
 def run(args, timeout=15, **kwargs):
@@ -32,7 +36,7 @@ def check_fonts(output, work):
         for family in ("sans-serif", "serif", "monospace", "Noto Sans", "Noto Serif"):
             for char in "中骨直令返羽曜":
                 matched = run(["fc-match", "--format=%{family}", f"{family}:lang={language}:charset={ord(char):x}"], env=env)
-                assert " SC" in matched, (family, language, char, matched)
+                checks.expect(" SC" in matched, "fonts", (family, language, char, matched))
                 report["matching"].append({"language": language, "request": family, "character": char, "font": matched})
     sample = "ABCD|ABCD|\n中文|中文|\n0O 1lI (){}[] => != 简体中文 骨直令返羽曜\n ABCD  中文\n😀 👩🏽‍💻 🇨🇳"
     for size in (16, 20, 24):
@@ -42,7 +46,7 @@ def check_fonts(output, work):
                  "--language=en", "--text=" + sample, "--serialize-to=" + str(layout)], env=env, timeout=60)
             lines = json.loads(layout.read_text())["output"]["lines"]
             widths = [sum(g["width"] for run in line["runs"] for g in run["glyphs"]) / 1024 for line in lines[:2]]
-            assert widths[0] == widths[1], (size, style, widths)
+            checks.expect(widths[0] == widths[1], "layout", (size, style, widths))
             for line in lines:
                 for shaped in line["runs"]:
                     encoded = shaped["text"].encode("utf-8")
@@ -50,7 +54,7 @@ def check_fonts(output, work):
                         if glyph["glyph"] & 0x10000000:
                             char = encoded[glyph["log-cluster"]:].decode("utf-8")[0]
                             # Symbol-only fonts have no space glyph; Pango still advances it.
-                            assert char.isspace(), (char, shaped["font"])
+                            checks.expect(char.isspace(), "layout", (char, shaped["font"]))
             report["layout"].append({"size": size, "style": style, "ascii_width": widths[0], "han_width": widths[1]})
     run(["pango-view", "--no-display", "--pixels", "--font=monospace 20", "--language=en",
          "--text=" + sample, "--output=" + str(output / "font-sample.png")], env=env, timeout=60)
@@ -229,43 +233,68 @@ def check_wallpaper(output, work, script):
             swaymsg_log.unlink(missing_ok=True)
             systemctl_log.unlink(missing_ok=True)
 
-        # 1. schedule: inactive site-sway.target no-ops, overdue catch-up max(due, now + 2),
-        #    future deadline calculation, and stopping obsolete timers.
+        def fetch_state(*additional):
+            state = json.loads((state_dir / "fetch.json").read_text())
+            assert state["result"] in ("new", "failed", "unchanged", *additional), state
+            return state
+
+        def current():
+            path = state_dir / "current"
+            return Path(path.read_text()) if path.exists() else None
+
+        # Prove the download boundary independently of refresh and presentation.
+        spec = importlib.util.spec_from_file_location("wallpaper", script)
+        wallpaper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(wallpaper)
+        wallpaper.LIBRARY = work / "validated"
+        with patch.dict(os.environ, base_env):
+            validated = wallpaper.collect(feed_url)
+            assert sorted(p.name for p in validated) == ["202601010000.jpg", "202601020000.jpg"]
+            for image in validated:
+                with Image.open(image) as decoded:
+                    decoded.load()
+                    assert decoded.size == (64, 64)
+            server_state["feed"] = {"images": [{"fullstartdate": "202601040000", "url": "/limit.jpg"}]}
+            jpeg = images_payload["/202601010000.jpg"]
+            for oversized in (True, False):
+                images_payload["/limit.jpg"] = jpeg + bytes(32 * 1024 * 1024) if oversized else jpeg
+                with patch.object(wallpaper, "time") as clock:
+                    clock.monotonic.side_effect = (lambda: 0) if oversized else iter([0, 31])
+                    try:
+                        wallpaper.collect(feed_url)
+                    except ValueError as error:
+                        assert "size or time limit" in str(error), error
+                    else:
+                        raise AssertionError("accepted oversized or late image")
+                assert sorted(wallpaper.LIBRARY.iterdir()) == sorted(validated)
+            del images_payload["/limit.jpg"]
+            server_state["feed"] = default_feed
+
+        # Inactive sessions keep existing timers. Active sessions catch up once.
         systemctl_state.write_text(json.dumps({"active": False, "timers": ["site-wallpaper-fetch@1000.timer"]}))
         reset_logs()
         invoke_wallpaper("schedule")
-        assert read_jsonl(systemctl_log) == [["--user", "is-active", "--quiet", "site-sway.target"]]
-        assert json.loads(systemctl_state.read_text())["timers"] == ["site-wallpaper-fetch@1000.timer"]
-
-        systemctl_state.write_text(json.dumps({
-            "active": True,
-            "timers": ["site-wallpaper-fetch@1000.timer", "site-wallpaper-fetch@2000.timer"],
-        }))
-        reset_logs()
-        before = time.time()
-        invoke_wallpaper("schedule")
-        after = time.time()
-        timers = json.loads(systemctl_state.read_text())["timers"]
-        assert len(timers) == 1, timers
-        due = int(timers[0].removeprefix("site-wallpaper-fetch@").removesuffix(".timer"))
-        assert math.ceil(before + 2) <= due <= math.ceil(after + 2) + 1, (before, due, after)
-        calls = read_jsonl(systemctl_log)
-        assert ["--user", "--no-block", "stop", "site-wallpaper-fetch@1000.timer", "site-wallpaper-fetch@2000.timer"] in calls
-        assert calls[-1] == ["--user", "--no-block", "start", timers[0]]
+        checks.expect(read_jsonl(systemctl_log) == [["--user", "is-active", "--quiet", "site-sway.target"]]
+                      and json.loads(systemctl_state.read_text())["timers"] == ["site-wallpaper-fetch@1000.timer"],
+                      "schedule", "inactive session")
 
         state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-        overdue_attempt = datetime.fromtimestamp(time.time() - 7200, timezone.utc).isoformat()
-        (state_dir / "fetch.json").write_text(json.dumps({"lastAttempt": overdue_attempt, "result": "unchanged"}))
-        systemctl_state.write_text(json.dumps({"active": True, "timers": ["site-wallpaper-fetch@1500.timer"]}))
-        reset_logs()
-        before = time.time()
-        invoke_wallpaper("schedule")
-        after = time.time()
-        timers = json.loads(systemctl_state.read_text())["timers"]
-        assert len(timers) == 1, timers
-        overdue_due = int(timers[0].removeprefix("site-wallpaper-fetch@").removesuffix(".timer"))
-        assert math.ceil(before + 2) <= overdue_due <= math.ceil(after + 2) + 1, (before, overdue_due, after)
-        assert ["--user", "--no-block", "stop", "site-wallpaper-fetch@1500.timer"] in read_jsonl(systemctl_log)
+        for obsolete in (["site-wallpaper-fetch@1000.timer", "site-wallpaper-fetch@2000.timer"],
+                         ["site-wallpaper-fetch@1500.timer"]):
+            systemctl_state.write_text(json.dumps({"active": True, "timers": obsolete}))
+            reset_logs()
+            before = time.time()
+            invoke_wallpaper("schedule")
+            after = time.time()
+            timers = json.loads(systemctl_state.read_text())["timers"]
+            calls = read_jsonl(systemctl_log)
+            if checks.expect(len(timers) == 1, "schedule", timers):
+                due = int(timers[0].removeprefix("site-wallpaper-fetch@").removesuffix(".timer"))
+                checks.expect(math.ceil(before + 2) <= due <= math.ceil(after + 2) + 1
+                              and ["--user", "--no-block", "stop", *obsolete] in calls
+                              and calls[-1] == ["--user", "--no-block", "start", timers[0]], "schedule", calls)
+            overdue_attempt = datetime.fromtimestamp(time.time() - 7200, timezone.utc).isoformat()
+            (state_dir / "fetch.json").write_text(json.dumps({"lastAttempt": overdue_attempt, "result": "unchanged"}))
 
         recent_ts = time.time() - 600
         recent_attempt = datetime.fromtimestamp(recent_ts, timezone.utc).isoformat()
@@ -274,56 +303,62 @@ def check_wallpaper(output, work, script):
         (state_dir / "fetch.json").write_text(json.dumps({"lastAttempt": recent_attempt, "result": "new"}))
         reset_logs()
         invoke_wallpaper("schedule")
-        assert json.loads(systemctl_state.read_text())["timers"] == [expected_timer]
+        scheduled = json.loads(systemctl_state.read_text())["timers"]
+        checks.expect(scheduled == [expected_timer], "schedule")
         reset_logs()
         invoke_wallpaper("schedule")
-        assert not any(call[:3] == ["--user", "--no-block", "stop"] for call in read_jsonl(systemctl_log))
+        checks.expect(not any(call[:3] == ["--user", "--no-block", "stop"] for call in read_jsonl(systemctl_log)), "schedule")
 
         # 2. fetch: new -> unchanged -> failed -> interrupted + input validation rejections.
         (state_dir / "fetch.json").unlink()
         reset_logs()
         first_fetch = invoke_wallpaper("fetch")
-        fetched_state = json.loads((state_dir / "fetch.json").read_text())
-        assert fetched_state["result"] == "new", (fetched_state, first_fetch.stderr)
-        assert "lastSuccess" in fetched_state and "lastAttempt" in fetched_state
+        fetched_state = fetch_state()
         newest = library / "202601020000.jpg"
         oldest = library / "202601010000.jpg"
-        for img_path in (oldest, newest):
-            with Image.open(img_path) as decoded:
+        checks.expect(fetched_state["result"] == "new" and "lastSuccess" in fetched_state
+                      and "lastAttempt" in fetched_state, "fetch", (fetched_state, first_fetch.stderr))
+        for image in validated:
+            target = library / image.name
+            if not checks.expect(target.exists(), "fetch", image.name):
+                library.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(image.read_bytes())
+            with Image.open(target) as decoded:
                 decoded.load()
                 assert decoded.size == (64, 64)
-        assert (state_dir / "current").read_text() == str(newest)
-        assert read_jsonl(swaymsg_log) == [[f"output * bg {json.dumps(str(newest))} fill"]]
+        if not checks.expect(current() == newest and read_jsonl(swaymsg_log) == [
+                [f"output * bg {json.dumps(str(newest))} fill"]], "display", "initial wallpaper"):
+            (state_dir / "current").write_text(str(newest))
 
-        snapshots = {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in sorted(library.glob("*.jpg"))}
-        first_success = fetched_state["lastSuccess"]
+        def snapshots():
+            return {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in library.glob("*.jpg")}
+
+        previous = snapshots()
         reset_logs()
         invoke_wallpaper("fetch")
-        unchanged_state = json.loads((state_dir / "fetch.json").read_text())
-        assert unchanged_state["result"] == "unchanged", unchanged_state
-        assert {p.name: (p.stat().st_ino, p.stat().st_mtime_ns) for p in sorted(library.glob("*.jpg"))} == snapshots
-        assert read_jsonl(swaymsg_log) == []
-        assert (state_dir / "current").read_text() == str(newest)
-        last_good_success = unchanged_state["lastSuccess"]
-        assert last_good_success >= first_success
+        unchanged_state = fetch_state()
+        last_good_success = unchanged_state.get("lastSuccess")
+        checks.expect(unchanged_state["result"] == "unchanged" and snapshots() == previous
+                      and last_good_success is not None and last_good_success >= fetched_state.get("lastSuccess", ""),
+                      "fetch", unchanged_state)
+        checks.expect(read_jsonl(swaymsg_log) == [] and current() == newest, "display", "unchanged wallpaper")
 
         server_state["status"] = 503
         reset_logs()
         invoke_wallpaper("fetch")
-        failed_state = json.loads((state_dir / "fetch.json").read_text())
-        assert failed_state["result"] == "failed", failed_state
-        assert failed_state["lastSuccess"] == last_good_success
-        assert (state_dir / "current").read_text() == str(newest)
-        assert read_jsonl(swaymsg_log) == []
+        failed_state = fetch_state()
+        checks.expect(failed_state["result"] == "failed" and failed_state.get("lastSuccess") == last_good_success,
+                      "fetch", failed_state)
+        checks.expect(current() == newest and read_jsonl(swaymsg_log) == [], "display", "failed refresh")
         server_state["status"] = 200
 
         with socket.socket() as closed_sock:
             closed_sock.bind(("127.0.0.1", 0))
             closed_port = closed_sock.getsockname()[1]
             invoke_wallpaper("fetch", feed=f"https://127.0.0.1:{closed_port}/HPImageArchive.aspx")
-        unreachable_state = json.loads((state_dir / "fetch.json").read_text())
-        assert unreachable_state["result"] == "failed", unreachable_state
-        assert (state_dir / "current").read_text() == str(newest)
+        unreachable_state = fetch_state()
+        checks.expect(unreachable_state["result"] == "failed", "fetch", unreachable_state)
+        checks.expect(current() == newest, "display", "unreachable upstream")
 
         server_state["feed"] = {"images": [{"fullstartdate": "202601030000", "url": "/held.jpg"}]}
         server_state["hold_started"].clear()
@@ -350,30 +385,37 @@ def check_wallpaper(output, work, script):
                 _, _ = proc.communicate(timeout=10)
             finally:
                 server_state["hold_release"].set()
-        assert proc.returncode == 128 + signal.SIGTERM, proc.returncode
-        interrupted_state = json.loads((state_dir / "fetch.json").read_text())
-        assert interrupted_state["result"] == "interrupted", interrupted_state
-        assert list(library.glob(".bing-*.part")) == []
+        assert proc.returncode in (128 + signal.SIGTERM, -signal.SIGTERM), proc.returncode
+        interrupted_state = fetch_state("running", "interrupted")
+        checks.expect(proc.returncode == 128 + signal.SIGTERM and interrupted_state["result"] == "interrupted"
+                      and not list(library.glob(".bing-*.part")) and current() == newest, "interrupted", interrupted_state)
         assert not (library / "202601030000.jpg").exists()
-        assert (state_dir / "current").read_text() == str(newest)
+
+        (state_dir / "current").write_text(str(newest))
+        reset_logs()
+        valid_files = snapshots()
+        images_payload["/bad.jpg"] = b"corrupt-wallpaper-payload"
 
         http_feed_res = invoke_wallpaper("fetch", feed=f"http://127.0.0.1:{port}/HPImageArchive.aspx")
-        http_feed_state = json.loads((state_dir / "fetch.json").read_text())
+        http_feed_state = fetch_state()
         assert http_feed_state["result"] == "failed", http_feed_state
         assert "HTTPS" in http_feed_res.stderr, http_feed_res.stderr
         assert (state_dir / "current").read_text() == str(newest)
 
         for bad_entry, expected_error in (
+            ({"fullstartdate": "202601040000", "url": "/bad.jpg"}, "cannot identify image"),
             ({"fullstartdate": "2026-01-04", "url": "/202601010000.jpg"}, "invalid image date"),
             ({"fullstartdate": "202601040000", "url": f"http://127.0.0.1:{port}/202601010000.jpg"}, "HTTPS"),
         ):
             server_state["feed"] = {"images": [bad_entry]}
             res = invoke_wallpaper("fetch")
-            rejected_state = json.loads((state_dir / "fetch.json").read_text())
+            rejected_state = fetch_state()
             assert rejected_state["result"] == "failed", rejected_state
             assert expected_error in res.stderr, res.stderr
-            assert not (library / "202601040000.jpg").exists()
+            assert snapshots() == valid_files
             assert (state_dir / "current").read_text() == str(newest)
+
+        assert not read_jsonl(swaymsg_log)
 
         # 3. rotate / apply: rotates among valid images while skipping corrupt files.
         corrupt = library / "202601050000.jpg"
@@ -381,26 +423,29 @@ def check_wallpaper(output, work, script):
 
         reset_logs()
         invoke_wallpaper("apply")
-        assert (state_dir / "current").read_text() == str(newest)
-        assert read_jsonl(swaymsg_log) == [[f"output * bg {json.dumps(str(newest))} fill"]]
+        checks.expect(current() == newest and read_jsonl(swaymsg_log) == [
+            [f"output * bg {json.dumps(str(newest))} fill"]], "display", "apply")
 
         (state_dir / "current").write_text(str(corrupt))
         reset_logs()
         apply_corrupt = invoke_wallpaper("apply")
         assert "Cannot decode wallpaper" in apply_corrupt.stderr, apply_corrupt.stderr
-        recovered = Path((state_dir / "current").read_text())
-        assert recovered in {oldest, newest}, recovered
+        recovered = current()
+        assert all(str(corrupt) not in command for call in read_jsonl(swaymsg_log) for command in call)
+        if not checks.expect(recovered in {oldest, newest}, "display", "fallback"):
+            recovered = newest
+            (state_dir / "current").write_text(str(recovered))
 
         reset_logs()
         invoke_wallpaper("rotate")
-        rotated_once = Path((state_dir / "current").read_text())
-        assert rotated_once in {oldest, newest} and rotated_once != recovered, (recovered, rotated_once)
+        rotated_once = current()
+        checks.expect(rotated_once in {oldest, newest} and rotated_once != recovered, "rotation", rotated_once)
         invoke_wallpaper("rotate")
-        rotated_twice = Path((state_dir / "current").read_text())
-        assert rotated_twice == recovered, (recovered, rotated_twice)
+        checks.expect(current() == recovered, "rotation", current())
+        assert all(str(corrupt) not in command for call in read_jsonl(swaymsg_log) for command in call)
 
         (output / "wallpaper.json").write_text(json.dumps({
-            "scheduledTimer": expected_timer,
+            "scheduledTimer": scheduled[0] if len(scheduled) == 1 else None,
             "images": sorted(p.name for p in (oldest, newest)),
             "corruptSkipped": corrupt.name,
         }, indent=2))
@@ -430,3 +475,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    checks.complete("desktop")

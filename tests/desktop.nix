@@ -18,29 +18,48 @@ let
     sed '/\/etc\/dbus-1/d' ${pkgs.dbus}/share/dbus-1/session.conf > "$out"
   '';
 in
-pkgs.runCommand "desktop-configuration-and-fonts"
+import ./upgrade.nix
   {
-    nativeBuildInputs = with pkgs; [
-      (python3.withPackages (p: [ p.pillow ]))
-      fontconfig
-      openssl
-      pango.bin
-      dbus
-      (import ../nix/sway.nix { inherit pkgs; })
-    ];
-    FONTCONFIG_FILE = pkgs.makeFontsConf {
-      fontDirectories = config.fonts.packages;
-      impureFontDirectories = [ ];
-      includes = map (p: "${p}/etc/fonts/conf.d") config.fonts.fontconfig.confPackages;
+    inherit pkgs;
+    job = "desktop";
+    warnings = {
+      fonts = "Fontconfig did not select Simplified Chinese glyphs";
+      layout = "Pango mixed-script glyph coverage or width differs";
+      schedule = "Wallpaper timer scheduling differs";
+      fetch = "Wallpaper download or refresh state differs";
+      interrupted = "Interrupted wallpaper download did not recover cleanly";
+      display = "Sway wallpaper selection or presentation differs";
+      rotation = "Wallpaper rotation did not cycle through the library";
     };
-    WLR_BACKENDS = "headless";
-    WLR_RENDERER = "pixman";
   }
-  ''
-    cp -r ${source}/. .
-    mkdir -p $out
-    dbus-run-session --config-file ${dbusSessionConf} -- \
-      python3 -m tests.integration.desktop --sway-config ${
-        home.xdg.configFile."sway/config".source
-      } --output $out
-  ''
+  (
+    mode:
+    pkgs.runCommand "desktop-configuration-and-fonts"
+      {
+        nativeBuildInputs = with pkgs; [
+          (python3.withPackages (p: [ p.pillow ]))
+          fontconfig
+          openssl
+          pango.bin
+          dbus
+          (import ../nix/sway.nix { inherit pkgs; })
+        ];
+        FONTCONFIG_FILE = pkgs.makeFontsConf {
+          fontDirectories = config.fonts.packages;
+          impureFontDirectories = [ ];
+          includes = map (p: "${p}/etc/fonts/conf.d") config.fonts.fontconfig.confPackages;
+        };
+        WLR_BACKENDS = "headless";
+        WLR_RENDERER = "pixman";
+      }
+      ''
+        cp -r ${source}/. .
+        ${mode.setup}
+        mkdir -p $out
+        dbus-run-session --config-file ${dbusSessionConf} -- \
+          python3 -m tests.integration.desktop --sway-config ${
+            home.xdg.configFile."sway/config".source
+          } --output $out
+        ${mode.finish [ "desktop" ]}
+      ''
+  )
