@@ -727,12 +727,29 @@ in
 
     def exercise_adb(machine, hidden):
         unit = "adb-server.service"
-        user(machine, f'cd ~ && systemctl --user start {unit} && test "$(stat -c %a .android)" = 700 && adb kill-server')
+        state_query = f"systemctl --user show {unit} --property=ActiveState --value"
+
+        def adb(command, expected):
+            output = user(machine, f"cd ~ && adb {command}")
+            state = user(machine, state_query).strip()
+            assert state in ("active", "inactive"), state
+            if not checks.expect(state == expected, "adb", (command, state)):
+                if expected == "active":
+                    user(machine, "test -e ~/.android || systemd-tmpfiles --user --create --prefix=$HOME/.android")
+                    user(machine, f"systemctl --user start {unit}")
+                else:
+                    user(machine, f"systemctl --user stop {unit}")
+                assert user(machine, state_query).strip() == expected
+            return output
+
+        user(machine, f'cd ~ && systemctl --user start {unit} && test "$(stat -c %a .android)" = 700')
+        adb("kill-server", "inactive")
         state_mount = machine.succeed("systemd-escape --path --suffix=mount /home/desktop/.android").strip()
         machine.succeed(f"systemctl stop {state_mount}")
         try:
-            devices = user(machine, "cd ~ && rm -rf -- .android && test ! -e .android && adb devices")
-            assert "List of devices attached" in devices.splitlines(), devices
+            user(machine, "cd ~ && rm -rf -- .android && test ! -e .android")
+            devices = adb("devices", "active")
+            checks.expect("List of devices attached" in devices.splitlines(), "adb", "devices")
             user(
                 machine,
                 f'systemctl --user is-active {unit} && test "$(stat -c %a ~/.android)" = 700 && '
@@ -747,10 +764,9 @@ in
                 machine.succeed(f"test ! -e {root}{path}")
         finally:
             try:
-                user(machine, "adb kill-server")
+                adb("kill-server", "inactive")
             finally:
                 machine.succeed(f"systemctl start {state_mount}")
-        assert user(machine, f"systemctl --user show {unit} --property=ActiveState --value").strip() == "inactive"
 
     def exercise_sandboxes(machine):
         user(machine, "test $(id -u) -ne 0 && "
@@ -847,7 +863,8 @@ in
                 shlex.join(["${hostPkgs.python3}/bin/python3", "${cliProbe}", tool, command, public, gnupg, *private]),
                 timeout=60,
             )
-        user(machine, f"cd {repo} && TERM=xterm-kitty ${hostPkgs.python3}/bin/python3 ${../integration/bwrap_sandbox.py} --bat-pager")
+        pager = user(machine, f"cd {repo} && TERM=xterm-kitty ${hostPkgs.python3}/bin/python3 ${../integration/bwrap_sandbox.py} --bat-pager")
+        checks.expect(json.loads(pager), "pager")
         exercise_adb(machine, [home + "/.ssh", home + "/dev", persist, gnupg])
 
     def exercise_firefox(machine):

@@ -38,6 +38,8 @@
     };
     sway = {
       inherit (boot-persist) cursor;
+      adb = "ADB client service control or device listing differs";
+      pager = "bat paging in the desktop session differs";
       portal = "Desktop portal settings are unavailable";
       associations = "Default PDF or HTML application differs";
       health = "The desktop health timer is inactive";

@@ -253,12 +253,16 @@ class Sandbox(unittest.TestCase):
                         self.assertTrue(Path(values[0]).is_relative_to("/nix/store"), values[0])
                 self.assertEqual(args.command[:3], [config["tini"], "-g", "--"])
                 payload = args.command[3:]
-                if not checks.expect(payload[1:] == [*flags, "-m", "1"], "qr", key):
-                    continue
-                output = invoke(payload, input=b"fixture\n")
-                formatted = (bool(re.search("[▀▄█]", output.decode())) if key == "qrencode"
-                             else output.startswith(b"\x89PNG\r\n\x1a\n"))
-                checks.expect(formatted, "qr", key)
+                self.assertEqual(Path(payload[0]).name, "qrencode")
+                self.assertEqual(payload[-2:], ["-m", "1"])
+                options = payload[1:-2]
+                self.assertIn(options[2:] if options[:1] == ["-t"] else options, ([], ["-o", "-"]))
+                output = invoke(payload, input=b"fixture\n", cwd=self.repo, env=self.env, timeout=10)
+                self.assertTrue(output, key)
+                png = output.startswith(b"\x89PNG\r\n\x1a\n")
+                formatted = (not png and bool(re.search("[▀▄█]", output.decode()))
+                             if key == "qrencode" else png)
+                checks.expect(options == flags and formatted, "qr", key)
 
     def test_adb_server_listener(self):
         command = shlex.split(config["adbServerExecStart"])
@@ -1257,7 +1261,7 @@ subprocess.Popen = signal_after_spawn
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--bat-pager"]:
-        assert check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)
+        print(json.dumps(check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)))
     elif sys.argv[1:2] == ["--live-namespaces"]:
         config = json.loads(Path(sys.argv[2]).read_text())
         result = unittest.TextTestRunner(verbosity=2).run(Sandbox("test_live_namespaces"))
