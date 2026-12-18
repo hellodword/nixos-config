@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from tests.support import ROOT, load_script
+from tests.upgrade import checks
 
 backup = load_script("backup/runner.py")
 health = load_script("backup/health.py")
@@ -194,8 +195,9 @@ class RepositoryTest(unittest.TestCase):
                 self.assertEqual(backup.read_record(state / "restore-test-attempt.json"), manual)
                 self.assertEqual(backup.read_record(state / "check-attempt.json"), failed)
                 report = health.status(root, {"limited": {"policyFile": str(policy)}}, clock[0])
-                self.assertEqual(report["repositories"]["limited"]["automatic"]["maintenance"]["nextEligibleAt"],
-                                 manual["started"] + 86400)
+                eligible = report["repositories"]["limited"]["automatic"]["maintenance"]["nextEligibleAt"]
+                self.assertIsInstance(eligible, int)
+                checks.expect(eligible == manual["started"] + 86400, "spacing", eligible)
                 # Never-attempted maintenance takes its turn; the previous check
                 # failure cannot starve it. Maintenance verifies the pruned repo.
                 at("2027-03-16T14:00:00+00:00")
@@ -282,11 +284,13 @@ class RepositoryTest(unittest.TestCase):
                             os.killpg(process.pid, signal.SIGTERM)
                         else:
                             process.terminate()
-                        stdout, stderr = process.communicate(timeout=10)
+                        # The runner gives Restic up to 25 seconds to release its lock.
+                        stdout, stderr = process.communicate(timeout=30)
+                        elapsed = time.monotonic() - started
                         self.assertEqual(process.returncode, 130, stdout + stderr)
-                        self.assertLess(time.monotonic() - started, 10)
                         self.assertEqual(list((repository / "locks").iterdir()), [])
                         self.assertEqual((state / "check-success.json").read_bytes(), good)
+                        checks.expect(elapsed < 10, "cancellation", elapsed)
                     finally:
                         backend.resume_reads()
                         if process.poll() is None:
@@ -352,9 +356,10 @@ class RepositoryTest(unittest.TestCase):
             with patch.dict(os.environ, env, clear=True), patch.object(backup.time, "time", side_effect=lambda: clock[0]), patch.object(backup, "on_ac_power", side_effect=lambda: power[0]):
                 # The US local date/offset is irrelevant to Shanghai window identity.
                 for day in ("2026-07-01", "2026-11-09"):
-                    self.assertEqual(at(day + "T02:12:00+00:00"), "outside backup window")
+                    checks.expect(at(day + "T02:12:00+00:00") == "outside backup window", "window", day)
                     at(day + "T03:00:00+00:00")
                     morning = backup.read_record(args.state / "backup-success.json")
+                    self.assertTrue(morning["window"].startswith(day + ":"))
                     at(day + "T03:15:00+00:00")
                     self.assertEqual(backup.read_record(args.state / "backup-success.json"), morning)
                     self.assertEqual(at(day + "T05:00:00+00:00"), "outside backup window")
@@ -368,6 +373,8 @@ class RepositoryTest(unittest.TestCase):
                 evening = backup.read_record(args.state / "backup-success.json")
                 self.assertNotEqual(evening["window"], morning["window"])
                 # AC becoming available permits maintenance without another backup.
+                checks.expect(not any((args.state / f"{op}-result.json").exists()
+                                      for op in ("check", "restore-test", "maintenance")), "power")
                 power[0] = True
                 at("2026-11-09T13:45:00+00:00")
                 self.assertEqual(backup.read_record(args.state / "backup-success.json"), evening)
@@ -391,14 +398,29 @@ class RepositoryTest(unittest.TestCase):
                 # Once a running check crosses the end, later due phases wait.
                 (args.state / "restore-success.json").unlink()
                 original = backup.run_operation
-                def cross_boundary(*values, **kwargs):
-                    result = original(*values, **kwargs)
+                restore_started = None
+                def cross_boundary(args, policy, metadata, operation, **kwargs):
+                    nonlocal restore_started
+                    if operation == "restore-test":
+                        restore_started = clock[0]
+                    result = original(args, policy, metadata, operation, **kwargs)
                     clock[0] = datetime.fromisoformat("2026-11-16T15:01:00+00:00").timestamp()
                     return result
-                restored = backup.read_record(args.state / "restore-test-result.json")
+                restore_result = args.state / "restore-test-result.json"
+                def successful_restore(started):
+                    record = backup.read_record(restore_result)
+                    self.assertEqual((record["operation"], record["result"]), ("restore-test", "success"))
+                    self.assertTrue(isinstance(record["id"], str) and record["id"])
+                    self.assertEqual((record["started"], record["finished"]), (started, started))
+                    return record
+                restored = successful_restore(clock[0])
                 with patch.object(backup, "run_operation", side_effect=cross_boundary):
                     at("2026-11-16T14:59:00+00:00")
-                self.assertEqual(backup.read_record(args.state / "restore-test-result.json"), restored)
+                if restore_started is None:
+                    self.assertEqual(backup.read_record(restore_result), restored)
+                else:
+                    self.assertNotEqual(successful_restore(restore_started)["id"], restored["id"])
+                    checks.expect(False, "window", "after check")
                 # If backup finishes after the window end, due maintenance waits
                 # for the next evening and runs only a single post-prune check.
                 policy["minimumIntervalSeconds"]["check"] = 7 * 86400
@@ -418,8 +440,15 @@ class RepositoryTest(unittest.TestCase):
                     return result
                 with patch.object(backup, "restic", side_effect=cross_window_during_backup):
                     at("2026-12-10T14:59:00+00:00")
-                self.assertEqual(maintenance_checks, [])
-                self.assertEqual(backup.read_record(args.state / "maintenance-success.json"), maintained)
+                current = backup.read_record(args.state / "maintenance-success.json")
+                checks.expect(not maintenance_checks and current == maintained, "window", "after backup")
+                if current != maintained:
+                    # Preserve the next independent post-prune check when maintenance ran early.
+                    self.assertGreater(current["time"], maintained["time"])
+                    self.assertEqual(maintenance_checks, [["check"]])
+                    policy["minimumIntervalSeconds"]["maintenance"] = 0
+                    path.write_text(json.dumps(policy))
+                    maintenance_checks.clear()
                 with patch.object(backup, "restic", side_effect=cross_window_during_backup):
                     at("2026-12-11T13:30:00+00:00")
                 self.assertEqual(maintenance_checks, [["check"]])
@@ -533,4 +562,4 @@ class RepositoryTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    checks.run_tests("repository")

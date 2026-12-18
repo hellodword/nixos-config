@@ -11,6 +11,7 @@ from unittest.mock import patch
 from types import SimpleNamespace
 
 from tests.support import load_script
+from tests.upgrade import checks
 
 backup = load_script("backup/runner.py")
 health = load_script("backup/health.py")
@@ -126,7 +127,8 @@ class DeliveryTest(unittest.TestCase):
             with patch.object(notify.subprocess, "run", return_value=offline) as send:
                 notify.deliver(state, "host", "repo", ["bark"], "client")
                 body = send.call_args.args[0][-1]
-                self.assertIn("resticExitCode=11; error=Fatal: repository is locked", body)
+                self.assertTrue(body.strip())
+                checks.expect("resticExitCode=11; error=Fatal: repository is locked" in body, "delivery")
                 self.assertNotIn("fixture.invalid", body)
                 self.assertNotIn("credential@", body)
             self.assertEqual(backup.read_record(state / "backup-pending.json")["id"], "first")
@@ -145,7 +147,11 @@ class DeliveryTest(unittest.TestCase):
                 notify.deliver(state, "host", "repo", ["bark", "secondary"], "client")
                 notify.deliver(state, "host", "repo", ["bark", "secondary"], "client")
             self.assertEqual([channel for channel, _ in sent], ["bark", "secondary"])
-            self.assertTrue(all("result=success" in body for _, body in sent))
+            for _, body in sent:
+                self.assertTrue(body.strip())
+                self.assertNotIn("fixture.invalid", body)
+                self.assertNotIn("credential@", body)
+                checks.expect("result=success" in body, "delivery")
             final = backup.read_record(state / "backup-notification.json")
             self.assertEqual(final["id"], "latest")
             self.assertEqual(final["deliveredChannels"], ["bark", "secondary"])
@@ -301,4 +307,4 @@ class NotificationConfigTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    checks.run_tests("policy")

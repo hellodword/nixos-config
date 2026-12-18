@@ -35,6 +35,21 @@ let
       ${command}
       touch $out
     '';
+  mixedPythonCheck =
+    {
+      job,
+      warnings,
+      steps,
+    }:
+    name: paths: tools: command:
+    import ../tests/upgrade.nix { inherit pkgs job warnings; } (
+      mode:
+      pythonCheck name paths tools ''
+        ${mode.setup}
+        ${command}
+        ${mode.finish steps}
+      ''
+    );
   collector = (pkgs.formats.json { }).generate "dns-collector.json" (
     import ../lib/dns-collector.nix { }
   );
@@ -331,7 +346,22 @@ rec {
       '';
   inherit (import ./vps-checks.nix { inherit inputs; }) vps;
   backup =
-    pythonCheck "backup-behavior"
+    mixedPythonCheck
+      {
+        job = "backup";
+        steps = [
+          "policy"
+          "repository"
+        ];
+        warnings = {
+          cancellation = "Restic check cancellation took at least ten seconds";
+          delivery = "Backup notification text differs";
+          spacing = "Heavy backup task spacing differs";
+          power = "Maintenance started on battery";
+          window = "Backup window boundary differs";
+        };
+      }
+      "backup-behavior"
       [
         ../scripts/backup
         ../scripts/notifications
@@ -340,7 +370,7 @@ rec {
       ]
       [ python pkgs.restic ]
       ''
-        python3 -m unittest tests.unit.test_backup -v
+        python3 -m tests.unit.test_backup -v
         python3 -m tests.integration.backup -v
       '';
   identity =
