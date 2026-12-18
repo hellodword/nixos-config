@@ -48,10 +48,32 @@ let
     };
   projectWithUpgrades =
     spec:
+    let
+      upgraded = mkProject (spec // { scopes = builtins.mapAttrs upgradeScope spec.scopes; });
+    in
     mkProject spec
     // {
-      upgradeScopes =
-        (mkProject (spec // { scopes = builtins.mapAttrs upgradeScope spec.scopes; })).scopes;
+      upgradeScopes = builtins.mapAttrs (
+        name: scope:
+        scope
+        // {
+          prechecks = {
+            cache = {
+              order = "Incremental publication was delayed or out of priority order";
+              reuse = "Cache or concurrent build reuse was less efficient";
+              metrics = "Cache counts or build timings were inaccurate";
+              annotation = "The build error annotation was delayed";
+            };
+            updates.display = "CI query or update summary was incomplete";
+          }
+          // lib.optionalAttrs (name == "laptop") {
+            rule_sets = {
+              download = "An online rule source was unavailable";
+              compatibility = "An online rule set was incompatible with the client";
+            };
+          };
+        }
+      ) upgraded.scopes;
     };
 in
 projectWithUpgrades {

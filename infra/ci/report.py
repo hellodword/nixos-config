@@ -306,7 +306,19 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
 
     warnings = {}
     pending_uploads = set()
+    pending = dict(upgrade["prechecks"])
+    evaluations = [e for e in events if e["kind"] == "phase" and e["phase"] == "evaluate"]
+    if len(evaluations) != 1 or evaluations[0]["returncode"] != 0 or evaluations[0].get("prechecks") != pending:
+        raise RuntimeError("Upgrade prechecks do not match the original evaluation")
     for event in events:
+        if event["kind"] == "precheck":
+            result = event["upgradeResult"]
+            job = result["job"]
+            if event["candidate"] != upgrade["head"] or job not in pending:
+                raise RuntimeError(f"Unexpected upgrade precheck: {job}")
+            validate_result(job, result, pending.pop(job).values())
+            if result["warnings"]:
+                warnings[job] = result["warnings"]
         if event["kind"] == "cache-error" or (
             event["kind"] in {"cache-upload", "cache-checkpoint"} and event["returncode"] != 0
         ):
@@ -322,6 +334,8 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
                 raise RuntimeError("Registry probe does not match the candidate")
             pending_uploads.discard(event["phase"])
             warnings[event["phase"]] = ["Registry unreachable. Signed cache publication skipped"]
+    if pending:
+        raise RuntimeError(f"Missing upgrade prechecks: {', '.join(sorted(pending))}")
     if include_vms and pending_uploads:
         raise RuntimeError(f"Missing cache publication checkpoint: {', '.join(sorted(pending_uploads))}")
     for attempt, items in expected.items():
@@ -426,7 +440,7 @@ def check_vm_source(rows, name, filename, head):
     built = False
     for event in rows:
         kind = event["kind"]
-        if kind in {"vm-plan", "evaluation", "verification"} or (kind == "phase" and event["phase"] == "evaluate"):
+        if kind in {"vm-plan", "precheck", "evaluation", "verification"} or (kind == "phase" and event["phase"] == "evaluate"):
             raise RuntimeError(f"Stage 1 evidence in VM timings: {name}")
         if kind == "phase" and event["phase"].startswith("instantiate-"):
             phase = event["phase"].removeprefix("instantiate-")
@@ -498,7 +512,11 @@ def render(state):
     if verification.get("complete") and "upgrade" in manifest:
         warnings = verification["warnings"]
         count = sum(map(len, warnings.values()))
-        lines += ["", f"All {verification['expected']} required targets passed. Upgrade warnings: **{count}**."]
+        upgrade = manifest["upgrade"]
+        lines += [
+            "", f"Candidate `{upgrade['head']}` · `{upgrade['lane']}`",
+            f"All {verification['expected']} required targets and {len(upgrade['prechecks'])} prechecks passed. Upgrade warnings: **{count}**.",
+        ]
         for job, messages in sorted(warnings.items()):
             lines.extend(f"- `{job}` — {message}" for message in messages)
     phases = [event for event in events if event["kind"] == "phase"]

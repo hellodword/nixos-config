@@ -14,6 +14,7 @@ import sys
 import tempfile
 import unittest
 
+from tests.integration import finish_precheck, precheck
 from tests.support import ROOT
 
 sys.path.insert(0, str(ROOT / "infra/ci"))
@@ -22,6 +23,7 @@ import update as update_mod
 
 NIX_CI = [sys.executable, "-B", str(ROOT / "infra/ci")]
 INFRA_CI_NIX = str(ROOT / "infra/nix/ci.nix")
+checks = precheck("updates")
 
 
 def eval_nix_expr(expr, *, cwd=ROOT):
@@ -322,7 +324,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             capture_output=True,
             text=True,
         ).stdout
-        self.assertTrue(human.strip())
+        checks.expect(bool(human.strip()), "display")
 
         lock_before = (ROOT / "flake.lock").read_bytes()
         meta_raw = subprocess.run(
@@ -748,7 +750,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             m1_vals = dict(line.split("=", 1) for line in merge_out_1.read_text().splitlines())
             self.assertEqual((m1_vals["merged"], m1_vals["target_branch"], m1_vals["sha"]), ("true", "main", rec_remote["head"]))
             self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), rec_remote["head"])
-            self.assertTrue(merge_sum_1.read_text(encoding="utf-8").strip())
+            checks.expect(merge_sum_1.is_file() and bool(merge_sum_1.read_text().strip()), "display")
 
             # Lane 2a: rules-only change is ignored and restores a clean working tree.
             checkout_2 = work / "checkout-2"
@@ -807,7 +809,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(stale_merge.returncode, 0)
             stale_vals = dict(line.split("=", 1) for line in stale_out.read_text().splitlines())
             self.assertEqual((stale_vals["merged"], stale_vals["remote_head"]), ("false", concurrent_sha))
-            self.assertIn("laptop-base", stale_summary.read_text())
+            checks.expect(stale_summary.is_file() and "laptop-base" in stale_summary.read_text(), "display")
 
             # Bootstrap deadlock fix (#1c): external consumer whose pre-update flake.lock pins an older core
             # lacking mkProject/schemaVersion bootstraps via --bootstrap-override-input, rejects non-core lanes
@@ -1129,7 +1131,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             ]
             for event in vm_events:
                 self.assertIn(event, merged_events)
-            self.assertTrue(step_summary.read_text(encoding="utf-8").strip())
+            checks.expect(step_summary.is_file() and bool(step_summary.read_text().strip()), "display")
 
             # Verify `runner.sh teardown` assembles diagnostics including `update/{update.json,candidate.bundle}` (#1b).
             subprocess.run(
@@ -1152,4 +1154,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    result = unittest.main(exit=checks.warnings is None).result
+    if not result.wasSuccessful() or not result.testsRun or result.skipped:
+        raise SystemExit(1)
+    finish_precheck(checks)

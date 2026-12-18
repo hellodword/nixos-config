@@ -445,12 +445,14 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
                     eval_env=eval_env,
                 )
             )
-            raw_groups = eval_flake_json(
+            plan = eval_flake_json(
                 project_dir,
-                f"{scope_attr}.groups",
+                scope_attr if upgrade else f"{scope_attr}.groups",
+                apply_expr="s: { inherit (s) groups; prechecks = s.prechecks or {}; }" if upgrade else None,
                 override_inputs=overrides,
                 eval_env=eval_env,
             )
+            raw_groups = plan["groups"] if upgrade else plan
             results = evaluate_jobs(
                 [
                     "nix-eval-jobs",
@@ -577,6 +579,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
         if upgrade:
             manifest_payload["upgrade"] = {
                 "head": candidate["head"], "lane": candidate["lane"],
+                "prechecks": plan["prechecks"],
                 "warnings": upgrade_declarations(resolved_groups, results.values()),
             }
         temporary = destination.with_suffix(".json.tmp")
@@ -594,6 +597,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
             {
                 "kind": "phase",
                 "phase": "evaluate",
+                **({"prechecks": plan["prechecks"]} if upgrade and status == 0 else {}),
                 "started": started,
                 "seconds": time.monotonic() - start,
                 "returncode": status,

@@ -20,6 +20,7 @@ import time
 from unittest.mock import patch
 from urllib.request import Request, urlopen
 
+from tests.integration import finish_precheck, precheck
 from tests.support import ROOT
 
 sys.path.insert(0, str(ROOT / "infra/ci"))
@@ -30,6 +31,7 @@ import report
 
 run_build, valid_paths = build.run_build, build.valid_paths
 read_records, render = report.read_records, report.render
+checks = precheck("cache")
 
 
 def run(args, **kwargs):
@@ -292,8 +294,8 @@ def authenticated_recovery(
                     "interruptedDownloads": interruptions,
                     "target": target,
                 }
-                assert target["restoreSeconds"] is not None and target["restoreSeconds"] >= 0
-                assert target["buildSeconds"] is not None and target["buildSeconds"] >= 0
+                checks.expect(target["restoreSeconds"] is not None and target["restoreSeconds"] >= 0, "metrics")
+                checks.expect(target["buildSeconds"] is not None and target["buildSeconds"] >= 0, "metrics")
                 assert Path(output_path).read_bytes() == content
                 assert output_path in json.loads((state / "published-paths.json").read_text())
                 verify(target_uri, [output_path], publisher_settings["public_key"])
@@ -318,6 +320,7 @@ def check_upgrade_cache(work, entry, secret, public):
         "scope": candidate["scope"],
         "upgrade": {
             "head": candidate["head"], "lane": candidate["lane"],
+            "prechecks": {},
             "warnings": {entry["name"]: ["Fixture warning"]},
         },
         "groups": [{"name": "suite", "vm": "nixos", "entries": [entry]}],
@@ -328,6 +331,10 @@ def check_upgrade_cache(work, entry, secret, public):
         (state / "update").mkdir(parents=True)
         (state / "update/update.json").write_text(json.dumps(candidate))
         (state / "manifest.json").write_text(json.dumps(manifest))
+        if name != "vm":
+            report.record(state, {
+                "kind": "phase", "phase": "evaluate", "returncode": 0, "seconds": 0, "prechecks": {},
+            })
         report.record(state, {
             "attr": entry["name"], "drvPath": entry["drv"], "outputs": {"out": entry["outputs"][0]},
             "extraValue": {"warnings": ["Fixture warning"]},
@@ -403,6 +410,7 @@ def main():
 
     with evaluate.sanitized_nixpkgs_env() as clean_env, patch.dict(os.environ, clean_env, clear=True):
         _run_suite(args)
+    finish_precheck(checks)
 
 
 def _run_suite(args):
@@ -1035,11 +1043,12 @@ def _run_suite(args):
                             ):
                                 status = json.loads((state / "cache/status.json").read_text())
                                 assert status["result"] == "running", status
-                                assert time.monotonic() < deadline, (
-                                    "completed dependencies were not published during the build"
-                                )
+                                if time.monotonic() >= deadline:
+                                    checks.expect(False, "order", "No live publication of completed dependencies")
+                                    break
                                 time.sleep(0.2)
-                            verify(target_uri, sorted(expected_live), public)
+                            else:
+                                verify(target_uri, sorted(expected_live), public)
                             while not (
                                 errors := [
                                     event
@@ -1051,9 +1060,6 @@ def _run_suite(args):
                                     "build failure was not reported while the peer was running"
                                 )
                                 time.sleep(0.1)
-                            while "::error::" not in annotations.getvalue():
-                                assert time.monotonic() < deadline, "Actions error annotation was not emitted"
-                                time.sleep(0.1)
                             assert errors[0]["phase"] == "dependencies"
                             while True:
                                 retained = (state / errors[0]["log"]).read_text()
@@ -1063,6 +1069,11 @@ def _run_suite(args):
                                 ):
                                     break
                                 assert time.monotonic() < deadline
+                                time.sleep(0.1)
+                            while "::error::" not in annotations.getvalue():
+                                if time.monotonic() >= deadline:
+                                    checks.expect(False, "annotation")
+                                    break
                                 time.sleep(0.1)
                             assert not future.done()
                         finally:
@@ -1093,7 +1104,7 @@ def _run_suite(args):
                         for event in read_records(state / "timings.jsonl")
                         if event["kind"] == "cache-upload" and event["returncode"] == 0
                     ]
-                    assert sum(event["paths"] for event in first_uploads) == len(first), first_uploads
+                    checks.expect(sum(event["paths"] for event in first_uploads) == len(first), "metrics", first_uploads)
                     verify(target_uri, first, public)
 
                     # Build root VM fixture & verify classification labels.
@@ -1107,12 +1118,8 @@ def _run_suite(args):
                         for event in read_records(state / "timings.jsonl")
                         if event.get("vm")
                     ][-1]
-                    assert (
-                        candidate_vm["source"] == "executed"
-                        and candidate_vm["success"]
-                        and candidate_vm["buildSeconds"] is not None
-                        and candidate_vm["buildSeconds"] >= 0
-                    )
+                    assert candidate_vm["source"] == "executed" and candidate_vm["success"]
+                    checks.expect(candidate_vm["buildSeconds"] is not None and candidate_vm["buildSeconds"] >= 0, "metrics")
 
                     # Failed retry must supersede earlier success and collect VM failure evidence with 0755/0644 modes.
                     failed = entry("failure", vm=True) | {"name": test["name"]}
@@ -1174,8 +1181,8 @@ def _run_suite(args):
                     assert upstream_hit_paths == {
                         fixture[name]["path"] for name in ("publicLocal", "sharedOci")
                     }
-                    assert sum(event["excluded"] for event in publications) == len(excluded_paths)
-                    assert sum(event["upstreamHits"] for event in publications) == len(upstream_hit_paths)
+                    checks.expect(sum(event["excluded"] for event in publications) == len(excluded_paths), "metrics")
+                    checks.expect(sum(event["upstreamHits"] for event in publications) == len(upstream_hit_paths), "metrics")
 
                 # 2. Wrapper reference truncation test.
                 wrapper_state = work / "wrapper-exclusion"
@@ -1255,7 +1262,6 @@ def _run_suite(args):
                 with publishing(eop_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
                     checkpoint(eop_state, "post-substitute", finish=True)
                 eop_published = json.loads((eop_state / "published-paths.json").read_text())
-                assert eop_published == [fixture["endPhaseItem"]["path"]], eop_published
                 eop_pubs = [
                     e for e in read_records(eop_state / "timings.jsonl") if e["kind"] == "publication"
                 ]
@@ -1288,8 +1294,11 @@ def _run_suite(args):
                         "referencedLocal",
                     )
                 }
-                assert sum(e["upstreamHits"] for e in eop_pubs) == len(eop_upstream_paths)
-                assert sum(e["targetHits"] for e in eop_pubs) == len(eop_target_paths)
+                fresh = fixture["endPhaseItem"]["path"]
+                assert fresh in eop_published and set(eop_published) <= eop_target_paths | {fresh}
+                checks.expect(eop_published == [fresh], "reuse", eop_published)
+                checks.expect(sum(e["upstreamHits"] for e in eop_pubs) == len(eop_upstream_paths), "metrics")
+                checks.expect(sum(e["targetHits"] for e in eop_pubs) == len(eop_target_paths), "metrics")
 
                 # 4. Clean store restoration across ALL THREE caches (file:// public, shared OCI, target OCI)
                 #    via infra/scripts/nix-cache.sh install, followed by a zero-upload verification pass.
@@ -1409,10 +1418,11 @@ def _run_suite(args):
                     event for event in read_records(state / "timings.jsonl") if event.get("vm")
                 ][-1]
                 assert restored_vm["source"] == "cache restored" and restored_vm["success"]
-                assert (
+                checks.expect(
                     restored_vm["buildSeconds"] is None
                     and restored_vm["restoreSeconds"] is not None
-                    and restored_vm["restoreSeconds"] >= 0
+                    and restored_vm["restoreSeconds"] >= 0,
+                    "metrics",
                 )
                 assert all(Path(path).read_bytes() == content for path, content in expected_bytes.items())
 
@@ -1420,7 +1430,10 @@ def _run_suite(args):
                 zero_dup_state.mkdir()
                 with publishing(zero_dup_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
                     checkpoint(zero_dup_state, "post-restore", finish=True)
-                assert not (zero_dup_state / "published-paths.json").exists()
+                duplicate_receipt = zero_dup_state / "published-paths.json"
+                if duplicate_receipt.exists():
+                    assert set(json.loads(duplicate_receipt.read_text())) <= eop_target_paths | {fresh}
+                    checks.expect(False, "reuse")
 
                 # 4b. Background priority uploads larger regular artifacts ahead of smaller ones,
                 #     and `prepares` skips driver realization when its downstream target is cached.
@@ -1452,8 +1465,10 @@ def _run_suite(args):
                     )
                     priority_pub.reconcile()
                     priority_pub.upload(drain=False)
-                    assert priority_pub.published == {fixture["mediumRegular"]["path"]}
-                    assert set(priority_pub.pending) == {fixture["tinyRegular"]["path"]}
+                    assert len(priority_pub.published) == len(priority_pub.pending) == 1
+                    assert priority_pub.published | set(priority_pub.pending) == priority_pub.outputs
+                    checks.expect(priority_pub.published == {fixture["mediumRegular"]["path"]}, "order")
+                    checks.expect(set(priority_pub.pending) == {fixture["tinyRegular"]["path"]}, "order")
 
                 nixpkgs_out = (
                     run(
@@ -2164,7 +2179,8 @@ def _run_suite(args):
                     e for e in read_records(state_waiter / "timings.jsonl") if e["kind"] == "target"
                 ][-1]
                 assert primary_target["source"] == "executed" and primary_target["success"], primary_target
-                assert waiter_target["source"] == "concurrent reuse" and waiter_target["success"], waiter_target
+                assert waiter_target["success"] and waiter_target["source"] in {"executed", "local reuse", "concurrent reuse"}
+                checks.expect(waiter_target["source"] == "concurrent reuse", "reuse", waiter_target)
                 report.verify_results(state_builder)
                 report.verify_results(state_waiter)
 

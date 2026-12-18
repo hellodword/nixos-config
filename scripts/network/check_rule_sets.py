@@ -49,6 +49,16 @@ JSDELIVR_GH_RE = re.compile(
 FAIL_FAST_HTTP_ERRORS = {"404", "410"}
 
 
+class IncompatibleRuleSet(ValueError):
+    """A downloaded rule set was rejected by a client or its rule schema."""
+
+
+def check_transfer(returncode):
+    # DNS, connect, partial transfer, HTTP failure, request timeout and transport errors.
+    if returncode not in {0, 6, 7, 18, 22, 28, 52, 55, 56, 92}:
+        raise RuntimeError(f"Unexpected curl exit code {returncode}")
+
+
 def resolve_check_url(url):
     match = JSDELIVR_GH_RE.match(url)
     if not match:
@@ -83,6 +93,8 @@ def collect_targets(catalog):
             if parsed.scheme not in {"http", "https"} or not parsed.netloc:
                 raise ValueError(f"{tag}: invalid sing-box rule_set URL: {url}")
             fmt = definition.get("format", defaults.get("format", "binary"))
+            if fmt not in {"source", "binary"}:
+                raise ValueError(f"unsupported sing-box rule_set format: {fmt}")
             targets.append(
                 {
                     "tag": tag,
@@ -144,9 +156,12 @@ def probe_single(url, output, *, curl, timeout, retry_delays=(2.0, 5.0, 10.0)):
             text=True,
             timeout=timeout + 15,
         )
+        check_transfer(result.returncode)
         code = result.stdout.strip()
+        if not re.fullmatch(r"[0-9]{3}", code):
+            raise RuntimeError("curl did not return a valid HTTP status")
         if result.returncode == 0 and code == "200":
-            if output.is_file() and output.stat().st_size > 0:
+            if output.stat().st_size > 0:
                 return None
             last_error = "empty response body"
             continue
@@ -175,7 +190,7 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=4, timeout=60, retry_del
     config_path = stage / "curl-batch.cfg"
     config_path.write_text("".join(config_lines))
 
-    subprocess.run(
+    batch = subprocess.run(
         [
             curl,
             "--http2",
@@ -183,6 +198,9 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=4, timeout=60, retry_del
             "--parallel-max",
             str(parallel_max),
             "--fail",
+            "--remove-on-error",
+            "--write-out",
+            "%{urlnum} %{exitcode}\n",
             "--location",
             "--silent",
             "--show-error",
@@ -207,10 +225,21 @@ def fetch_all(urls, stage, *, curl="curl", parallel_max=4, timeout=60, retry_del
         text=True,
         timeout=max(180, timeout * 4),
     )
+    check_transfer(batch.returncode)
+    # Parallel transfers can finish in any order, with different exit codes.
+    transfers = {}
+    for line in batch.stdout.splitlines():
+        index, status = map(int, line.split())
+        check_transfer(status)
+        if index in transfers:
+            raise RuntimeError("Duplicate curl transfer result")
+        transfers[index] = status
+    if transfers.keys() != set(range(len(paths))):
+        raise RuntimeError("Incomplete curl transfer results")
 
     errors = {}
-    for url, path in paths.items():
-        if not path.is_file() or path.stat().st_size == 0:
+    for index, (url, path) in enumerate(paths.items()):
+        if transfers[index] or path.stat().st_size == 0:
             error = probe_single(
                 url,
                 path,
@@ -231,49 +260,49 @@ def collect_patterns(rule):
     return patterns
 
 
-def validate_sing_box(target, path, work, *, sing_box):
+def run_sing_box(sing_box, operation, payload):
+    proc = subprocess.run(
+        [sing_box, "rule-set", operation, "stdin", "--output", "/dev/stdout"],
+        input=payload,
+        capture_output=True,
+        timeout=120,
+    )
+    if proc.returncode == 1:
+        detail = proc.stderr.decode(errors="replace").strip() or "exit 1"
+        raise IncompatibleRuleSet(f"sing-box rule-set {operation} failed: {detail}")
+    proc.check_returncode()
+    if not proc.stdout:
+        raise RuntimeError("sing-box produced an empty rule set")
+    return proc.stdout
+
+
+def validate_sing_box(target, payload, *, sing_box):
     tag = target["tag"]
     fmt = target["format"]
     if fmt == "binary":
-        out_json = work / f"{tag}.decompiled.json"
-        proc = subprocess.run(
-            [sing_box, "rule-set", "decompile", str(path), "--output", str(out_json)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            raise ValueError(f"sing-box rule-set decompile failed: {detail}")
-        document = json.loads(out_json.read_text())
+        document = json.loads(run_sing_box(sing_box, "decompile", payload))
     elif fmt == "source":
         try:
-            document = json.loads(path.read_text())
+            document = json.loads(payload.decode())
         except (UnicodeDecodeError, json.JSONDecodeError) as error:
-            raise ValueError(f"invalid JSON source rule_set: {error}") from error
-        out_srs = work / f"{tag}.compiled.srs"
-        proc = subprocess.run(
-            [sing_box, "rule-set", "compile", str(path), "--output", str(out_srs)],
-            capture_output=True,
-            text=True,
-            timeout=120,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
-            raise ValueError(f"sing-box rule-set compile failed: {detail}")
+            raise IncompatibleRuleSet(f"invalid JSON source rule_set: {error}") from error
+        run_sing_box(sing_box, "compile", payload)
     else:
         raise ValueError(f"unsupported sing-box rule_set format: {fmt}")
 
     if not isinstance(document, dict) or document.get("version") not in {1, 2, 3, 4}:
-        raise ValueError(f"unsupported rule_set version: {document.get('version') if isinstance(document, dict) else type(document).__name__}")
+        raise IncompatibleRuleSet(f"unsupported rule_set version: {document.get('version') if isinstance(document, dict) else type(document).__name__}")
     rules = document.get("rules")
     if not isinstance(rules, list) or not rules:
-        raise ValueError("rule_set contains no rules")
+        raise IncompatibleRuleSet("rule_set contains no rules")
 
     patterns = []
     if "domain" in target["scopes"]:
         for index, rule in enumerate(rules):
-            normalized = domain_policy.condition(rule, f"{tag}/rules/{index}", {}, headless=True)
+            try:
+                normalized = domain_policy.condition(rule, f"{tag}/rules/{index}", {}, headless=True)
+            except ValueError as error:
+                raise IncompatibleRuleSet(str(error)) from error
             patterns.extend(collect_patterns(normalized))
     return patterns
 
@@ -282,10 +311,10 @@ def validate_shadowrocket(target, path):
     try:
         text = path.read_text(encoding="utf-8")
     except UnicodeDecodeError as error:
-        raise ValueError(f"invalid UTF-8 rule list: {error}") from error
+        raise IncompatibleRuleSet(f"invalid UTF-8 rule list: {error}") from error
     sample = text.lstrip()[:64].lower()
     if sample.startswith(("<!doctype", "<html")):
-        raise ValueError("received HTML document instead of Shadowrocket rule list")
+        raise IncompatibleRuleSet("received HTML document instead of Shadowrocket rule list")
 
     count = 0
     for line_no, raw in enumerate(text.splitlines(), 1):
@@ -295,12 +324,12 @@ def validate_shadowrocket(target, path):
         kind, sep, rest = line.partition(",")
         kind = kind.strip()
         if not sep or not rest.strip():
-            raise ValueError(f"line {line_no}: malformed rule entry: {line[:80]}")
+            raise IncompatibleRuleSet(f"line {line_no}: malformed rule entry: {line[:80]}")
         if kind not in SHADOWROCKET_RULE_KINDS:
-            raise ValueError(f"line {line_no}: unsupported Shadowrocket rule type {kind!r}")
+            raise IncompatibleRuleSet(f"line {line_no}: unsupported Shadowrocket rule type {kind!r}")
         count += 1
     if count == 0:
-        raise ValueError("Shadowrocket rule list contains no active rules")
+        raise IncompatibleRuleSet("Shadowrocket rule list contains no active rules")
 
 
 def check_catalog(
@@ -337,6 +366,7 @@ def check_catalog(
                         "tag": target["tag"],
                         "client": target["client"],
                         "url": url,
+                        "kind": "download",
                         "error": fetch_errors[url],
                     }
                 )
@@ -348,10 +378,10 @@ def check_catalog(
                 cached_error, cached_patterns = None, []
                 try:
                     if target["client"] == "sing-box":
-                        cached_patterns = validate_sing_box(target, paths[url], stage, sing_box=sing_box)
+                        cached_patterns = validate_sing_box(target, paths[url].read_bytes(), sing_box=sing_box)
                     else:
                         validate_shadowrocket(target, paths[url])
-                except ValueError as error:
+                except IncompatibleRuleSet as error:
                     cached_error = str(error)
                 validated_cache[cache_key] = (cached_error, cached_patterns)
 
@@ -361,6 +391,7 @@ def check_catalog(
                         "tag": target["tag"],
                         "client": target["client"],
                         "url": url,
+                        "kind": "compatibility",
                         "error": cached_error,
                     }
                 )
@@ -377,15 +408,18 @@ def check_catalog(
                 capture_output=True,
                 timeout=30,
             )
-            if checked.returncode != 0:
+            if checked.returncode == 1:
                 failures.append(
                     {
                         "tag": "domain_regex",
                         "client": "sing-box",
                         "url": "",
+                        "kind": "compatibility",
                         "error": "route-regex validation failed: " + checked.stderr.strip(),
                     }
                 )
+            else:
+                checked.check_returncode()
 
     unique_urls = len(dict.fromkeys(target["url"] for target in targets))
     return {

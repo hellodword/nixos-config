@@ -7,6 +7,7 @@ from pathlib import Path
 import subprocess
 import sys
 
+from tests.integration import finish_precheck, precheck
 from tests.support import ROOT, load_script
 
 checker = load_script("network/check_rule_sets.py")
@@ -43,6 +44,18 @@ def build_tools(nixpkgs_input):
     return str(root / "curl"), str(root / "sing-box"), str(root / "route-regex")
 
 
+def verify_clients(sing_box, regex_tool):
+    """Prove the clients accept a local rule independently of upstream content."""
+    pattern = "^example[.]invalid$"
+    source = json.dumps({"version": 3, "rules": [{"domain_regex": [pattern]}]}).encode()
+    binary = checker.run_sing_box(sing_box, "compile", source)
+    target = {"tag": "control", "format": "binary", "scopes": ["domain"]}
+    decoded = checker.validate_sing_box(target, binary, sing_box=sing_box)
+    compiled = subprocess.check_output([regex_tool], input=json.dumps(decoded), text=True, timeout=30)
+    if decoded != [pattern] or not json.loads(compiled).get(pattern):
+        raise RuntimeError("Local rule round trip failed")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nixpkgs-input", default="nixpkgs")
@@ -59,12 +72,23 @@ def main():
         sing_box = sing_box or built_sing_box
         regex_tool = regex_tool or built_regex
 
+    checks = precheck("rule_sets")
+    if checks.warnings is not None:
+        verify_clients(sing_box, regex_tool)
     result = checker.check_catalog(
         args.catalog,
         curl=curl,
         sing_box=sing_box,
         regex_tool=regex_tool,
     )
+    if checks.warnings is not None:
+        if not result["checked_targets"]:
+            raise RuntimeError("No online rule sets declared")
+        for item in result["failures"]:
+            checks.expect(False, item["kind"])
+            print(f"Rule source {item['tag']} ({item['client']}): {item['kind']} failure", file=sys.stderr)
+        finish_precheck(checks)
+        return 0
     checker.write_step_summary(result)
     if result["failures"]:
         for item in result["failures"]:
