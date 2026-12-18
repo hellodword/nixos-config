@@ -606,7 +606,8 @@ in
             machine.send_key("meta_l-shift-d", delay=key_delay)
             if not checks.expect(observed(lambda: present(machine, process("rofi"))), "launcher", "run shortcut"):
                 return
-            power_menu["ready"](machine, visible, "run")
+            panel = power_menu["ready"](machine, visible, "run")
+            prompt = next(line["text"] for line in panel if re.match(r"^run:?\s", line["text"], re.I))
             user(machine, "printf '%s\\n' 'printf launched > ~/application-workspace/rofi-command.txt; sleep 2' > /tmp/rofi-launch")
             command = "kitty --title Rofi-command sh /tmp/rofi-launch"
             try:
@@ -624,15 +625,20 @@ in
                     machine.send_key("esc", delay=key_delay)
                     return
                 machine.send_key("ctrl-v", delay=key_delay)
-                pasted = r"run:?\s+" + re.escape(command)
+                pasted = r"run:?\s+" + re.escape(command) + r"[\[\]|]?\s*\d+\s*/\s*\d+\s*\|?"
                 deadline = time.monotonic() + 10
 
                 def command_visible(lines):
-                    return bool(re.search(pasted, " ".join(line["text"] for line in lines)))
+                    return any(re.fullmatch(pasted, line["text"]) for line in lines)
 
-                lines = visible(machine, pasted, region=power_menu["REGION"], check=lambda lines:
-                                command_visible(lines) or (time.monotonic() >= deadline and any(
-                                    re.match(r"^run:?\s", line["text"]) for line in lines)))
+                while True:
+                    # Both OCR passes share a frame. Confirm an unchanged prompt
+                    # only with a capture started after the paste deadline.
+                    started = time.monotonic()
+                    lines = visible(machine, pasted, region=power_menu["REGION"], check=lambda lines:
+                                    command_visible(lines) or any(line["text"] == prompt for line in lines))
+                    if command_visible(lines) or started >= deadline:
+                        break
                 if not checks.expect(command_visible(lines), "launcher", lines):
                     machine.send_key("esc", delay=key_delay)
                     return
