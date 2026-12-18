@@ -13,6 +13,13 @@
       inherit (backup) notification_quota;
       notification_recovery = "Bark delivery did not recover after a network or Docker transition";
     };
+    files = {
+      mime = "Temporary share media type or range response differs";
+      editing = "Share access code entry or editing differs";
+      navigation = "Device profile navigation or download differs";
+      nss = "The browser could not import or select the device identity through NSS";
+      diagnostics = "HTTPS request diagnostics or body truncation differ";
+    };
   },
 }:
 let

@@ -243,11 +243,14 @@ in
             for argument in ("", "/home/developer/share", "/home/developer/share/report.pdf"):
                 container = share(argument)
                 path = "/" if argument.endswith(".pdf") else "/report.pdf"
-                assert "content-type: application/pdf" in request("-I", path, 8444).lower()
+                checks.expect("content-type: application/pdf" in request("-I", path, 8444).lower(), "mime", path)
                 assert request("", path, 8444) == "%PDF-1.4 test"
-                assert request("-H 'Range: bytes=0-3'", path, 8444) == "%PDF"
+                ranged = request(r"--no-fail -H 'Range: bytes=0-3' -w '\n%{http_code}'", path, 8444)
+                data, status = ranged.rsplit("\n", 1)
+                assert status in ("200", "206", "416"), status
+                checks.expect(status == "206" and data == "%PDF", "mime", ("PDF range", status, data))
                 if not argument.endswith(".pdf"):
-                    assert "content-type: image/png" in request("-I", "/image.png", 8444).lower()
+                    checks.expect("content-type: image/png" in request("-I", "/image.png", 8444).lower(), "mime", "image.png")
                 stop_share(container)
 
         with subtest("browser navigation delivers a device profile and logs into 8443 via NSS mTLS"):
@@ -256,7 +259,8 @@ in
             container = share("--code Enrollment-42 /home/developer/share/phone/phone.mobileconfig")
             request("-c /tmp/share.cookies -X POST -H 'X-Share-Code: " + "Enrollment-42".encode().hex() + "'", "/_share/login", 8444)
             for path in ("/", "/phone.mobileconfig"):
-                assert "content-type: application/x-apple-aspen-config" in request("-b /tmp/share.cookies -I", path, 8444).lower()
+                headers = request("-b /tmp/share.cookies -I", path, 8444).lower()
+                checks.expect("content-type: application/x-apple-aspen-config" in headers, "mime", path)
             request("-b /tmp/share.cookies -o /tmp/single.mobileconfig", "/", 8444)
             stop_share(container)
             container = share("--random-code /home/developer/share/phone")
@@ -269,6 +273,10 @@ in
                 + shlex.quote(code) + " " + shlex.quote(admin_pw) + " " + shlex.quote(user_pw),
                 timeout=120,
             )
+            enrollment = json.loads(client.succeed("cat /tmp/files-enrollment.json"))
+            assert set(enrollment) == {"editing", "mime", "navigation", "nss"}, enrollment
+            for feature, passed in enrollment.items():
+                checks.expect(passed, feature, enrollment)
             assert "https://192.168.1.2:8444/" in output, output
             fingerprint = server.succeed("${pkgs.openssl}/bin/openssl x509 -in /var/lib/site-files/server.crt -noout -sha256 -fingerprint").strip().split("=", 1)[1]
             assert fingerprint in output, output
@@ -328,12 +336,22 @@ in
             )
             after_arg = (" --after-cursor=" + shlex.quote(cursor)) if cursor else ""
             request("-u " + shlex.quote(f"admin:{admin_pw}") + " -X PUT -H 'Content-Type: text/plain' -H 'X-Trace: files-vm' --data " + shlex.quote(body), "/logged.txt?probe=1")
-            server.wait_until_succeeds("journalctl -u site-files-web" + after_arg + " -o cat --no-pager | grep -F '/logged.txt?probe=1'")
-            events = [json.loads(line)["MESSAGE"] for line in server.succeed("journalctl -u site-files-web --all -o json --no-pager" + after_arg).splitlines()]
-            records = [json.loads(message) for message in events if message.startswith('{')]
-            event = next(event for event in reversed(records) if event.get("method") == "PUT" and event.get("path") == "/logged.txt")
-            assert event["url"].endswith("?probe=1") and int(event["status"]) in (200, 201), event
-            assert "x-trace" in event["request_headers"].lower() and event["response_headers"], event
-            assert event["request_body"] == body[:4096], event
+            deadline = time.monotonic() + 10
+            while True:
+                journal = server.succeed("journalctl -u site-files-web --all -o json --no-pager" + after_arg)
+                events = [json.loads(line)["MESSAGE"] for line in journal.splitlines()]
+                records = [json.loads(message) for message in events if message.startswith('{')]
+                event = next((row for row in reversed(records) if row.get("method") == "PUT"
+                              and row.get("path") == "/logged.txt"), None)
+                if event is not None or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.2)
+            checks.expect(
+                event is not None and event.get("url", "").endswith("?probe=1")
+                and str(event.get("status")) in ("200", "201")
+                and "x-trace" in event.get("request_headers", "").lower() and bool(event.get("response_headers"))
+                and event.get("request_body") == body[:4096],
+                "diagnostics", event,
+            )
   '';
 }
