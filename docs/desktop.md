@@ -184,15 +184,34 @@ systemctl --user status site-sway.target
 
 Safe Eyes 在图形环境和系统托盘就绪后启动。
 
-`BROWSER=firefox` 和 `TERMINAL=kitty` 为支持这些变量的 CLI 提供选择；桌面文件关联由 MIME 设置管理。Bash 记录命令耗时和退出状态，将 sudo 缓存、Git 本地备份、Bitwarden 会话与直连 cgroup 的状态传给 Starship。直连 shell 显示 `[DIRECT]`。
+`BROWSER=firefox` 和 `TERMINAL=kitty` 为支持这些变量的 CLI 提供选择。桌面文件关联由 MIME 设置管理。
 
 Kitty 中 Ctrl+Shift+N / Ctrl+Shift+T 从当前目录打开新窗口 / 标签。
 
-`git backup <名称>` 在 `~/backups/git/<名称>` 建立 bare 仓库，并把它加入 origin 的推送地址，另提供 `laptop-git-backup` 推送 remote。后续 `git push origin` 会更新本地备份；没有 origin 时可用 `git backup -f <名称>`，再推送到 `laptop-git-backup`。注册命令本身不立即复制所有分支。Starship 在这个本地备份目录不存在时提示。
+### Bash 提示符
+
+交互式 Bash 在第一行用青色显示完整逻辑路径，主目录显示为 `~`。进入 Git 工作树后，路径后跟 `on ` 和紫色分支名。新仓库尚无提交时也显示分支名，detached HEAD 时显示短提交号。第二行的 `❯` 供输入命令，上一条命令成功时为绿色，失败时为红色。设置 `NO_COLOR=1` 可关闭提示符颜色。
+
+路径前的标记按表中顺序显示，除 `[DIRECT]` 外均为黄色。
+
+| 标记 | 含义 |
+| --- | --- |
+| `[DIRECT]` | 当前 shell 位于[直连排除 cgroup](network.md#临时排除应用与-shell)，以粗体红色提醒 |
+| `[BW]` | 当前 shell 的 `BW_SESSION` 非空，实际解锁状态以 Bitwarden 的响应为准 |
+| `[NO BACKUP]` | 在 Git 工作树中，`laptop-git-backup` 缺少推送地址或对应的本地目录不存在。目录存在也无法确认提交已备份 |
+| `↕ 2` | 嵌套 shell 的 `SHLVL`，从 2 开始显示 |
+
+第一行末尾的蓝色 `✦` 表示有后台任务，多个任务时附带数量。命令失败时显示红色 `exit N`，管道沿用 Bash 的退出状态。命令耗时达到 2 秒时显示黄色 `took 3s`、`took 1m 5s` 等，按整秒计时。
+
+### 常用命令
+
+`git backup <名称>` 在 `~/backups/git/<名称>` 建立 bare 仓库，并把它加入 origin 的推送地址，另提供 `laptop-git-backup` 推送 remote。后续 `git push origin` 会更新本地备份。没有 origin 时可用 `git backup -f <名称>`，再推送到 `laptop-git-backup`。注册命令本身不立即复制所有分支。
+
+提示符按 `git backup` 写入的本地绝对路径检查推送目录。手动设置相对路径或 `file://` URL 时，`[NO BACKUP]` 的判断可能不准确。
 
 Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与 [home/cli-packages.nix](../home/cli-packages.nix)，开发容器、临时端口转发与隔离应用包装器集中在 [home/containers.nix](../home/containers.nix)。其中 `sing-box-log` 查看 `network` 命名空间的 journal，`sing-box-config` 查看已生成的运行配置。
 
-先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将会话 token 留在当前 shell 的 `BW_SESSION`；`bw-lock` 清理变量并锁定 CLI。提示符显示 `BW_SESSION` 是否存在，实际请求仍以 Bitwarden 的状态和响应为准，token 不写入历史或提示内容。
+先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将会话 token 留在当前 shell 的 `BW_SESSION`。`bw-lock` 清理变量并锁定 CLI。token 不写入命令历史或提示符，也不会传给提示符的 Git 查询和 zoxide。
 
 `nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
 

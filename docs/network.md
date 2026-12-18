@@ -110,7 +110,9 @@ sudo journalctl --namespace=network --disk-usage
 
 ## 临时排除应用与 shell
 
-`network-exclude` 让指定命令或交互 shell 通过原生物理网络出站，并使用返回真实地址的独立加密 DNS，同时保留当前工作目录、用户身份、环境变量与 SSH agent；进入交互式排除 shell 时，Starship 通过读取 `/proc/self/cgroup` 中的 `mullvad-exclusions` 标记在提示符前显示粗体红色 `[DIRECT]`：
+`network-exclude` 让指定命令或交互 shell 通过原生物理网络出站，并使用返回真实地址的独立加密 DNS，同时保留当前工作目录、用户身份、环境变量与 SSH agent。
+
+交互式 Bash 从 `/proc/self/cgroup` 判断当前 shell 是否位于[排除 cgroup](../scripts/network/mullvad_contract.json) `mullvad-exclusions`。处于排除范围时，[提示符](desktop.md#bash-提示符)最前面显示粗体红色 `[DIRECT]`。用 `exit` 可返回原来的 shell。
 
 ```sh
 network-exclude                         # 进入当前用户的排除 shell（提示符显示 [DIRECT]）

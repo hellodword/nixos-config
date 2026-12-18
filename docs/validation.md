@@ -86,7 +86,7 @@ nix run ./infra#ci -- evaluate \
 | 检查 | 负责验证 |
 | --- | --- |
 | `lint` | 源码格式、静态检查、工作流及配置文件语法，见[基础检查](#基础检查) |
-| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，`bat` `ro-full` 只读视图与 PTY 分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，以及全部声明式 Firejail `.profile` 与生产环境自由软件包的包装器、`.desktop`、自启及 D-Bus 入口校验 |
+| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，PTY 中的 Bash 提示符与 `bat` `ro-full` 只读视图和分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，以及全部声明式 Firejail `.profile` 与生产环境自由软件包的包装器、`.desktop`、自启及 D-Bus 入口校验 |
 | `backup` | 文件选取、持久状态、调度、通知、真实 Restic 增量备份的父快照与文件复用、恢复、独立策略、中断、锁与损坏检测 |
 | `vps` | 分别使用 laptop 客户端和 VPS 服务端的真实 Trojan/Hysteria2 认证、订阅授权与换钥、出口 DNS 并发应答与缓存隔离、原生客户端配置、Wrangler HTTPS 交付与客户端识别、证书 Worker 边界 |
 | `identity` | 公钥推导、已有身份自动注册、SSH 签名、Git 验签，以及换钥期间新旧身份共存 |
@@ -95,6 +95,8 @@ nix run ./infra#ci -- evaluate \
 | `configuration-*` | 四个场景的服务、会话、存储和持久目录属主契约。`full` 检查完整合成系统、SOPS 凭据清单与钱包 PAM unit，`laptop2` 求值真实主机，`headless` 关闭桌面、应用和生产力工具并核对最小系统默认关闭 Home Manager，`network-off` 强制关闭 `site.network.enable` |
 | `git-backup` | 临时 Git 仓库中的本地备份、远端推送和 `git signing` 在有无签名密钥配置时的仓库级开关行为 |
 | `e2e` | 构建全部 VM 检查结果，分工见下文 |
+
+`sandbox` 在 PTY 中加载 Home Manager 生成的 Bash 初始化脚本，分别验证 Kitty 和 VTE 的命令标记与目录上报。检查覆盖[提示符](desktop.md#bash-提示符)和已有钩子的退出状态、管道、命令耗时、空行、时钟回退和重复加载。临时 Git 工作树用于验证初始分支、detached HEAD 和本地备份目录的变化，同时检查路径和分支名按字面显示，Git 查询和 zoxide 收不到 Bitwarden 会话 token。
 
 例如，身份脚本的修改先运行：
 
