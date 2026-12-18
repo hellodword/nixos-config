@@ -1,7 +1,6 @@
 { inputs }:
 { hostPkgs, ... }:
 let
-  locker = import ../../nix/desktop-lock.nix { pkgs = hostPkgs; };
   violentmonkeyAddonId =
     inputs.reproducible-violentmonkey.lib.violentmonkeyBuildFirefoxXpiAddonArgs.addonId;
   wallpaperImages =
@@ -101,6 +100,7 @@ in
       ...
     }:
     let
+      locker = import ../../nix/desktop-lock.nix { inherit pkgs; };
       python = pkgs.python3.withPackages (p: [ p.selenium ]);
     in
     {
@@ -116,6 +116,14 @@ in
         ];
         emptyDiskImages = [ 1024 ];
       };
+      # The shortcut and swayidle both invoke desktop-lock with the guest's swaylock.
+      nixpkgs.overlays = [
+        (_: prev: {
+          swaylock = prev.writeShellScriptBin "swaylock" ''
+            exec ${prev.swaylock}/bin/swaylock --ready-fd 3 "$@" 3>"$XDG_RUNTIME_DIR/swaylock-ready"
+          '';
+        })
+      ];
       systemd.user.services.swayidle.serviceConfig.ExecStart =
         lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
       programs.firejail.enable = true;
@@ -180,21 +188,21 @@ in
     def process(name):
         return "pgrep -u 1000 -f " + shlex.quote(r"^([^ ]*/)?\.?" + re.escape(name) + r"(-wrapped)?( |$)")
 
-    def unlock(machine, screenshot=None):
+    lock_ready = "/run/user/1000/swaylock-ready"
+
+    def unlock(machine, screenshot, timeout):
         with machine.input_lock:
-            if machine.execute(process("swaylock"))[0] == 0:
-                machine.wait_until_succeeds(
-                    "pid=$(" + process("swaylock") + " | tail -n 1) && test -n \"$pid\" && grep -qE '/dev/shm/|memfd:' \"/proc/$pid/maps\" && "
-                    + machine.session_query("swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .type? != \"workspace\")] | length == 0'"),
-                    timeout=30,
-                )
-                time.sleep(0.25)
-                if screenshot:
-                    machine.screenshot(screenshot)
-                machine.send_key("ctrl-u", delay=key_delay)
-                machine.send_chars("synthetic-fixture-only", delay=key_delay)
-                machine.send_key("ret", delay=key_delay)
-                machine.wait_until_fails(process("swaylock"), timeout=30)
+            machine.wait_until_succeeds(
+                f"test -s {lock_ready} && " + process("swaylock") + " && "
+                + machine.session_query("swaymsg -t get_tree | jq -e '[.. | objects | select(.focused? == true and .type? != \"workspace\")] | length == 0'"),
+                timeout=timeout,
+            )
+            machine.screenshot(screenshot)
+            machine.send_key("ctrl-u", delay=key_delay)
+            machine.send_chars("synthetic-fixture-only", delay=key_delay)
+            machine.succeed(process("swaylock"))
+            machine.send_key("ret", delay=key_delay)
+            machine.wait_until_fails(process("swaylock"), timeout=30)
 
     layout_query = '[.[] | select(.active) | {key: .name, value: {active, scale, rect, current_mode, transform}}] | from_entries'
 
@@ -600,14 +608,14 @@ in
         click_eye(machine, "2d3436", "ecf0f1")
         machine.sleep(14)
         machine.fail(process("swaylock"))
+        machine.succeed(f"rm -f {lock_ready}")
         machine.send_key("meta_l-semicolon", delay=key_delay)
-        machine.wait_until_succeeds(process("swaylock"), timeout=30)
-        unlock(machine, screenshot="sway-manual-lock")
+        unlock(machine, "sway-manual-lock", timeout=30)
+        machine.succeed(f"rm {lock_ready}")
         click_eye(machine, "ecf0f1", "2d3436")
         machine.move_pointer(960, 540, 1920, 1080)
         machine.send_key("ctrl", delay=key_delay)
-        machine.wait_until_succeeds(process("swaylock"), timeout=25)
-        unlock(machine, screenshot="sway-idle-lock")
+        unlock(machine, "sway-idle-lock", timeout=25)
         machine.inhibit_idle()
         assert waybar_invocation(machine) == waybar_before_hotplug, "Waybar restarted during hotplug or locking"
 
