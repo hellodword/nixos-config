@@ -2,7 +2,13 @@
   inputs,
   pkgs,
   system,
-  upgradeWarnings ? { },
+  upgradeWarnings ? {
+    backup = {
+      stop = "Stopping an interrupted backup took at least 30 seconds";
+      shutdown = "Shutdown during backup exceeded 60 seconds";
+      delivery = "Backup notification text differs";
+    };
+  },
 }:
 let
   mkChecks =

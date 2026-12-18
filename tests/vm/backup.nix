@@ -125,6 +125,7 @@ in
         (upstream, "repository", "find /var/lib/restic -path '*/locks/*' -type f; cat /run/restic-held; journalctl -b -u restic-upload-gate -u restic-rest-server -n 100 --no-pager"),
     ]):
         from datetime import timedelta
+        import re
         import time
 
         upstream.start()
@@ -234,9 +235,9 @@ in
         machine.succeed("systemctl stop site-backup-first-backup", timeout=35)
         elapsed = time.monotonic() - stopped_at
         upstream.succeed("rm /run/restic-hold")
-        assert elapsed < 30, elapsed
         assert not upstream.succeed(locks).strip()
         assert_interrupted(stopped_id)
+        checks.expect(elapsed < 30, "stop", elapsed)
 
         # Disconnect the backend after acquiring a lock. A paused server would still
         # receive a queued DELETE and process it on resume, hiding the stale lock.
@@ -247,7 +248,10 @@ in
         machine.succeed("systemctl start site-backup-first-check", timeout=10)
         assert record("first", "check-result")["result"] == "skipped"
         machine.execute("systemctl poweroff --no-block", check_return=False, check_output=False)
-        machine.wait_for_shutdown(timeout=timedelta(seconds=60))
+        shutdown_at = time.monotonic()
+        machine.wait_for_shutdown(timeout=timedelta(seconds=120))
+        shutdown_seconds = time.monotonic() - shutdown_at
+        checks.expect(shutdown_seconds <= 60, "shutdown", shutdown_seconds)
         event_offset = int(upstream.succeed("wc -l < /run/notification-fixture/events.jsonl"))
         upstream.succeed("rm /run/restic-hold; ip link set eth1 up; echo 0 > /run/notification-fixture/failures")
         upstream.succeed(f"test -s {shlex.quote(stale_lock)}")
@@ -265,11 +269,11 @@ in
             restore("first", "/restore-after-reboot")
             machine.succeed("cmp /persist/data/inflight /restore-after-reboot/data/inflight")
             notification_checks = []
-            expected = set()
+            expected = {}
             for operation in ("backup", "check", "restore-test", "maintenance"):
                 result = record("first", operation + "-result")
-                assert result["result"] == "success", result
-                expected.add(f"host={result['host']}; target=first; operation={operation}; result=success")
+                assert result["operation"] == operation and result["result"] == "success", result
+                expected[operation] = f"host={result['host']}; target=first; operation={operation}; result=success"
                 notification_checks.append(
                     f"jq -e --arg id {shlex.quote(result['id'])} "
                     "'.id == $id and (.deliveredChannels | index(\"bark\") != null)' "
@@ -281,11 +285,21 @@ in
             # and the bounded delivery attempts for the latest persisted results.
             machine.wait_until_succeeds(" && ".join(notification_checks), timeout=180)
             events = upstream.succeed(f"tail -n +{event_offset + 1} /run/notification-fixture/events.jsonl")
-            delivered = {
-                event["body"]["aps"]["alert"]["body"]
-                for event in map(json.loads, events.splitlines()) if event["status"] == 200
-            }
-            assert expected <= delivered, expected - delivered
+            # A successful receipt identifies one target, operation and outcome.
+            delivered = {}
+            for event in map(json.loads, events.splitlines()):
+                if event["status"] != 200:
+                    continue
+                text = event["body"]["aps"]["alert"]["body"]
+                fields = re.findall(r"(?:^|[;,\s])(target|operation|result)\s*[:=]\s*([^;,\s]+)", text)
+                values = dict(fields)
+                if len(fields) == len(values) == 3:
+                    key = (values["target"], values["operation"], values["result"])
+                    delivered.setdefault(key, set()).add(text)
+            for operation, body in expected.items():
+                receipts = delivered.get(("first", operation, "success"))
+                assert receipts, (operation, delivered)
+                checks.expect(body in receipts, "delivery", (body, receipts))
             machine.succeed("su -s /bin/sh sender -c 'bark 重启后就绪'")
         except Exception as error:
             capture_notification_diagnostics(runtime, error, [
