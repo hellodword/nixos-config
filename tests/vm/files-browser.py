@@ -11,6 +11,33 @@ import sys
 from playwright.sync_api import expect, sync_playwright
 
 
+def watch_phone(user_password):
+    subprocess.run(["openssl", "pkcs12", "-in", "/tmp/phone.p12", "-passin", "pass:export-test-password",
+                    "-noenc", "-out", "/tmp/phone.pem"], check=True)
+    context = ssl.create_default_context(cafile="/tmp/ca.crt")
+    context.load_cert_chain("/tmp/phone.pem")
+    connection = http.client.HTTPSConnection("files.test", 8443, context=context, timeout=30)
+    try:
+        credentials = base64.b64encode(f"user:{user_password}".encode()).decode()
+        connection.request("GET", "/user/browser.txt", headers={"Authorization": "Basic " + credentials})
+        response = connection.getresponse()
+        assert response.status == 200 and response.read() == b"browser upload"
+        assert connection.sock is not None
+        Path("/tmp/device-connection-port").write_text(str(connection.sock.getsockname()[1]))
+        try:
+            assert connection.sock.recv(1) == b""
+        except ConnectionResetError:
+            pass
+        Path("/tmp/device-connection-closed").touch()
+    finally:
+        connection.close()
+
+
+if sys.argv[1] == "--watch-phone":
+    watch_phone(sys.argv[2])
+    sys.exit(0)
+
+
 chromium_bin, access_code, admin_password, user_password = sys.argv[1:5]
 
 with sync_playwright() as playwright:
@@ -36,29 +63,32 @@ with sync_playwright() as playwright:
     code.press("Backspace")
     code.press(access_code[3])
     expect(code).to_have_value(access_code)
-    page.get_by_role("button", name="打开分享").click()
+    with page.expect_response("**/_share/login") as login:
+        page.get_by_role("button", name="打开分享").click()
+    assert login.value.status == 204, login.value.status
+    cookies = [cookie for cookie in context.cookies() if cookie["name"] == "site_share"]
+    assert len(cookies) == 1 and cookies[0]["secure"] and cookies[0]["httpOnly"], cookies
+    profile_url = "https://files.test:8444/phone.mobileconfig"
+    response = context.request.get(profile_url)
+    assert response.status == 200, response.status
+    assert response.headers["content-type"] == "application/x-apple-aspen-config", response.headers
+    assert response.headers["cache-control"] == "no-store", response.headers
+    assert "sandbox" not in response.headers.get("content-security-policy", ""), response.headers
+    profile_bytes = response.body()
+    for filename in ("phone.p12", "server-ca.cer"):
+        response = context.request.get("https://files.test:8444/" + filename)
+        assert response.status == 200, response.status
+        Path("/tmp", filename).write_bytes(response.body())
     # Chromium verifies the HTTP handoff. The native installation prompt belongs to iOS.
-    with page.expect_download() as transfer, page.expect_request("**/phone.mobileconfig") as navigation:
+    with page.expect_download() as transfer, page.expect_request(profile_url) as navigation:
         page.get_by_role("link", name="phone.mobileconfig", exact=True).click()
     assert navigation.value.is_navigation_request() and navigation.value.method == "GET"
     download = transfer.value
     assert download.suggested_filename == "phone.mobileconfig", download.suggested_filename
     download.save_as("/tmp/phone.mobileconfig")
-    response = context.request.get(download.url)
-    assert response.status == 200, response.status
-    assert response.headers["content-type"] == "application/x-apple-aspen-config", response.headers
-    assert response.headers["cache-control"] == "no-store", response.headers
-    assert "sandbox" not in response.headers.get("content-security-policy", ""), response.headers
-    assert response.body() == Path("/tmp/phone.mobileconfig").read_bytes()
-    for filename in ("phone.p12", "server-ca.cer"):
-        response = context.request.get("https://files.test:8444/" + filename)
-        assert response.status == 200, response.status
-        Path("/tmp", filename).write_bytes(response.body())
-    cookies = [cookie for cookie in context.cookies() if cookie["name"] == "site_share"]
-    assert len(cookies) == 1 and cookies[0]["secure"] and cookies[0]["httpOnly"], cookies
+    assert Path("/tmp/phone.mobileconfig").read_bytes() == profile_bytes
     browser.close()
 
-profile_bytes = Path("/tmp/phone.mobileconfig").read_bytes()
 assert profile_bytes == Path("/tmp/single.mobileconfig").read_bytes()
 profile = plistlib.loads(profile_bytes)
 identities = [item for item in profile["PayloadContent"] if item["PayloadType"] == "com.apple.security.pkcs12"]
@@ -105,20 +135,3 @@ result = subprocess.check_output([
     "--user", f"user:{user_password}", "https://files.test:8443/user/browser.txt",
 ])
 assert result == b"browser upload", result
-
-subprocess.run(["openssl", "pkcs12", "-in", "/tmp/phone.p12", "-passin", "pass:export-test-password",
-                "-noenc", "-out", "/tmp/phone.pem"], check=True)
-context = ssl.create_default_context(cafile="/tmp/ca.crt")
-context.load_cert_chain("/tmp/phone.pem")
-connection = http.client.HTTPSConnection("files.test", 8443, context=context, timeout=120)
-credentials = base64.b64encode(f"user:{user_password}".encode()).decode()
-connection.request("GET", "/user/browser.txt", headers={"Authorization": "Basic " + credentials})
-assert connection.getresponse().read() == b"browser upload"
-Path("/tmp/device-connection-ready").touch()
-# The driver revokes this identity once it observes the open authenticated connection.
-try:
-    assert connection.sock.recv(1) == b""
-except ConnectionResetError:
-    pass
-finally:
-    connection.close()

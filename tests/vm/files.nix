@@ -72,11 +72,12 @@ in
     runtime = runpy.run_path("${inputs.infra.lib.testing.runtimePy}")
     with runtime["scenario"]([server, client], lambda: [
         (server, "files", "systemctl --failed --no-pager; journalctl -b -u 'site-files-*' -u 'site-httpserver*' -n 120 --no-pager"),
-        (client, "client", "ls -l /tmp; ip address; ip route; journalctl -b -u files-enrollment --no-pager -n 80"),
+        (client, "client", "ls -l /tmp; ip address; ip route; journalctl -b -u files-enrollment -u files-connection --no-pager -n 80"),
     ]):
         import json
         import re
         import shlex
+        import time
         import urllib.parse
 
         admin_pw = "admin$test-password"
@@ -263,25 +264,56 @@ in
             output = server.succeed("journalctl -u files-share --all -o cat --no-pager")
             code = re.findall(r"Access code: ([A-Z2-9]{4}-[A-Z2-9]{4}-[A-Z2-9]{4})", output)[-1]
             client.succeed(
-                "systemd-run --unit=files-enrollment --setenv=HOME=/root --setenv=PATH=/run/current-system/sw/bin "
+                "systemd-run --wait --unit=files-enrollment --setenv=HOME=/root --setenv=PATH=/run/current-system/sw/bin "
                 "python3 ${./files-browser.py} ${pkgs.chromium}/bin/chromium "
-                + shlex.quote(code) + " " + shlex.quote(admin_pw) + " " + shlex.quote(user_pw)
+                + shlex.quote(code) + " " + shlex.quote(admin_pw) + " " + shlex.quote(user_pw),
+                timeout=120,
             )
-            client.wait_until_succeeds("test -e /tmp/device-connection-ready || ! systemctl is-active --quiet files-enrollment", timeout=120)
-            client.succeed("test -e /tmp/device-connection-ready")
             assert "https://192.168.1.2:8444/" in output, output
             fingerprint = server.succeed("${pkgs.openssl}/bin/openssl x509 -in /var/lib/site-files/server.crt -noout -sha256 -fingerprint").strip().split("=", 1)[1]
             assert fingerprint in output, output
             stop_share(container)
-            server.succeed("site-files-client revoke phone")
-            client.wait_until_succeeds("! systemctl is-active --quiet files-enrollment", timeout=130)
-            client.succeed("test \"$(systemctl show -p ExecMainStatus --value files-enrollment)\" = 0")
-            server.succeed("systemctl restart site-files-web")
-            assert browser_read("user") == "browser upload"
+
+        def check_revoked_phone():
             assert "phone\trevoked" in server.succeed("site-files-client list")
-            status = client.succeed("curl --silent --show-error --cacert /tmp/ca.crt --cert-type P12 --cert /tmp/phone.p12:export-test-password -o /dev/null -w '%{http_code}' https://files.test:8443/")
-            assert status == "403", status
+            wait_for_file_services(user_pw)
             assert browser_read("user") == "browser upload"
+            status = client.succeed(
+                "curl --max-time 30 --silent --show-error --cacert /tmp/ca.crt "
+                "--cert-type P12 --cert /tmp/phone.p12:export-test-password "
+                "-o /dev/null -w '%{http_code}' https://files.test:8443/"
+            )
+            assert status == "403", status
+
+        with subtest("revoking a device closes its live connection and survives a web restart"):
+            client.succeed(
+                "systemd-run --unit=files-connection --setenv=PATH=/run/current-system/sw/bin "
+                "python3 ${./files-browser.py} --watch-phone " + shlex.quote(user_pw)
+            )
+            client.wait_until_succeeds(
+                "test -s /tmp/device-connection-port || ! systemctl is-active --quiet files-connection", timeout=30
+            )
+            port = int(client.succeed("cat /tmp/device-connection-port"))
+            client.succeed(
+                f"ss -Htn state established '( sport = :{port} and dport = :8443 )' | grep -q . "
+                "&& test ! -e /tmp/device-connection-closed"
+            )
+
+            # HAProxy expires idle keep-alive connections after 60 seconds.
+            started = time.monotonic()
+            server.succeed("site-files-client revoke phone", timeout=30)
+            remaining = 30 - (time.monotonic() - started)
+            assert remaining > 0, "phone revocation exceeded 30 seconds"
+            client.wait_until_succeeds(
+                "test -e /tmp/device-connection-closed || ! systemctl is-active --quiet files-connection",
+                timeout=remaining,
+            )
+            elapsed = time.monotonic() - started
+            client.succeed("test -e /tmp/device-connection-closed")
+            assert elapsed <= 30, elapsed
+            check_revoked_phone()
+            server.succeed("systemctl restart site-files-web")
+            check_revoked_phone()
 
         with subtest("HTTPS diagnostics describe the completed request"):
             body = "x" * 5000
