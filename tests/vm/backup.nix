@@ -130,7 +130,6 @@ in
         upstream.start()
         machine.start()
         upstream.wait_for_unit("restic-rest-server.service")
-        upstream.wait_for_open_port(8000)
         machine.wait_for_unit("multi-user.target")
         machine.succeed(
             "test \"$(cat /proc/sys/kernel/io_uring_disabled)\" = 1 && "
@@ -139,6 +138,11 @@ in
         )
         notification_smoke(machine, upstream, "${notificationPackages.python}/bin/python3", runtime)
         machine.succeed("mkdir -p /persist/data/Cache; echo important > /persist/data/document; echo disposable > /persist/data/Cache/blob; systemd-tmpfiles --create")
+        # The uninitialized repository has no config. Exercise the gate and REST server together.
+        machine.wait_until_succeeds(
+            "test \"$(curl -sS --max-time 5 -o /dev/null -w '%{http_code}' http://192.168.1.2:8000/first/config)\" = 404",
+            timeout=60,
+        )
         for target in ("first", "second", "third"):
             machine.succeed(f"RESTIC_PASSWORD_FILE=/etc/backup-test/password restic -r rest:http://192.168.1.2:8000/{target}/ init")
 
@@ -147,7 +151,7 @@ in
 
         def restore(target, destination):
             machine.succeed(f"RESTIC_PASSWORD_FILE=/etc/backup-test/password restic -r rest:http://192.168.1.2:8000/{target}/ restore latest --target {destination} --verify")
-            machine.succeed(f"cmp /persist/data/document {destination}/data/document; test ! -e {destination}/data/Cache")
+            machine.succeed(f"cmp /persist/data/document {destination}/data/document && test ! -e {destination}/data/Cache")
 
         def health():
             machine.succeed("systemctl start site-backup-status")
@@ -206,59 +210,83 @@ in
         machine.succeed("umount /persist/data/mounted; systemctl reset-failed site-backup-third-backup; systemctl start site-backup-third-backup")
         restore("third", "/restore-retry")
 
-        # Stop an upload only after its lock exists. Healthy transport lets Restic
-        # release that lock while the runner continues draining its diagnostics.
-        upstream.succeed("printf stop-upload > /run/restic-hold")
-        machine.succeed("dd if=/dev/urandom of=/persist/data/inflight bs=1M count=8 status=none; systemctl start --no-block site-backup-first-backup")
-        upstream.wait_until_succeeds("grep -Fx stop-upload /run/restic-held", timeout=60)
-        upstream.wait_until_succeeds("test -n \"$(find /var/lib/restic/first/locks -type f -print -quit)\"", timeout=30)
+        locks = "find /var/lib/restic/first/locks -type f -print -quit"
+
+        def hold_upload(marker):
+            assert not upstream.succeed(locks).strip()
+            upstream.succeed(f"printf %s {marker} > /run/restic-hold")
+            machine.succeed("systemctl start --no-block site-backup-first-backup")
+            upstream.wait_until_succeeds(f"grep -Fx {marker} /run/restic-held", timeout=60)
+            lock = upstream.succeed(locks).strip()
+            upstream.succeed(f"test -s {shlex.quote(lock)}")
+            job = record("first", "current")
+            assert job["operation"] == "backup" and job["result"] == "running", job
+            return job["id"], lock
+
+        def assert_interrupted(job_id):
+            result = record("first", "backup-result")
+            assert result["id"] == job_id and result["result"] == "interrupted", result
+            assert record("first", "backup-success") == evening
+
+        machine.succeed("dd if=/dev/urandom of=/persist/data/inflight bs=1M count=8 status=none")
+        stopped_id, _ = hold_upload("stop-upload")
         stopped_at = time.monotonic()
         machine.succeed("systemctl stop site-backup-first-backup", timeout=35)
+        elapsed = time.monotonic() - stopped_at
         upstream.succeed("rm /run/restic-hold")
-        assert time.monotonic() - stopped_at < 30
-        upstream.succeed("test -z \"$(find /var/lib/restic/first/locks -type f -print -quit)\"")
-        assert record("first", "backup-result")["result"] == "interrupted"
-        assert record("first", "backup-success") == evening
+        assert elapsed < 30, elapsed
+        assert not upstream.succeed(locks).strip()
+        assert_interrupted(stopped_id)
 
         # Disconnect the backend after acquiring a lock. A paused server would still
         # receive a queued DELETE and process it on resume, hiding the stale lock.
         # Another operation for the same repository skips immediately instead of queuing.
-        upstream.succeed("printf poweroff-upload > /run/restic-hold")
-        machine.succeed("systemctl start --no-block site-backup-first-backup")
-        upstream.wait_until_succeeds("grep -Fx poweroff-upload /run/restic-held", timeout=60)
-        upstream.wait_until_succeeds("test -n \"$(find /var/lib/restic/first/locks -type f -print -quit)\"", timeout=30)
+        poweroff_id, stale_lock = hold_upload("poweroff-upload")
+        assert poweroff_id != stopped_id
         upstream.succeed("ip link set eth1 down")
         machine.succeed("systemctl start site-backup-first-check", timeout=10)
         assert record("first", "check-result")["result"] == "skipped"
         machine.execute("systemctl poweroff --no-block", check_return=False, check_output=False)
         machine.wait_for_shutdown(timeout=timedelta(seconds=60))
+        event_offset = int(upstream.succeed("wc -l < /run/notification-fixture/events.jsonl"))
         upstream.succeed("rm /run/restic-hold; ip link set eth1 up; echo 0 > /run/notification-fixture/failures")
-        upstream.succeed("test -n \"$(find /var/lib/restic/first/locks -type f -print -quit)\"")
+        upstream.succeed(f"test -s {shlex.quote(stale_lock)}")
         machine.start()
         machine.wait_for_unit("multi-user.target")
         machine.succeed("date -s '2027-03-16 13:40:00 UTC'")
-        assert record("first", "backup-result")["result"] == "interrupted"
-        assert record("first", "backup-success") == evening
+        assert_interrupted(poweroff_id)
         assert health()["first"]["backup"]["state"] == "fresh"
         try:
-            machine.wait_until_succeeds("su -s /bin/sh sender -c 'bark 重启后就绪'", timeout=180)
-            machine.succeed("rm /persist/data/inflight; systemctl start site-backup-first-backup")
+            machine.succeed("systemctl start site-backup-first-backup")
             # A leftover shared backup lock permits another backup. The next exclusive
             # check exercises exit-11 recovery and removes that dead owner's lock.
             machine.succeed("systemctl start site-backup-first-check")
-            assert record("first", "check-result")["result"] == "success"
-            upstream.succeed("test -z \"$(find /var/lib/restic/first/locks -type f -print -quit)\"")
+            assert not upstream.succeed(locks).strip()
             restore("first", "/restore-after-reboot")
-            latest = record("first", "backup-result")["id"]
-            notification_checks = [
-                "test $(jq -r .id /var/lib/site-backup-first/backup-notification.json) = " + latest,
-                "jq -e '.deliveredChannels | index(\"bark\") != null' /var/lib/site-backup-first/backup-notification.json",
-            ]
+            machine.succeed("cmp /persist/data/inflight /restore-after-reboot/data/inflight")
+            notification_checks = []
+            expected = set()
+            for operation in ("backup", "check", "restore-test", "maintenance"):
+                result = record("first", operation + "-result")
+                assert result["result"] == "success", result
+                expected.add(f"host={result['host']}; target=first; operation={operation}; result=success")
+                notification_checks.append(
+                    f"jq -e --arg id {shlex.quote(result['id'])} "
+                    "'.id == $id and (.deliveredChannels | index(\"bark\") != null)' "
+                    f"/var/lib/site-backup-first/{operation}-notification.json"
+                )
             for target in ("first", "second", "third"):
                 notification_checks.append(f"test -z \"$(find /var/lib/site-backup-{target} -name '*-pending.json' -print -quit)\"")
             # One deadline covers the retry timer, its scheduling accuracy
             # and the bounded delivery attempts for the latest persisted results.
             machine.wait_until_succeeds(" && ".join(notification_checks), timeout=180)
+            events = upstream.succeed(f"tail -n +{event_offset + 1} /run/notification-fixture/events.jsonl")
+            delivered = {
+                event["body"]["aps"]["alert"]["body"]
+                for event in map(json.loads, events.splitlines()) if event["status"] == 200
+            }
+            assert expected <= delivered, expected - delivered
+            machine.succeed("su -s /bin/sh sender -c 'bark 重启后就绪'")
         except Exception as error:
             capture_notification_diagnostics(runtime, error, [
                 (machine, "backup-state", "find /var/lib/site-backup-* -maxdepth 1 -name '*.json' -print -exec cat {} +"),
@@ -269,9 +297,6 @@ in
             raise
         for target in ("first", "second", "third"):
             machine.succeed(f"test $(stat -c %a /var/lib/site-backup-{target}) = 700")
-        notifications = [json.loads(line) for line in upstream.succeed("cat /run/notification-fixture/events.jsonl").splitlines()]
-        bodies = [str(event["body"]) for event in notifications]
-        assert all(any(f"operation={operation}; result=success" in body for body in bodies) for operation in ("backup", "check", "restore-test", "maintenance"))
         machine.succeed("systemctl start site-backup-status; backup-status --json > /tmp/backup-status.json")
         machine.copy_from_machine("/tmp/backup-status.json")
   '';

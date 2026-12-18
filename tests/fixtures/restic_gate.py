@@ -23,19 +23,6 @@ class Handler(BaseHTTPRequestHandler):
                     return None
 
             operation = holding()
-            if self.command == "POST" and "/data/" in self.path and operation is not None:
-                with self.marker_lock:
-                    entered = Path("/run/restic-held")
-                    pending = entered.with_suffix(".pending")
-                    pending.write_text(operation)
-                    pending.replace(entered)
-                deadline = time.monotonic() + 120
-                while holding() == operation:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("upload gate was not released: " + operation)
-                    # A cancelled upload may still have body bytes queued. The
-                    # controller clears the gate after the service has stopped.
-                    time.sleep(0.05)
             upstream.putrequest(self.command, self.path, skip_host=True, skip_accept_encoding=True)
             for key, value in self.headers.items():
                 if key.lower() not in ("connection", "transfer-encoding"):
@@ -48,6 +35,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise ConnectionError("upload client disconnected")
                 upstream.send(block)
                 remaining -= len(block)
+                # Hold a partial upload after forwarding data to the repository.
+                if operation and remaining and self.command == "POST" and self.path.startswith("/first/data/"):
+                    with self.marker_lock:
+                        entered = Path("/run/restic-held")
+                        pending = entered.with_suffix(".pending")
+                        pending.write_text(operation)
+                        pending.replace(entered)
+                    deadline = time.monotonic() + 120
+                    while holding() == operation:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError("upload gate was not released: " + operation)
+                        # A cancelled upload may still have body bytes queued. The
+                        # controller clears the gate after the service has stopped.
+                        time.sleep(0.05)
+                    operation = None
             response = upstream.getresponse()
             self.send_response(response.status)
             for key, value in response.getheaders():
