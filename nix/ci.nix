@@ -37,8 +37,24 @@ let
     oranc = self.packages.${system}.oranc;
     ci-tools = inputs.infra.packages.${system}.ci-tools;
   };
+
+  upgradeChecks = builtins.mapAttrs (_: value: value.upgrade or value);
+  upgradeScope =
+    _: scope:
+    scope
+    // {
+      build = upgradeChecks (scope.build // { inherit (checks) lint; });
+      vmGroups = map (group: group // { checks = upgradeChecks group.checks; }) scope.vmGroups;
+    };
+  projectWithUpgrades =
+    spec:
+    mkProject spec
+    // {
+      upgradeScopes =
+        (mkProject (spec // { scopes = builtins.mapAttrs upgradeScope spec.scopes; })).scopes;
+    };
 in
-mkProject {
+projectWithUpgrades {
   flake = self;
   inherit inputs cacheConfig;
   defaultScope = "laptop";

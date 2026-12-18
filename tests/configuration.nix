@@ -56,6 +56,7 @@ let
       };
     };
     headless = {
+      warning = "Headless configuration or minimal system defaults are incompatible";
       module.site = {
         desktop.enable = lib.mkForce false;
         apps.enable = lib.mkForce false;
@@ -68,6 +69,7 @@ let
       };
     };
     network-off = {
+      warning = "Configuration with networking disabled is incompatible";
       module.site.network.enable = lib.mkForce false;
       expected = {
         dns = false;
@@ -106,6 +108,12 @@ let
         sessions = lib.optional config.programs.sway.enable "sway";
       };
       expected = defaults // (spec.expected or { });
+      requiredFields = attrs: removeAttrs attrs (builtins.attrNames spec.expected);
+      minimalDefault = name != "headless" || !minimalHeadless.config.site.home.enable;
+      mismatch = "${name}: system configuration differs from the expected combination";
+      systems = [ config ] ++ lib.optional (name == "headless") minimalHeadless.config;
+      combination = builtins.deepSeq [ actual minimalDefault ] (actual == expected && minimalDefault);
+      job = "configuration-${name}";
       ownershipValid = lib.all (
         persistence:
         lib.all (
@@ -114,9 +122,7 @@ let
         ) persistence.directories
       ) (builtins.attrValues config.environment.persistence);
     in
-    assert lib.assertMsg (
-      actual == expected
-    ) "${name}: expected ${builtins.toJSON expected}, got ${builtins.toJSON actual}";
+    assert lib.assertMsg (spec ? warning -> requiredFields actual == requiredFields expected) mismatch;
     assert lib.assertMsg ownershipValid "${name}: persistence refers to an unknown user or group";
     assert lib.assertMsg (
       config.site.core.enable
@@ -138,38 +144,61 @@ let
       config.site.network.enable
       -> builtins.elem "site-network-address-family.service" config.systemd.services.site-network-connect.after
     ) "${name}: the address family must be initialized before site-network-connect.service";
-    assert lib.assertMsg (
-      name != "headless" || !minimalHeadless.config.site.home.enable
-    ) "minimal headless system should leave site.home.enable disabled";
-    builtins.deepSeq
-      [
-        config.system.build.toplevel.drvPath
-        (if name == "headless" then minimalHeadless.config.system.build.toplevel.drvPath else "")
-      ]
-      (
-        if name != "full" then
-          pkgs.writeTextFile {
-            name = "configuration-${name}.json";
-            text = builtins.toJSON { inherit name actual; };
-            checkPhase = lib.optionalString (name == "laptop2") ''
-              test -s ${config.systemd.units."nftables.service".unit}/nftables.service
-            '';
-          }
-        else
-          pkgs.runCommand "configuration-${name}.json"
-            {
-              scenario = pkgs.writeText "scenario.json" (builtins.toJSON { inherit name actual; });
-              credentials = config.system.build.sops-nix-manifest;
-              loginCredentials = config.system.build.sops-nix-users-manifest;
-              userUnits = config.environment.etc."systemd/user".source;
+    builtins.deepSeq (map (cfg: cfg.system.build.toplevel.drvPath) systems) (
+      let
+        strict =
+          assert lib.assertMsg (actual == expected) mismatch;
+          assert lib.assertMsg minimalDefault
+            "minimal headless system should leave site.home.enable disabled";
+          if name != "full" then
+            pkgs.writeTextFile {
+              name = "${job}.json";
+              text = builtins.toJSON { inherit name actual; };
+              checkPhase = lib.optionalString (name == "laptop2") ''
+                test -s ${config.systemd.units."nftables.service".unit}/nftables.service
+              '';
             }
-            ''
-              cp "$scenario" "$out"
-              test -f "$userUnits/plasma-kwallet-pam.service"
-              ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$credentials"
-              ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$loginCredentials"
-            ''
-      );
+          else
+            pkgs.runCommand "configuration-${name}.json"
+              {
+                scenario = pkgs.writeText "scenario.json" (builtins.toJSON { inherit name actual; });
+                credentials = config.system.build.sops-nix-manifest;
+                loginCredentials = config.system.build.sops-nix-users-manifest;
+                userUnits = config.environment.etc."systemd/user".source;
+              }
+              ''
+                cp "$scenario" "$out"
+                test -f "$userUnits/plasma-kwallet-pam.service"
+                ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$credentials"
+                ${config.sops.validationPackage}/bin/sops-install-secrets -check-mode=sopsfile "$loginCredentials"
+              '';
+      in
+      if !(spec ? warning) then
+        strict
+      else
+        import ./upgrade.nix
+          {
+            inherit pkgs job;
+            warnings.combination = spec.warning;
+          }
+          (
+            mode:
+            if mode.upgrade then
+              pkgs.runCommand job { nativeBuildInputs = [ pkgs.python3 ]; } ''
+                mkdir -p "$out"
+                python3 - "$out" <<'PY'
+                from runpy import run_path
+                import sys
+
+                checks = run_path("${mode.module}")["checks"]
+                checks.expect(${if combination then "True" else "False"}, "combination")
+                checks.write(sys.argv[1])
+                PY
+              ''
+            else
+              lib.lazyDerivation { derivation = strict; }
+          )
+    );
 in
 lib.mapAttrs' (name: spec: lib.nameValuePair "configuration-${name}" (evaluate name spec)) cases
 // {
