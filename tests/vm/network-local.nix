@@ -9,6 +9,33 @@ let
   oranc = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.oranc;
   cachePayload = pkgs.writeText "network-cache-payload" "shared host cache content\n";
   cacheURI = "http://${caches.local.listen}/cache.test.nix:5000/synthetic/network-cache";
+  pruneImage = pkgs.dockerTools.buildLayeredImage {
+    name = "cache-prune";
+    tag = "test";
+    contents = [
+      pkgs.busybox
+      (pkgs.writeScriptBin "devcontainer-runtime" ''
+        #!/bin/sh
+        set -eu
+        test "$*" = "prune-caches --idle"
+        test "$(ls /sys/class/net)" = lo
+        cd /var/cache/fixture
+        grep -Fx expired stale
+        rm stale
+      '')
+    ];
+    config.User = "1000:100";
+    config.Labels."devcontainers.nix.cache-layout" = builtins.toJSON {
+      version = 1;
+      mounts = [
+        {
+          id = "fixture";
+          target = "/var/cache/fixture";
+          mode = "0700";
+        }
+      ];
+    };
+  };
   containerImage = pkgs.dockerTools.buildLayeredImage {
     name = "network-workflow";
     tag = "test";
@@ -93,6 +120,7 @@ in
         notification.credentials
       ];
       site.containers.enable = true;
+      site.containers.sharedCachePrune.image = "${pruneImage.imageName}:${pruneImage.imageTag}";
       site.network = {
         dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
         runtimeRouteDirectory = "/var/lib/network-policy/route.d";
@@ -197,6 +225,7 @@ in
     def container_start():
         client.wait_for_unit("site-container-network.service")
         client.succeed("docker load -i ${containerImage}", timeout=120)
+        client.succeed("docker load -i ${pruneImage}", timeout=60)
         client.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
         client.succeed(compose_command + " up -d", timeout=60)
 
@@ -313,7 +342,15 @@ in
                 harness.audit_ingress()
             finally:
                 target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
+            harness.user(
+                "set -eu; cd ~/.local/state/devcontainers/cache; mkdir -p -m700 fixture unrelated; "
+                "echo expired > fixture/stale; echo current > fixture/keep; echo unrelated > unrelated/stale"
+            )
             client.succeed("systemctl start site-devcontainer-cache-prune.service", timeout=60)
+            harness.user(
+                "set -eu; cd ~/.local/state/devcontainers/cache; test ! -e fixture/stale; "
+                "grep -Fx current fixture/keep; grep -Fx unrelated unrelated/stale"
+            )
 
         def local_access():
             target.succeed("curl --noproxy '*' --max-time 6 -fsS http://192.168.1.10:18080/lan | grep -Fx 192.168.1.30")
