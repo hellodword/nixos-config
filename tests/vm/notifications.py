@@ -78,33 +78,57 @@ def exercise_notifications(machine, upstream, python):
     machine.wait_for_unit("haproxy.service")
     machine.wait_for_unit("docker-site-apprise.service")
     machine.wait_for_unit("docker-site-bark.service")
+    # An empty payload reaches API validation without dispatching a notification.
+    api_probe = (
+        "test \"$(curl --max-time 5 -sS --unix-socket /run/site-notifications/send.sock "
+        "-o /dev/null -w '%{http_code}' --data '{}' http://localhost/notify/local)\" = 400"
+    )
+    machine.wait_until_succeeds("su -s /bin/sh sender -c " + shlex.quote(api_probe), timeout=180)
+    bark_probe = "import requests; r = requests.get('http://bark:8080/healthz', timeout=5); assert r.status_code == 200 and r.text == 'ok'"
+    machine.wait_until_succeeds(f"docker exec site-apprise {python} -c {shlex.quote(bark_probe)}", timeout=180)
+
+    event_count = 0
+
+    def send(arguments, channel, statuses):
+        nonlocal event_count
+        command = "su -s /bin/sh sender -c " + shlex.quote(shlex.join(arguments))
+        code, output = machine.execute(command)
+        delivered = statuses[-1] == 200
+        assert code == (0 if delivered else 1), (code, output)
+        [result] = json.loads(output)["channels"]
+        assert result["channel"] == channel and result["delivered"] is delivered, result
+        if not delivered:
+            assert result["httpStatus"] == 424, result
+        lines = upstream.succeed(f"tail -n +{event_count + 1} /run/notification-fixture/events.jsonl")
+        events = [json.loads(line) for line in lines.splitlines()]
+        event_count += len(events)
+        assert [event["status"] for event in events] == statuses, events
+        assert result["attempts"] == len(events), (result, events)
+        return events
+
+    def bark(arguments, body, title="bark", group="bark", sound="1107", *, failure=False):
+        for event in send(["bark", *arguments], "bark", [500, 500, 500] if failure else [200]):
+            assert event["path"] == "/3/device/synthetic-apns-token", event
+            payload = event["body"]["aps"]
+            assert (payload["alert"]["title"], payload["alert"]["body"]) == (title, body), payload
+            assert payload["thread-id"] == group and payload["sound"] == sound, payload
+
     cases = (
         (["中文正文：单参数"], "中文正文：单参数", "bark", "bark", "1107"),
         (["标题", "中文正文：双参数"], "中文正文：双参数", "标题", "标题", "1107"),
         (["工作", "标题", "中文正文：三参数"], "中文正文：三参数", "标题", "工作", "1107"),
         (["工作", "标题", "中文正文：四参数", "glass"], "中文正文：四参数", "标题", "工作", "glass.caf"),
     )
-    for index, (arguments, body, title, group, sound) in enumerate(cases):
-        command = "su -s /bin/sh sender -c " + shlex.quote(shlex.join(["bark", *arguments]))
-        # Readiness is the first real delivery through the ordinary user's socket.
-        output = machine.wait_until_succeeds(command, timeout=180) if index == 0 else machine.succeed(command)
-        result = json.loads(output)
-        assert result["channels"][0]["delivered"], result
-        events = [json.loads(line) for line in upstream.succeed("cat /run/notification-fixture/events.jsonl").splitlines()]
-        delivered = [event for event in events if event["status"] == 200
-                     and event["body"].get("aps", {}).get("alert", {}).get("body") == body]
-        assert delivered, (body, events)
-        for event in delivered:
-            payload = event["body"]["aps"]
-            assert (payload["alert"]["title"], payload["alert"]["body"]) == (title, body), payload
-            assert payload["thread-id"] == group and payload["sound"] == sound, payload
-    machine.succeed("su -s /bin/sh sender -c 'site-notify send --channel wecom --title 测试 企业微信'")
-    # Retry only a bounded number of times and preserve the nonzero delivery result.
+    for case in cases:
+        bark(*case)
+    [wecom] = send(["site-notify", "send", "--channel", "wecom", "--title", "测试", "企业微信"], "wecom", [200])
+    assert wecom["path"] == "/cgi-bin/webhook/send?key=synthetic-webhook-token", wecom
+    assert wecom["body"]["msgtype"] == "text", wecom
+    assert wecom["body"]["text"]["content"].splitlines() == ["测试", "企业微信"], wecom
+
     upstream.succeed("echo 3 > /run/notification-fixture/failures")
-    code, output = machine.execute("su -s /bin/sh sender -c 'bark 暂时失败'")
-    delivery = json.loads(output)
-    assert code != 0 and delivery["channels"][0]["attempts"] == 3, delivery
-    machine.succeed("su -s /bin/sh sender -c 'bark 已恢复'")
+    bark(["暂时失败"], "暂时失败", failure=True)
+    bark(["已恢复"], "已恢复")
 
     machine.fail("su -s /bin/sh outsider -c 'bark 无发送权限'")
     machine.fail("su -s /bin/sh sender -c 'cat /run/notification-fixture-token'")
