@@ -216,8 +216,8 @@ def current_vm_results(manifest, events, pass_name):
     return evaluate_group_targets(manifest, events, pass_name, vm_only=True)
 
 
-def upgrade_declarations(groups, inventory):
-    """Match the complete job list against the original nix-eval-jobs records."""
+def upgrade_declarations(manifest, inventory):
+    """Match scheduled targets to nix-eval-jobs and the private cache policy."""
     jobs = {}
     warnings = {}
     for item in inventory:
@@ -234,12 +234,30 @@ def upgrade_declarations(groups, inventory):
             ):
                 raise RuntimeError(f"Invalid upgrade check declaration: {name}")
             warnings[name] = allowed
-    for group in groups:
+    private = (manifest.get("cache") or {}).get("privateBuilds") or []
+    roots = {drv for drv, _ in jobs.values()} | {item["drv"] for item in private}
+    if set(manifest.get("roots") or []) != roots:
+        raise RuntimeError("Upgrade roots do not match the declared builds")
+
+    def private_targets(entries):
+        return sorted((e["name"], e["drv"], sorted(e["outputs"])) for e in entries)
+
+    for group in manifest["groups"]:
         if group["name"] == "private":
+            entries = group["entries"]
+            if (
+                not private or group["vm"] is not None
+                or any(e.get("vm") or e.get("prepares") or not e["outputs"] for e in entries)
+                or private_targets(entries) != private_targets(private)
+            ):
+                raise RuntimeError("Scheduled private builds disagree with the cache policy")
+            private = []
             continue
         for entry in group["entries"]:
             if jobs.pop(entry["name"], None) != (entry["drv"], sorted(entry["outputs"])):
                 raise RuntimeError(f"Manifest disagrees with evaluation for {entry['name']}")
+    if private:
+        raise RuntimeError("Missing private build group in upgrade manifest")
     if jobs:
         raise RuntimeError("Unscheduled jobs in upgrade evaluation")
     return warnings
@@ -269,7 +287,7 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
     ):
         raise RuntimeError("Upgrade manifest does not match the prepared candidate")
     inventory = read_records(state / "evaluation.jsonl", complete=True)
-    if not inventory or upgrade_declarations(manifest["groups"], inventory) != upgrade["warnings"]:
+    if not inventory or upgrade_declarations(manifest, inventory) != upgrade["warnings"]:
         raise RuntimeError("Upgrade declarations do not match the candidate evaluation")
 
     vm_groups = [group["name"] for group in manifest["groups"] if group["vm"]]

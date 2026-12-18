@@ -580,7 +580,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
             manifest_payload["upgrade"] = {
                 "head": candidate["head"], "lane": candidate["lane"],
                 "prechecks": plan["prechecks"],
-                "warnings": upgrade_declarations(resolved_groups, results.values()),
+                "warnings": upgrade_declarations(manifest_payload, results.values()),
             }
         temporary = destination.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(manifest_payload, indent=2) + "\n")

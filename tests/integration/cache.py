@@ -318,6 +318,7 @@ def check_upgrade_cache(work, entry, secret, public):
     candidate = {"head": "a" * 40, "lane": "fixture", "scope": "default"}
     manifest = {
         "scope": candidate["scope"],
+        "roots": [entry["drv"]],
         "upgrade": {
             "head": candidate["head"], "lane": candidate["lane"],
             "prechecks": {},
