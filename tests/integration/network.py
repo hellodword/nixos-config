@@ -4,7 +4,7 @@ import argparse
 import contextlib
 import copy
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import ipaddress
 from pathlib import Path
@@ -19,7 +19,9 @@ import dns.message
 
 from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port
-from tests.fixtures.network_fixture import http_server, socks_server, socks_http, serve, proxy_process, wait_for_proxy
+from tests.fixtures.network_fixture import (
+    TCPServer, TCPServer6, http_server, socks_server, socks_http, serve, proxy_process, wait_for_proxy,
+)
 
 
 from tests.support import load_script
@@ -263,8 +265,16 @@ def main():
                 groups[group]["upstreams"].append({"protocol": protocol, "address": "127.0.0.1", "port": port, "serverName": "resolver.test"})
                 if group == "global":
                     global_ports.append(port)
-        origin = stack.enter_context(http_server())
-        stack.enter_context(http_server("::1", origin))
+        direct_calls = []
+        class Origin(BaseHTTPRequestHandler):
+            def do_GET(self):
+                direct_calls.append(self.headers["Host"])
+                self.send_response_only(200)
+                self.send_header("Content-Length", "6")
+                self.end_headers()
+                self.wfile.write(b"direct")
+        origin = stack.enter_context(serve(TCPServer(("127.0.0.1", 0), Origin))).server_address[1]
+        stack.enter_context(serve(TCPServer6(("::1", origin), Origin)))
         proxy_context = socks_server(global_ports, origin)
         proxy, proxy_calls = proxy_context.__enter__()
         stack.callback(proxy_context.__exit__, None, None, None)
@@ -381,12 +391,13 @@ def main():
                 assert socks_http(mixed, "connection.direct.test", origin) == "proxy"
                 assert socks_http(mixed, "127.0.0.1", origin) == "proxy"
                 forwarded = [call for call in proxy_calls if call[1] == origin]
+                assert "a.direct.test" in direct_calls and forwarded
+                direct_calls.clear()
                 for domain in ("blocked.test", "x.blocked.test"):
                     try:
                         socks_http(mixed, domain, origin)
                     except EOFError as error:
                         assert str(error) == "connection closed without an HTTP response", error
-                        assert [call for call in proxy_calls if call[1] == origin] == forwarded
                     else:
                         raise AssertionError("blocked connection reached an origin")
                 assert dns_test.marker(dns_test.query(front, "route.proxy.test")) == "127.0.0.1"
@@ -408,6 +419,8 @@ def main():
                 process.wait(timeout=5)
                 assert dns_test.query(front, "allfail-without-process.proxy.test").rcode() == 2
                 assert dns_test.marker(dns_test.query(front, "direct-without-process.direct.test")) == "127.0.0.1"
+                assert not direct_calls, direct_calls
+                assert [call for call in proxy_calls if call[1] == origin] == forwarded
 
         except BaseException:
             print((root / "sing-box.log").read_text()[-10000:], file=sys.stderr, flush=True)

@@ -124,7 +124,7 @@ nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets
 
 [DNS 夹具](../tests/fixtures/dns_stack.py) 在同一个 30 秒期限内等待 dnstap 套接字和四条解析路径就绪。普通入口与 bootstrap 入口都要通过 UDP、TCP 返回成功且非空的应答。启动及场景结束时核对各子进程，失败时将日志写到 stderr，退出时回收进程。
 
-竞速测试等各路上游都收到同一查询后，先放行错误响应。快速返回的 SERVFAIL 不能抢先结束查询，NXDOMAIN 和 NODATA 是有效结果，全部上游失败时须返回 SERVFAIL。分流检查核对 DNS 上游实际看到的来源和 SOCKS 出口收到的目标。禁止访问时须收到明确的 SOCKS 拒绝，且出口没有对应请求。连接中断或响应截断不能证明策略生效。
+竞速测试等各路上游都收到同一查询后，先放行错误响应。快速返回的 SERVFAIL 不能抢先结束查询，NXDOMAIN 和 NODATA 是有效结果，全部上游失败时须返回 SERVFAIL。分流检查核对 DNS 上游实际看到的来源和 SOCKS 出口收到的目标。PCDN 和仅 IPv4 模式下的 IPv6 目标须在 SOCKS CONNECT 时被明确拒绝，代理出口收不到对应请求。`blocked.test` 及其子域须在 CONNECT 成功并发出 HTTP 请求后零字节断开，且直连源站和代理出口都收不到对应请求。连接中断或响应截断不能单独证明策略生效。
 
 ## 完整验收与计时
 
