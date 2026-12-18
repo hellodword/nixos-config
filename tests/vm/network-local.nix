@@ -399,18 +399,38 @@ in
                 harness.blocked_ingress(wan_node, wan_ip, "192.168.1.10", 1716, udp=True)
             harness.audit_ingress()
 
-        def assert_bark_delivered(message):
-            notification_events = [
+        def check_bark(message, *, recovery=False, timeout=180):
+            log = "/run/notification-fixture/events.jsonl"
+            offset = int(target.succeed(f"if test -f {log}; then wc -l < {log}; else echo 0; fi"))
+            command = "su -s /bin/sh sender -c " + shlex.quote("bark " + message)
+            if recovery:
+                code, output = client.execute(command, timeout=timeout)
+            else:
+                output = client.wait_until_succeeds(command, timeout=timeout)
+                code = 0
+            [result] = json.loads(output)["channels"]
+            assert result["channel"] == "bark", result
+            if recovery and code == 1:
+                assert result["delivered"] is False and result["attempts"] == 3, result
+                assert result["httpStatus"] in (None, 424), result
+                # Exercise the TLS simulator from the designated exit independently of Bark.
+                upstream.succeed(
+                    "${pkgs.curl}/bin/curl --noproxy '*' --max-time 10 -fsS --cacert ${notification.ca} "
+                    "--resolve api.push.apple.com:443:198.51.100.30 "
+                    "--data '{}' https://api.push.apple.com/fixture-health"
+                )
+            events = [
                 json.loads(line)
-                for line in target.succeed("cat /run/notification-fixture/events.jsonl").splitlines()
+                for line in target.succeed(f"tail -n +{offset + 1} {log}").splitlines()
             ]
-            delivered = [
-                event
-                for event in notification_events
-                if event["status"] == 200
-                and event["body"].get("aps", {}).get("alert", {}).get("body") == message
-            ]
-            assert delivered and all(event["peer"] == "192.168.1.20" for event in delivered), (message, delivered)
+            assert events and all(event["peer"] == "192.168.1.20" and event["status"] == 200
+                                  for event in events), events
+            if recovery and code == 1:
+                assert len(events) == 1 and events[0]["path"] == "/fixture-health", events
+                checks.expect(False, "notification_recovery", (message, result))
+            else:
+                delivered = any(event["body"]["aps"]["alert"]["body"] == message for event in events)
+                assert code == 0 and result["delivered"] is True and delivered, (message, result, events)
 
         def local_ipv4_healthy():
             client.wait_until_succeeds("network-ipv6 status", timeout=60)
@@ -501,17 +521,15 @@ in
 
         client.wait_for_unit("docker-site-apprise.service")
         client.wait_for_unit("docker-site-bark.service")
-        client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 首次启动通知'", timeout=180)
-        assert_bark_delivered("首次启动通知")
-        runpy.run_path("${./notifications.py}")["check_notification_containers"](client)
+        check_bark("首次启动通知")
+        runpy.run_path("${./notifications.py}")["check_notification_containers"](client, checks)
         client.succeed("systemctl stop site-notification-network.service")
         notification_network = client.succeed("docker network inspect -f '{{.Id}}' site-notifications")
         client.succeed("docker network create disposable-workflow; systemctl start docker-prune.service", timeout=120)
         client.fail("docker network inspect disposable-workflow")
         assert client.succeed("docker network inspect -f '{{.Id}}' site-notifications") == notification_network
         client.succeed("systemctl start site-notification-network.service", timeout=120)
-        client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 分流出口通知'", timeout=180)
-        assert_bark_delivered("分流出口通知")
+        check_bark("分流出口通知", recovery=True)
 
         with subtest("Docker bridges and unauthenticated Tailscale follow network-ipv6 mode transitions"):
             harness.traffic_checkpoint("transition")
@@ -547,8 +565,7 @@ in
         container_local()
         container_web(ipv6=True)
         shared_cache(cache_nar_hash)
-        client.wait_until_succeeds("su -s /bin/sh sender -c 'bark 容器服务恢复'", timeout=90)
-        assert_bark_delivered("容器服务恢复")
+        check_bark("容器服务恢复", recovery=True, timeout=90)
 
         with subtest("Tailscale crash or stop never disrupts host, container, DNS, or notification traffic"):
             client.succeed(
@@ -565,8 +582,7 @@ in
                 client.succeed("systemctl stop tailscaled")
                 harness.healthy()
                 container_local()
-                client.wait_until_succeeds("su -s /bin/sh sender -c 'bark Tailscale异常隔离'", timeout=90)
-                assert_bark_delivered("Tailscale异常隔离")
+                check_bark("Tailscale异常隔离", timeout=90)
             finally:
                 client.succeed(
                     "rm -f /run/systemd/system/tailscaled.service.d/crash-test.conf; "

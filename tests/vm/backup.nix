@@ -137,7 +137,7 @@ in
             "test \"$(cat /run/secrets/vm-smoke)\" = synthetic-sops-ready && "
             "/run/wrappers/bin/sudo --version | grep -qi sudo-rs"
         )
-        notification_smoke(machine, upstream, "${notificationPackages.python}/bin/python3", runtime)
+        notification_smoke(machine, upstream, "${notificationPackages.python}/bin/python3", runtime, checks)
         machine.succeed("mkdir -p /persist/data/Cache; echo important > /persist/data/document; echo disposable > /persist/data/Cache/blob; systemd-tmpfiles --create")
         # The uninitialized repository has no config. Exercise the gate and REST server together.
         machine.wait_until_succeeds(

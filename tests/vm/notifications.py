@@ -3,9 +3,9 @@ import json
 import shlex
 
 
-def notification_smoke(machine, upstream, python, runtime):
+def notification_smoke(machine, upstream, python, runtime, checks):
     try:
-        exercise_notifications(machine, upstream, python)
+        exercise_notifications(machine, upstream, python, checks)
     except Exception as error:
         # This request uses the fixture's public device key, from the same
         # container as Apprise. Bark's response includes the APNs/TLS error.
@@ -27,7 +27,7 @@ def capture_notification_diagnostics(runtime, error, captures):
     runtime["collect_failure"](error, captures)
 
 
-def check_notification_containers(machine):
+def check_notification_containers(machine, checks):
     # Only export the confinement settings from the guest.
     fields = """
     map({
@@ -59,21 +59,28 @@ def check_notification_containers(machine):
         assert host["Runtime"] == "runsc" and not host["Privileged"] and host["ReadonlyRootfs"], container
         assert host["CapDrop"] == ["ALL"] and not host["CapAdd"], container
         assert "no-new-privileges" in host["SecurityOpt"], container
-        assert host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 128, container
-        assert host["Memory"] == host["MemorySwap"] == memory_mib * 1024**2, container
         assert host["Dns"] == ["127.0.0.1"], container
-        assert host["LogConfig"] == {"Type": "local", "Config": {"max-size": "5m", "max-file": "2"}}, container
+        assert host["LogConfig"]["Type"] == "local", container
         assert set(host["Tmpfs"]) == {"/tmp"}, container
-        assert set(host["Tmpfs"]["/tmp"].split(",")) == {
-            "rw", "nosuid", "nodev", "noexec", f"size={tmp_size}", f"uid={uid}", f"gid={uid}", "mode=0700",
+        options = set(host["Tmpfs"]["/tmp"].split(","))
+        sizes = {option for option in options if option.startswith("size=")}
+        assert options - sizes == {
+            "rw", "nosuid", "nodev", "noexec", f"uid={uid}", f"gid={uid}", "mode=0700",
         }, container
         mounts = {m["Destination"]: m for m in container["Mounts"]}
         assert set(mounts) == {"/etc/hosts", "/etc/resolv.conf", "/run/credentials"}, container
         assert all(m["Type"] == "bind" and not m["RW"] for m in mounts.values()), container
         assert mounts["/run/credentials"]["Source"] == f"/run/site-notification-secrets/{credentials}", container
+        checks.expect(
+            host["NanoCpus"] == 1_000_000_000 and host["PidsLimit"] == 128
+            and host["Memory"] == host["MemorySwap"] == memory_mib * 1024**2
+            and sizes == {f"size={tmp_size}"}
+            and host["LogConfig"]["Config"] == {"max-size": "5m", "max-file": "2"},
+            "notification_quota", container,
+        )
 
 
-def exercise_notifications(machine, upstream, python):
+def exercise_notifications(machine, upstream, python, checks):
     upstream.wait_for_unit("notification-fixture.service")
     machine.wait_for_unit("haproxy.service")
     machine.wait_for_unit("docker-site-apprise.service")
@@ -156,6 +163,6 @@ for host, port in [('172.31.255.1',22),('192.168.1.2',443),('100.64.0.1',80),('1
     raise AssertionError((host,port))
 """
     machine.succeed(f"docker exec site-apprise {python} -c {shlex.quote(probe)}")
-    check_notification_containers(machine)
+    check_notification_containers(machine, checks)
     machine.succeed("docker stats --no-stream --format '{{json .}}' site-apprise site-bark > /tmp/notification-memory.jsonl")
     machine.copy_from_machine("/tmp/notification-memory.jsonl")

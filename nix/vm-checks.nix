@@ -2,11 +2,16 @@
   inputs,
   pkgs,
   system,
-  upgradeWarnings ? {
+  upgradeWarnings ? rec {
     backup = {
       stop = "Stopping an interrupted backup took at least 30 seconds";
       shutdown = "Shutdown during backup exceeded 60 seconds";
       delivery = "Backup notification text differs";
+      notification_quota = "Notification container resource or log limits differ";
+    };
+    network-local = {
+      inherit (backup) notification_quota;
+      notification_recovery = "Bark delivery did not recover after a network or Docker transition";
     };
   },
 }:
