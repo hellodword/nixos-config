@@ -223,6 +223,12 @@ GITCONFIG
       fi
     fi
     commit_sha="${NIX_CI_COMMIT_SHA:-$(git -C "$project_dir" rev-parse HEAD)}"
+    if ! jq -e --arg head "$commit_sha" --argjson upgrade "${INPUT_UPGRADE:-false}" \
+      'has("upgrade") == $upgrade and ($upgrade == false or .upgrade.head == $head)' \
+      "$state/manifest.json" >/dev/null; then
+      printf 'Transferred manifest does not match the candidate or verification mode\n' >&2
+      exit 1
+    fi
     printf 'NIX_CI_COMMIT_SHA=%s\n' "$commit_sha" >> "$GITHUB_ENV"
     printf 'commit-sha=%s\n' "$commit_sha" >> "$GITHUB_OUTPUT"
     return 0
@@ -514,12 +520,16 @@ BASH
 cmd_evaluate_manifest() {
   docker exec -i \
     --env INPUT_SCOPE="${INPUT_SCOPE:-}" \
+    --env INPUT_UPGRADE="${INPUT_UPGRADE:-false}" \
     "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
 eval_args=(--project-dir /workspace --state /ci)
 if [[ -n "${INPUT_SCOPE:-}" ]]; then
   eval_args+=(--scope "$INPUT_SCOPE")
+fi
+if [[ "$INPUT_UPGRADE" == true ]]; then
+  eval_args+=(--upgrade)
 fi
 nix-ci evaluate "${eval_args[@]}"
 BASH
@@ -787,7 +797,16 @@ cmd_finalize_report() {
   fi
 
   python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" verify
-  python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" summary | tee -a "$GITHUB_STEP_SUMMARY"
+  if [[ "${INPUT_UPGRADE:-false}" == true ]]; then
+    local summary
+    summary="$(python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" summary)"
+    printf '%s\n' "$summary"
+    if ! printf '%s\n' "$summary" >> "$GITHUB_STEP_SUMMARY"; then
+      printf '::warning::Could not append the verified results to the job summary\n'
+    fi
+  else
+    python3 -IB "$NIX_CI_INFRA_DIR/ci" report --state "$NIX_CI_STATE" summary | tee -a "$GITHUB_STEP_SUMMARY"
+  fi
 }
 
 cmd_exec_hook() {

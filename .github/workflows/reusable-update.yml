@@ -7,6 +7,10 @@ on:
         description: Update lane name from outputs.lib.ci.update.lanes
         type: string
         required: true
+      upgrade:
+        description: Use the candidate's declared upgrade checks and warning policy
+        type: boolean
+        default: false
       pre-check:
         description: Optional shell command executed inside the Stage 1 container after cache configuration and before non-VM builds
         type: string
@@ -48,6 +52,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  INPUT_UPGRADE: ${{ inputs.upgrade }}
 
 jobs:
   build:

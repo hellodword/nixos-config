@@ -28,9 +28,11 @@ jobs:
     uses: ./.github/workflows/reusable-update.yml
     with:
       lane: remote
+      upgrade: true
       artifact-prefix: diagnostics-update-remote
       pre-check: |
-        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        nix build --no-link --print-build-logs --no-update-lock-file .#lib.ci.upgradeScopes.remote.jobs.lint
+        export NIX_CI_UPGRADE_STATE=/ci
         python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs-remote
         python3 -sEB -m tests.integration.updates
     secrets:
@@ -46,9 +48,11 @@ jobs:
     uses: ./.github/workflows/reusable-update.yml
     with:
       lane: laptop-addons
+      upgrade: true
       artifact-prefix: diagnostics-update-laptop-addons
       pre-check: |
-        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        nix build --no-link --print-build-logs --no-update-lock-file .#lib.ci.upgradeScopes.laptop.jobs.lint
+        export NIX_CI_UPGRADE_STATE=/ci
         python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs
         python3 -sEB -m tests.integration.updates
         python3 -sEB -m tests.integration.rule_sets --nixpkgs-input nixpkgs
@@ -65,9 +69,11 @@ jobs:
     uses: ./.github/workflows/reusable-update.yml
     with:
       lane: laptop-base
+      upgrade: true
       artifact-prefix: diagnostics-update-laptop-base
       pre-check: |
-        nix build --no-link --print-build-logs --no-update-lock-file .#checks.x86_64-linux.lint
+        nix build --no-link --print-build-logs --no-update-lock-file .#lib.ci.upgradeScopes.laptop.jobs.lint
+        export NIX_CI_UPGRADE_STATE=/ci
         python3 -sEB -m tests.integration.cache --nixpkgs-input nixpkgs
         python3 -sEB -m tests.integration.updates
         python3 -sEB -m tests.integration.rule_sets --nixpkgs-input nixpkgs
