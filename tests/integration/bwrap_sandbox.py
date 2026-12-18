@@ -1025,9 +1025,12 @@ source "$@"
             self.assertEqual(targets, {executables[name] for name in entry_binaries}, (entry, exec_lines))
 
     def test_live_namespaces(self):
-        probe = subprocess.run(["unshare", "--user", "true"], capture_output=True, text=True)
-        if probe.returncode:
+        probe = subprocess.run(["unshare", "--user", "true"], env=os.environ | {"LC_ALL": "C"},
+                               capture_output=True, text=True)
+        if (sys.argv[1:2] != ["--live-namespaces"] and probe.returncode == 1
+                and probe.stderr.strip() == "unshare: unshare failed: Operation not permitted"):
             self.skipTest(probe.stderr.strip())
+        probe.check_returncode()
         common = '''
 set -eu
 test "$LANG" = C.UTF-8
@@ -1252,6 +1255,11 @@ subprocess.Popen = signal_after_spawn
 if __name__ == "__main__":
     if sys.argv[1:] == ["--bat-pager"]:
         check_bat_pager(["bat"], cwd=Path.cwd(), env=os.environ)
+    elif sys.argv[1:2] == ["--live-namespaces"]:
+        config = json.loads(Path(sys.argv[2]).read_text())
+        result = unittest.TextTestRunner(verbosity=2).run(Sandbox("test_live_namespaces"))
+        if result.skipped or not result.wasSuccessful():
+            raise SystemExit(1)
     else:
         config = json.loads(Path(sys.argv.pop(1)).read_text())
         unittest.main(verbosity=2)

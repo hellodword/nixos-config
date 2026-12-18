@@ -19,6 +19,7 @@ let
         Image.new("RGB", (64, 64), (40, 70, 180)).save(root / "second.jpg")
         PY
       '';
+  liveContract = inputs.self.checks.${hostPkgs.stdenv.hostPlatform.system}.sandbox.liveContract;
   cliProbe = hostPkgs.writeText "check-cli-namespace.py" ''
     import errno
     import fcntl
@@ -650,6 +651,9 @@ in
         assert user(machine, f"systemctl --user show {unit} --property=ActiveState --value").strip() == "inactive"
 
     def exercise_sandboxes(machine):
+        user(machine, "test $(id -u) -ne 0 && "
+             "PATH=${hostPkgs.gitMinimal}/bin:${hostPkgs.util-linux}/bin:$PATH "
+             "${hostPkgs.python3}/bin/python3 ${../integration/bwrap_sandbox.py} --live-namespaces ${liveContract}")
         home = "/home/desktop"
         repo = home + "/dev/workspace/sandbox-fixture"
         public = repo + "/ordinary.txt"

@@ -245,9 +245,33 @@ rec {
           optionalLibexecBinaries = [ "missing" ] ++ pkgs.lib.optional (!privateEtc) "kdeconnectd";
           arguments = [ "two words" ];
         };
+      live = {
+        inherit storeFile;
+        bwrap = "${pkgs.bubblewrap}/bin/bwrap";
+        real = wrappers pkgs // {
+          tool = pkgs.lib.getExe (
+            import ./tool-sandbox.nix { inherit pkgs; } {
+              package = fixture;
+              project = false;
+            }
+          );
+        };
+        realDevTools = {
+          actionlint = pkgs.lib.getExe realDevToolsSet.actionlint;
+          nixfmt = pkgs.lib.getExe realDevToolsSet.nixfmt;
+          oranc = pkgs.lib.getExe realDevToolsSet.oranc;
+          singBox = pkgs.lib.getExe realDevToolsSet.sing-box;
+        };
+      };
       contract = pkgs.writeText "sandbox-contract.json" (
         builtins.toJSON {
-          inherit fixture profile storeFile;
+          inherit fixture profile;
+          inherit (live)
+            bwrap
+            storeFile
+            real
+            realDevTools
+            ;
           persistRoot = laptop.config.site.storage.persistRoot;
           firejailProfiles = home.site.sandbox.firejailProfiles;
           kdeconnectIndicatorExecStart = home.systemd.user.services.kdeconnect-indicator.Service.ExecStart;
@@ -274,7 +298,6 @@ rec {
           bat = pkgs.lib.getExe home.programs.bat.package;
           sandboxSource = ../scripts/devtools/sandbox.py;
           runtime = pkgs.hello;
-          bwrap = "${pkgs.bubblewrap}/bin/bwrap";
           tini = "${pkgs.tini}/bin/tini";
           adb = "${pkgs.android-tools}/bin/adb";
           adbWrapper = pkgs.lib.getExe' hostAdb "adb";
@@ -288,20 +311,6 @@ rec {
           restic = pkgs.lib.getExe devTools.restic;
           kittyDir = "${pkgs.kitty}/lib/kitty";
           bashInit = pkgs.writeText "sandbox-test-bashrc" home.programs.bash.initExtra;
-          real = wrappers pkgs // {
-            tool = pkgs.lib.getExe (
-              import ./tool-sandbox.nix { inherit pkgs; } {
-                package = fixture;
-                project = false;
-              }
-            );
-          };
-          realDevTools = {
-            actionlint = pkgs.lib.getExe realDevToolsSet.actionlint;
-            nixfmt = pkgs.lib.getExe realDevToolsSet.nixfmt;
-            oranc = pkgs.lib.getExe realDevToolsSet.oranc;
-            singBox = pkgs.lib.getExe realDevToolsSet.sing-box;
-          };
           recordedDevTools = {
             actionlint = pkgs.lib.getExe devTools.actionlint;
             nixfmt = pkgs.lib.getExe devTools.nixfmt;
@@ -333,6 +342,7 @@ rec {
     pkgs.runCommand "sandbox-contracts"
       {
         inherit contract;
+        passthru.liveContract = pkgs.writeText "sandbox-live.json" (builtins.toJSON live);
         nativeBuildInputs = [
           pkgs.python3
           pkgs.gitMinimal
