@@ -129,12 +129,12 @@ def main():
             barrier = threading.Barrier(len(resolvers["cn"]), timeout=4)
             for resolver in resolvers["cn"]:
                 resolver.barriers["fanout.cn.test."] = barrier
-            query(port, "fanout.cn.test")
+            assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "fanout answer"
             arrivals = [[c for c in r.calls if c["name"] == "fanout.cn.test."] for r in resolvers["cn"]]
             assert all(len(c) == 1 for c in arrivals), "every branch receives a cache miss"
             assert not barrier.broken, "all upstream branches start before any responds"
             assert all(c[0]["ecs"] == ["ECS 0.0.0.0/0 scope/0"] for c in arrivals), "fixed ECS /0"
-            query(port, "fanout.cn.test")
+            assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "repeat fanout answer"
             assert all(len([c for c in r.calls if c["name"] == "fanout.cn.test."]) == 1 for r in resolvers["cn"]), "cache avoids new fanout"
             assert marker(query(port, "isolation.test")) == "192.0.2.22", "global cache view"
             assert marker(query(config["bootstrapPort"], "isolation.test")) == "192.0.2.11", "CN cache isolated"

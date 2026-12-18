@@ -208,10 +208,13 @@ def purpose_paths(args, templates):
                     assert socks_http(mixed, host, port, payload) == "proxy", (host, port)
                     assert (address, port) in exits[expected][1], (host, port, expected, exits)
                 assert dns_test.query(front, "musicps.p2p.qq.com").rcode() == 3
+                for _, calls in exits.values():
+                    calls.clear()
                 try:
                     socks_http(mixed, "musicps.p2p.qq.com", origin)
-                except (OSError, EOFError):
-                    pass
+                except OSError as error:
+                    assert str(error) == "SOCKS connection rejected", error
+                    assert not any(port == origin for _, calls in exits.values() for _, port in calls)
                 else:
                     raise AssertionError("PCDN request reached an exit")
 
@@ -359,11 +362,13 @@ def main():
                 assert any(c["name"] == "connection.direct.test." for resolver in resolvers["cn"] for c in resolver.calls)
                 assert socks_http(mixed, "connection.direct.test", origin) == "proxy"
                 assert socks_http(mixed, "127.0.0.1", origin) == "proxy"
+                forwarded = [call for call in proxy_calls if call[1] == origin]
                 for domain in ("blocked.test", "x.blocked.test"):
                     try:
                         socks_http(mixed, domain, origin)
-                    except (OSError, EOFError):
-                        pass
+                    except EOFError as error:
+                        assert str(error) == "connection closed without an HTTP response", error
+                        assert [call for call in proxy_calls if call[1] == origin] == forwarded
                     else:
                         raise AssertionError("blocked connection reached an origin")
                 assert dns_test.marker(dns_test.query(front, "route.proxy.test")) == "127.0.0.1"
@@ -424,8 +429,9 @@ def main():
                     if only4:
                         try:
                             socks_http(mixed, "::1", origin)
-                        except (OSError, EOFError):
-                            pass
+                        except OSError as error:
+                            assert str(error) == "SOCKS connection rejected", error
+                            assert ("::1", origin) not in calls
                         else:
                             raise AssertionError("IPv6 destination reached the remote proxy in IPv4 mode")
                     else:

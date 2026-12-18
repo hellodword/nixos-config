@@ -320,7 +320,7 @@ def check_wallpaper(output, work, script):
         with socket.socket() as closed_sock:
             closed_sock.bind(("127.0.0.1", 0))
             closed_port = closed_sock.getsockname()[1]
-        invoke_wallpaper("fetch", feed=f"https://127.0.0.1:{closed_port}/HPImageArchive.aspx")
+            invoke_wallpaper("fetch", feed=f"https://127.0.0.1:{closed_port}/HPImageArchive.aspx")
         unreachable_state = json.loads((state_dir / "fetch.json").read_text())
         assert unreachable_state["result"] == "failed", unreachable_state
         assert (state_dir / "current").read_text() == str(newest)

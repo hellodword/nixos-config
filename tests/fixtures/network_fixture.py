@@ -177,20 +177,25 @@ def socks_http(port, domain, destination, payload=None):
             name = domain.encode("ascii")
             host = b"\x03" + bytes([len(name)]) + name
         sock.sendall(b"\x05\x01\x00" + host + struct.pack("!H", destination))
-        reply = read_exact(sock, 4)
-        if reply[1]:
-            raise OSError("SOCKS connection rejected")
-        size = {1: 4, 4: 16}.get(reply[3])
-        if size is None:
-            size = read_exact(sock, 1)[0]
+        version, code, reserved, kind = read_exact(sock, 4)
+        if version != 5 or reserved != 0 or kind not in (1, 3, 4) or code not in (0, 1):
+            raise ValueError("unexpected SOCKS CONNECT reply")
+        size = read_exact(sock, 1)[0] if kind == 3 else {1: 4, 4: 16}[kind]
+        if not size:
+            raise ValueError("empty SOCKS address")
         read_exact(sock, size + 2)
+        if code == 1:
+            raise OSError("SOCKS connection rejected")
         sock.sendall(payload if payload is not None else f"GET / HTTP/1.0\r\nHost: {domain}\r\n\r\n".encode())
         data = b""
         while block := sock.recv(8192):
             data += block
-        if b"\r\n\r\n" not in data:
+        if not data:
             raise EOFError("connection closed without an HTTP response")
-        return data.split(b"\r\n\r\n", 1)[1].decode()
+        header, separator, body = data.partition(b"\r\n\r\n")
+        if not separator or f"Content-Length: {len(body)}".encode() not in header.splitlines():
+            raise ValueError("incomplete HTTP fixture response")
+        return body.decode()
 
 
 def wait_for_proxy(process, root, port):

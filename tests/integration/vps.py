@@ -373,15 +373,21 @@ class InventoryProtocol(unittest.TestCase):
                             for resolver in resolvers:
                                 resolver.gates.pop("cached.fixture.example.", None)
                             release_cached.set()
+                        before = [call for call in calls if call[1] == origin]
                         for domain in ("nx.fixture.example", "allfail.fixture.example"):
                             release = threading.Event()
                             if domain.startswith("nx."):
                                 resolvers[1].gates[domain + "."] = (threading.Event(), release)
                             try:
-                                with self.subTest(exit=name, domain=domain), self.assertRaises((OSError, EOFError)):
-                                    socks_http(port, domain, origin)
+                                with self.subTest(exit=name, domain=domain):
+                                    with self.assertRaisesRegex(EOFError, "connection closed without an HTTP response"):
+                                        socks_http(port, domain, origin)
+                                    for resolver in resolvers[:1] if domain.startswith("nx.") else resolvers:
+                                        self.assertTrue(any(call["name"] == domain + "." for call in resolver.calls))
                             finally:
                                 release.set()
+                        self.assertEqual(socks_http(port, "recovery.fixture.example", origin), "proxy")
+                        self.assertEqual([call for call in calls if call[1] == origin], before + [(resolvers[0].ipv4, origin)])
                         for resolver in resolvers:
                             self.assertTrue(any(call["name"] == "sf.fixture.example." for call in resolver.calls))
 
