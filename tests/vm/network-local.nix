@@ -486,10 +486,9 @@ in
             timeout=60,
         )
         harness.user("dig @127.0.0.1 -p 5300 +short cache.nixos.org A | grep -Fx 198.51.100.30")
-        client.wait_until_succeeds(
-            "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-            "network-dns-log --name cache.nixos.org | grep '40-purpose-'"
-        )
+        assert harness.http("cache.nixos.org") in {"192.168.1.20", "2001:db8:10::20"}
+        dns_log = "journalctl --namespace=network -u site-dns-events -o cat --no-pager | network-dns-log --name "
+        harness.check_log(checks, dns_log + "cache.nixos.org", "40-purpose-", retry=retry)
 
         container_start()
         runpy.run_path("${./network_exclude.py}")["run"](client, target)
@@ -757,45 +756,61 @@ in
 
         # Journal namespace isolation and same-day maxsize 16M Mullvad log rotation.
         client.succeed("printf '%s\\n' backup-history-fixture | systemd-cat -t backup-history-fixture")
+        client.succeed("printf '%s\\n' network-history-fixture | systemd-cat --namespace=network -t network-history-fixture")
+        namespaces = client.succeed("systemctl show -p LogNamespace --value site-dns-events site-dns-race-cn sing-box")
+        assert namespaces.split() == ["network"] * 3, namespaces
         harness.user("dig @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
-        client.wait_until_succeeds(
-            "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-            "network-dns-log --name direct.test | grep '40-fixture.json/rules/0'"
-        )
-        client.wait_until_succeeds("journalctl --namespace=network -u site-dns-race-cn -o cat --no-pager | grep direct.test")
+        harness.check_log(checks, dns_log + "direct.test", "40-fixture.json/rules/0", retry=retry)
+        harness.check_log(checks, "journalctl --namespace=network -u site-dns-race-cn -o cat --no-pager", "direct.test", retry=retry)
         client.succeed(
             "python3 -c 'import dns.message,dns.query; from pathlib import Path; "
             "r=dns.query.tcp(dns.message.make_query(\"large.direct.test\",\"TXT\"),\"127.0.0.1\",port=5300); "
             "assert r.answer[0][0].strings==(b\"x\"*200,)*200; "
             "Path(\"/run/large-answer.wire\").write_bytes(r.to_wire(max_size=65535))'"
         )
-        client.wait_until_succeeds(
-            "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-            "network-dns-log --name large.direct.test > /run/large-events.jsonl; "
-            "python3 -c 'import json,dns.message; from pathlib import Path; "
+        harness.check_log(
+            checks, dns_log + "large.direct.test | "
+            "python3 -c 'import sys,json,dns.message; from pathlib import Path; "
             "expected=dns.message.from_wire(Path(\"/run/large-answer.wire\").read_bytes()).answer; "
-            "events=[json.loads(line) for line in Path(\"/run/large-events.jsonl\").read_text().splitlines()]; "
-            "assert any(e[\"identity\"]==\"dnsdist-client\" and dns.message.from_text(e[\"dns\"]).answer==expected for e in events)'"
+            "events=[json.loads(line) for line in sys.stdin]; "
+            "print(any(e[\"identity\"]==\"dnsdist-client\" and dns.message.from_text(e[\"dns\"]).answer==expected for e in events))'",
+            "True", retry=retry,
         )
-        client.succeed("journalctl --namespace=network -u sing-box -o cat --no-pager | grep DEBUG")
-        client.succeed("journalctl -u mullvad-daemon -o cat --no-pager | grep DEBUG")
+        harness.check_log(checks, "journalctl --namespace=network -u sing-box -o cat --no-pager", "DEBUG")
+        harness.check_log(checks, "journalctl -u mullvad-daemon -o cat --no-pager", "DEBUG", feature="mullvad_log")
+
+        def rotate():
+            code, _ = client.execute("systemctl start site-network-logrotate")
+            if code:
+                assert code == 1, code
+                result = client.succeed("systemctl show site-network-logrotate -p Result -p ExecMainStatus")
+                assert set(result.split()) == {"Result=exit-code", "ExecMainStatus=1"}, result
+                checks.expect(False, "mullvad_log", "logrotate service")
+                client.succeed("systemctl reset-failed site-network-logrotate")
+
+        def check_archive(command):
+            code, _ = client.execute(command + " /var/log/mullvad-vpn/daemon.log.1.gz")
+            assert code in (0, 1), code
+            checks.expect(code == 0, "mullvad_log", command)
+
         pids = client.succeed("systemctl show mullvad-daemon sing-box site-dns -p MainPID")
-        client.succeed("systemctl start site-network-logrotate && test ! -e /var/log/mullvad-vpn/daemon.log.1.gz")
+        rotate()
+        check_archive("test ! -e")
         client.succeed(
             "python3 -c 'from pathlib import Path; p=Path(\"/var/log/mullvad-vpn/daemon.log\"); "
             "p.open(\"a\").write(\"rotation-fixture\\n\" * 1200000)'"
         )
-        client.succeed("systemctl start site-network-logrotate; gzip -t /var/log/mullvad-vpn/daemon.log.1.gz")
+        rotate()
+        check_archive("gzip -t")
         harness.healthy()
         assert pids == client.succeed("systemctl show mullvad-daemon sing-box site-dns -p MainPID")
-        client.succeed("journalctl --namespace=network --sync; journalctl --namespace=network --rotate")
+        client.succeed("journalctl --namespace=network --sync", "journalctl --namespace=network --rotate")
         client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
-        client.succeed("test -z \"$(journalctl _SYSTEMD_UNIT=site-dns-events.service -o cat --no-pager)\"")
+        network_history = "journalctl --namespace=network -t network-history-fixture -o cat --no-pager | grep -Fx network-history-fixture"
+        client.succeed(network_history)
+        assert not client.succeed("journalctl -q _SYSTEMD_UNIT=site-dns-events.service + SYSLOG_IDENTIFIER=network-history-fixture -o cat --no-pager").strip()
         harness.user("dig @127.0.0.1 -p 5300 +short after-rotation.direct.test A | grep -Fx 192.0.2.30")
-        client.wait_until_succeeds(
-            "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-            "network-dns-log --name after-rotation.direct.test | grep 192.0.2.30"
-        )
+        harness.check_log(checks, dns_log + "after-rotation.direct.test", "192.0.2.30", retry=retry)
         harness.user("dig +tcp @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
         upstream.succeed("python3 -c " + shlex.quote(
             "import errno, socket; s=socket.socket(); s.settimeout(2); "
@@ -944,12 +959,10 @@ in
             client.wait_for_unit("site-network-exclude-dns.service")
             harness.boot_underlay(checks)
             assert harness.user("network-exclude dig +time=3 +tries=1 +short web.proxy.test A").strip() == "198.51.100.30"
-            client.succeed(
-                "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-                "network-dns-log --name after-rotation.direct.test | grep 192.0.2.30"
-            )
+            client.succeed(network_history)
+            harness.check_log(checks, dns_log + "after-rotation.direct.test", "192.0.2.30")
             client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
-            client.succeed("test -s /var/log/mullvad-vpn/daemon.log.1.gz")
+            check_archive("test -s")
             harness.proxy_inactive()
             harness.blocked(hold=True)
             harness.ready_underlay()

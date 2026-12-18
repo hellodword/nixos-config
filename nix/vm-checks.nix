@@ -14,9 +14,12 @@
       notification_recovery = "Bark delivery did not recover after a network or Docker transition";
       status = "Network command diagnostics or status details differ";
       restart = "Policy activation restarted an unchanged DNS service";
+      trace = "DNS rule traces, dnstap records or proxy debug output are incomplete";
+      mullvad_log = "Mullvad log queries, rotation or compression failed";
     };
     network-overlay = {
       inherit (network-local) status;
+      trace = "The Exit Node DNS trace does not identify the direct rule";
     };
     files = {
       mime = "Temporary share media type or range response differs";

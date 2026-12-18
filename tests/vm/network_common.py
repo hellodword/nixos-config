@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter
+from datetime import timedelta
 import ipaddress
 import json
 from pathlib import Path
@@ -386,6 +387,25 @@ class NetworkHarness:
 
     def http(self, host):
         return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check")
+
+    def check_log(self, checks, command, marker, *, retry=None, feature="trace"):
+        # Keep journal and decoder errors distinct from an absent record.
+        probe = f"set -eo pipefail; {command} | awk -v marker={shlex.quote(marker)} " + (
+            "'index($0, marker) { found=1 } END { print found+0 }'"
+        )
+
+        def observed(last):
+            result = self.client.succeed(probe).strip()
+            assert result in ("0", "1"), result
+            if result == "0" and not last:
+                return False
+            checks.expect(result == "1", feature, marker)
+            return True
+
+        if retry is None:
+            observed(True)
+        else:
+            retry(observed, timeout=timedelta(seconds=30))
 
     def blocked_ingress(self, sender, source, host, port, *, udp=False, proxy=False, path="/public"):
         # The source port identifies this attempt even after Docker rewrites the destination.

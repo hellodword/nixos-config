@@ -318,12 +318,10 @@ in
             peer.succeed("dig +short client.fixture.ts.net A | grep -Fx " + client4)
             for name, source in (("exit.direct.test", "192.168.1.10"), ("exit.proxy.test", "192.168.1.20")):
                 assert peer.succeed(f"curl -4 --noproxy '*' --max-time 8 -sSf http://{name}:18080/exit-domain").strip() == source
-            client.wait_until_succeeds(
-                "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-                "network-dns-log --name exit.direct.test | grep '40-fixture.json/rules/0'"
-            )
 
         exit_dns()
+        harness.check_log(checks, "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
+                          "network-dns-log --name exit.direct.test", "40-fixture.json/rules/0", retry=retry)
         harness.intercepted_dns(peer, "exit.proxy.test", [""], dual=True)
 
         # Force DERP relay fallback by dropping peer UDP 41641 while keeping control/STUN alive.
