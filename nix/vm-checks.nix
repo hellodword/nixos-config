@@ -12,6 +12,11 @@
     network-local = {
       inherit (backup) notification_quota;
       notification_recovery = "Bark delivery did not recover after a network or Docker transition";
+      status = "Network command diagnostics or status details differ";
+      restart = "Policy activation restarted an unchanged DNS service";
+    };
+    network-overlay = {
+      inherit (network-local) status;
     };
     files = {
       mime = "Temporary share media type or range response differs";

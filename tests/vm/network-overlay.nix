@@ -229,7 +229,7 @@ in
         harness.blocked(hold=True)
 
         provider = make_provider("${common.tlsCA}")
-        harness.apply_initial_provider(provider)
+        harness.apply_initial_provider(provider, checks)
         harness.healthy()
 
         # Real control, STUN, NAT traversal, and DERP relay traffic share this fixture.
@@ -435,7 +435,7 @@ in
         harness.traffic_checkpoint("transition")
         with subtest("Off-link TCP and UDP replies reach marked IPv6 sockets while Mullvad is disconnected"):
             offline = harness.disconnect("network-lockdown disconnect")
-            client.wait_until_succeeds("network-lockdown status | grep -F Disconnected")
+            harness.disconnected(checks)
             harness.proxy_inactive()
             direct_ready()
             tailnet(ipv6=False)
@@ -587,10 +587,16 @@ in
         bad_provider["endpoints"][0]["name"] = "lo"
         client.succeed("echo " + shlex.quote(json.dumps(bad_provider)) + " > /run/provider.json")
         harness.set_ipv6("off", expect_failure=True)
-        failed_status = client.fail("network-ipv6 status")
-        assert "Failed step: activating DNS and proxy configuration" in failed_status, failed_status
-        assert "sing-box.service" in failed_status, failed_status
-        assert "IPv6 packet guard: active" in failed_status, failed_status
+        code, failed_status = client.execute("network-ipv6 status")
+        assert code == 1, code
+        state = json.loads(client.succeed("cat /run/site-network-policy/ipv6-state.json"))
+        assert state["phase"] == "incomplete" and state["failed_step"] == "activating DNS and proxy configuration", state
+        failure = json.loads(client.succeed("cat /run/site-network-policy/last-error.json"))
+        assert failure["phase"] == "policy activation" and "sing-box.service" in failure["summary"], failure
+        client.succeed("PYTHONPATH=${../../scripts/network} python3 -c 'import ipv6; assert ipv6.guard_status() == \"active\"'")
+        checks.expect("Failed step: activating DNS and proxy configuration" in failed_status
+                      and "sing-box.service" in failed_status and "IPv6 packet guard: active" in failed_status,
+                      "status", "failed IPv6 transition")
         client.copy_from_machine("/run/site-network-policy/last-error.log", "ipv6-failure.log")
         harness.user(harness.blocked_http("desktop", "[2001:db8:2::30]", timeout=4))
         peer.succeed(harness.blocked_http("exit", "[2001:db8:2::30]", timeout=4))
@@ -610,8 +616,7 @@ in
             client.wait_for_unit("multi-user.target")
             client.wait_for_unit("tailscaled.service")
             client.succeed("test ! -e /run/provider.json")
-            boot_status = client.wait_until_succeeds("network-ipv6 status", timeout=60)
-            assert "IPv6 packet guard: underlay" in boot_status, boot_status
+            harness.boot_underlay(checks)
             client.succeed(
                 "test $(sysctl -n net.ipv6.conf.eth1.disable_ipv6) = 0",
                 "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",

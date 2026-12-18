@@ -444,7 +444,19 @@ class NetworkHarness:
         )
         self.traffic_checkpoint("activate", resume="network-policy apply")
 
-    def apply_initial_provider(self, provider):
+    def boot_underlay(self, checks):
+        status = self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        state = json.loads(self.client.succeed("cat /run/site-network-policy/ipv6-state.json"))
+        assert state["mode"] == "underlay" and state["phase"] == "ready", state
+        checks.expect("IPv6 packet guard: underlay" in status, "status", "boot packet guard")
+
+    def disconnected(self, checks):
+        intent = json.loads(self.client.succeed("cat /run/site-network-policy/intent.json"))
+        assert intent["connected"] is False, intent
+        self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        checks.expect("Disconnected" in self.client.succeed("network-lockdown status"), "status", "tunnel state")
+
+    def apply_initial_provider(self, provider, checks):
         provider_text = format_provider_text(provider)
         self.activate_provider(provider_text)
         self.client.wait_until_succeeds(
@@ -452,8 +464,7 @@ class NetworkHarness:
         )
         self.client.succeed("test $(stat -c %a /run/sing-box/config.json) = 600")
         self.client.fail("su -s /bin/sh desktop -c 'network-lockdown disconnect'")
-        boot_status = self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
-        assert "IPv6 packet guard: underlay" in boot_status, boot_status
+        self.boot_underlay(checks)
         assert self.client.succeed("dig +short web.proxy.test AAAA").strip() == ""
         self.client.succeed(
             f"curl --noproxy '*' --cacert {shlex.quote(self.ca_cert)} --max-time 10 -fsS "

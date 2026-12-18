@@ -478,7 +478,7 @@ in
                 client.succeed("ip -4 route del default dev eth2 metric 1")
 
         provider = make_provider("${common.tlsCA}")
-        provider_text = harness.apply_initial_provider(provider)
+        provider_text = harness.apply_initial_provider(provider, checks)
         harness.healthy()
 
         client.wait_until_succeeds(
@@ -611,7 +611,17 @@ in
             harness.user("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("live.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
 
-            dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
+            def dns_processes():
+                aliases = json.loads(client.succeed("cat /run/site-network-policy/current/dns-groups.json"))
+                groups = (aliases["cn"], aliases["global"])
+                assert groups[0] != groups[1] and all(aliases[name] == name for name in groups), groups
+                units = ["site-dns", *("site-dns-race-" + name for name in groups)]
+                output = client.succeed("systemctl show -p MainPID --value " + shlex.join(units))
+                pids = tuple(map(int, output.split()))
+                assert len(pids) == len(units) and min(pids) > 0, (units, pids)
+                return pids
+
+            dns_pids = dns_processes()
             provider["outbounds"][0]["tag"] = "second-node"
             provider_text = format_provider_text(provider)
             connection = (
@@ -627,7 +637,7 @@ in
             harness.healthy()
             harness.user("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("live.policy.example") in {"192.168.1.20", "2001:db8:10::20"}
-            assert client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID") == dns_pids
+            checks.expect(dns_processes() == dns_pids, "restart", "connection update")
 
             client.succeed(
                 "mv /var/lib/network-policy/connection.d/03-work.jsonc /var/lib/network-policy/connection.d/60-work.jsonc; "
@@ -652,7 +662,6 @@ in
                 "echo " + provider_text + " > /run/provider.json; "
                 "network-policy apply"
             )
-            dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
             harness.healthy()
 
             same_ip_split = {
@@ -684,7 +693,7 @@ in
             for name in ("real.proxy.test", "app.native.proxy.test"):
                 harness.user(f"dig +short {name} A | grep -Fx 198.51.100.30")
                 assert harness.http(name) in {"192.168.1.20", "2001:db8:10::20"}
-            dns_pids = client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
+            dns_pids = dns_processes()
 
             harness.user("dig blocked.test | grep NXDOMAIN")
             harness.user(harness.blocked_http("desktop", "blocked.test", errors=(6,)))
@@ -712,7 +721,7 @@ in
                 client.fail("systemctl restart sing-box")
                 client.wait_until_succeeds("test $(systemctl show sing-box -p ActiveState --value) = " + state)
                 client.succeed("rm /run/systemd/system/sing-box.service.d/recovery-fixture.conf; systemctl daemon-reload; network-policy apply")
-                assert dns_pids == client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
+                checks.expect(dns_processes() == dns_pids, "restart", "proxy recovery")
                 harness.healthy()
             client.succeed("systemctl start site-network-underlay")
 
@@ -735,13 +744,14 @@ in
             ]
             client.succeed("echo " + shlex.quote(json.dumps(bad_provider)) + " > /run/provider.json")
             client.succeed("network-policy check")
-            activation_failure = client.fail("network-policy apply 2>&1")
-            assert "sing-box.service" in activation_failure, activation_failure
+            code, activation_failure = client.execute("network-policy apply 2>&1")
+            assert code == 1, code
             diagnostic = json.loads(client.succeed("cat /run/site-network-policy/last-error.json"))
             assert diagnostic["phase"] == "policy activation" and "sing-box.service" in diagnostic["summary"], diagnostic
+            checks.expect("sing-box.service" in activation_failure, "status", "activation failure")
             assert generation == client.succeed("readlink /run/site-network-policy/current")
             assert credential == client.succeed("sha256sum /run/site-network-policy/current/provider.json")
-            assert dns_pids == client.succeed("systemctl show site-dns site-dns-race-cn site-dns-race-global -p MainPID")
+            checks.expect(dns_processes() == dns_pids, "restart", "activation rollback")
             client.succeed("echo " + provider_text + " > /run/provider.json")
             harness.healthy()
 
@@ -860,8 +870,9 @@ in
                 if not cable:
                     client.succeed("network-policy reconcile-runtime")
                 harness.proxy_inactive()
-                assert "Disconnected" in client.succeed("network-lockdown status")
-                client.succeed("network-policy status | grep -Fx 'Connection intent: disconnected'")
+                harness.disconnected(checks)
+                checks.expect("Connection intent: disconnected" in client.succeed("network-policy status").splitlines(),
+                              "status", "connection intent")
                 harness.blocked(hold=True)
                 harness.reconnect("network-lockdown connect", offline)
                 harness.healthy()
@@ -931,8 +942,7 @@ in
             client.wait_for_unit("tailscaled.service")
             client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
             client.wait_for_unit("site-network-exclude-dns.service")
-            boot_status = client.wait_until_succeeds("network-ipv6 status", timeout=60)
-            assert "IPv6 packet guard: underlay" in boot_status, boot_status
+            harness.boot_underlay(checks)
             assert harness.user("network-exclude dig +time=3 +tries=1 +short web.proxy.test A").strip() == "198.51.100.30"
             client.succeed(
                 "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
