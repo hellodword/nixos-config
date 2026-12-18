@@ -12,72 +12,11 @@ let
       identityFile = null;
     };
   identityRuntime = "/run/site-identity/${config.home.username}/current";
+  kitty = config.programs.kitty;
+  kittyBash = kitty.enable && kitty.package != null && kitty.shellIntegration.mode != null;
   gitDefaults = builtins.fromJSON (builtins.readFile ../data/git.json);
   exclusionCgroup = lib.removePrefix "/" (import ../lib/lockdown.nix).exclusionCgroup;
   bwrap = import ../nix/bwrap.nix { inherit pkgs; };
-  starshipConfig = (pkgs.formats.toml { }).generate "starship.toml" (
-    lib.genAttrs
-      [
-        "aws"
-        "azure"
-        "buf"
-        "localip"
-        "gcloud"
-        "git_status"
-        "os"
-        "package"
-        "python"
-        "sudo"
-        "time"
-        "vcsh"
-      ]
-      (_: {
-        disabled = true;
-      })
-    // {
-      shlvl.disabled = false;
-      env_var = {
-        SUDO_CACHED = {
-          variable = "SUDO_CACHED";
-          format = "as [$symbol]($style)";
-          symbol = "🧙 ";
-          style = "bold blue";
-        };
-        GIT_NOT_BACKUP = {
-          variable = "GIT_NOT_BACKUP";
-          format = "[❌❌❌ NOT BACKUP]($style) ";
-          style = "bold yellow";
-        };
-        BW_UNLOCKED = {
-          variable = "BW_UNLOCKED";
-          format = "[BW 会话变量已设置]($style) ";
-          style = "bold yellow";
-        };
-        NETWORK_DIRECT = {
-          variable = "NETWORK_DIRECT";
-          format = "[\\[DIRECT\\]]($style) ";
-          style = "bold red";
-        };
-      };
-    }
-  );
-  starship = bwrap {
-    package = pkgs.starship;
-    mode = "ro-host";
-    passEnvironment = [
-      "SHLVL"
-      "BW_UNLOCKED"
-      "NETWORK_DIRECT"
-      "SUDO_CACHED"
-      "GIT_NOT_BACKUP"
-    ];
-    storePaths = [ starshipConfig ];
-    extraEnvironment = {
-      STARSHIP_CONFIG = "${starshipConfig}";
-      STARSHIP_SHELL = "bash";
-      STARSHIP_CACHE = "/dev/shm/starship";
-    };
-  };
   zoxide = bwrap {
     package = pkgs.zoxide;
     mode = "scoped";
@@ -109,10 +48,10 @@ in
     ))
   ];
   config = lib.mkIf cfg.enable {
+    programs.kitty.shellIntegration.enableBashIntegration = false;
     programs.bash = {
       enable = true;
       enableCompletion = true;
-      enableVteIntegration = true;
       historyIgnore = [
         "ls"
         "cd"
@@ -152,7 +91,7 @@ in
         "nix-repl" = "nix repl --expr '${nixpkgsExpr}'";
       };
       initExtra = lib.mkAfter ''
-        ${lib.optionalString nixosConfig.services.tailscale.enable "source <(tailscale completion bash)"}
+        ${lib.optionalString nixosConfig.services.tailscale.enable "source <(BW_SESSION=\"\" tailscale completion bash)"}
         rp() {
           local bin
           bin="$(type -P -- "$1")" || return 1
@@ -185,7 +124,7 @@ in
 
         __zoxide_hook() {
           [[ $PWD != "''${__zoxide_pwd-}" ]] || return 0
-          BW_SESSION= zoxide add -- "$(pwd -P)" && __zoxide_pwd=$PWD
+          BW_SESSION="" zoxide add -- "$(pwd -P)" && __zoxide_pwd=$PWD
         }
         z() {
           if (( $# == 0 )); then
@@ -198,7 +137,7 @@ in
             local cand
             while IFS= read -r cand; do
               if [[ -d $cand ]] && builtin cd -- "$cand"; then return 0; fi
-            done < <(zoxide query --all --list --exclude "$(pwd -P)" -- "$@")
+            done < <(BW_SESSION="" zoxide query --all --list --exclude "$(pwd -P)" -- "$@")
             return 1
           fi
         }
@@ -208,75 +147,122 @@ in
           local cur=''${COMP_WORDS[COMP_CWORD]} cand
           while IFS= read -r cand; do
             if [[ -d $cand ]]; then COMPREPLY+=("$cand"); fi
-          done < <(zoxide query --all --list --exclude "$(pwd -P)" -- "$cur")
+          done < <(BW_SESSION="" zoxide query --all --list --exclude "$(pwd -P)" -- "$cur")
         }
         complete -o filenames -o dirnames -F __zoxide_complete z
 
-        __starship_prompt() {
-          local status=$? pipestatus=("''${PIPESTATUS[@]}")
-          local end=$EPOCHREALTIME duration timing=() jobs='\j' controllers path raw_ps1
-          if [[ -n $__starship_start ]]; then
-            duration=$(( ( ''${end/[.,]/} - ''${__starship_start/[.,]/} ) / 1000 ))
-            __starship_start=
-            if (( duration < 0 )); then duration=0; fi
-            timing=(--cmd-duration="$duration")
+        __site_prompt() {
+          local status=$? end=$EPOCHREALTIME
+          local line='\n' jobs='\j' controllers group seconds
+          local bold_red="" red="" arrow="" yellow="" blue="" purple="" cyan="" reset=""
+          if [[ -n ''${TERM-} && $TERM != dumb && -z ''${NO_COLOR-} ]]; then
+            bold_red='\[\e[1;31m\]'
+            red='\[\e[31m\]'
+            arrow='\[\e[32m\]'
+            yellow='\[\e[33m\]'
+            blue='\[\e[34m\]'
+            purple='\[\e[35m\]'
+            cyan='\[\e[36m\]'
+            reset='\[\e[0m\]'
           fi
-          jobs=''${jobs@P}
-          raw_ps1="$(
-            unset BW_UNLOCKED NETWORK_DIRECT SUDO_CACHED GIT_NOT_BACKUP
-            if [[ -n ''${BW_SESSION:-} ]]; then export BW_UNLOCKED=1; fi
-            unset BW_SESSION
-            while IFS=: read -r _ controllers path; do
-              if [[ ( -z $controllers || ,$controllers, == *,net_cls,* ) && $path == */${exclusionCgroup} ]]; then
-                export NETWORK_DIRECT=1
-                break
-              fi
-            done < /proc/self/cgroup
-            if sudo -n true >/dev/null 2>&1; then export SUDO_CACHED=1; fi
-            if git rev-parse --show-toplevel >/dev/null 2>&1 &&
-                [[ ! -d $(git remote get-url --push laptop-git-backup 2>/dev/null) ]]; then
-              export GIT_NOT_BACKUP=1
+
+          while IFS=: read -r _ controllers group; do
+            if [[ ( -z $controllers || ,$controllers, == *,net_cls,* ) && $group == */${exclusionCgroup} ]]; then
+              line+="''${bold_red}[DIRECT]$reset "
+              break
             fi
-            starship prompt --status="$status" --pipestatus="''${pipestatus[*]}" --jobs="$jobs" \
-              "''${timing[@]}" --shlvl="''${SHLVL:-1}" --terminal-width="''${COLUMNS:-80}"
-          )"
-          # Quote for promptvars, preserving Starship's Bash escapes and Readline spans.
-          raw_ps1=''${raw_ps1//[$'\x01\x02\x03\x04']/}
-          raw_ps1=''${raw_ps1//'\\'/$'\x01'}
-          raw_ps1=''${raw_ps1//'\$'/$'\x02'}
-          raw_ps1=''${raw_ps1//'\`'/$'\x03'}
-          raw_ps1=''${raw_ps1//'\['/$'\x04['}
-          raw_ps1=''${raw_ps1//'\]'/$'\x04]'}
-          raw_ps1=''${raw_ps1//'\'/$'\x01'}
-          raw_ps1=''${raw_ps1//'$'/'\$'}
-          raw_ps1=''${raw_ps1//'`'/'\`'}
-          raw_ps1=''${raw_ps1//$'\x03'/'\`'}
-          raw_ps1=''${raw_ps1//$'\x02'/'\$'}
-          raw_ps1=''${raw_ps1//$'\x01'/'\\'}
-          # Bash decodes prompt backslashes before promptvars. Carry the quoting
-          # through that pass and leave only Readline's \[ and \] active.
-          raw_ps1=''${raw_ps1//'\'/'\\'}
-          raw_ps1=''${raw_ps1//$'\x04'/'\'}
-          PS1=$raw_ps1
+          done < /proc/self/cgroup
+          if [[ -n ''${BW_SESSION-} ]]; then line+="''${yellow}[BW]$reset "; fi
+
+          local BW_SESSION=
+          if [[ -v __site_kitty_pwd && $PWD != "$__site_kitty_pwd" ]]; then
+            printf '\e]7;file://%s\a' "$(${pkgs.vte}/libexec/vte-urlencode-cwd)"
+            __site_kitty_pwd=$PWD
+          fi
+
+          __site_ref=
+          if [[ $(git rev-parse --is-inside-work-tree) == true ]]; then
+            __site_ref=$(git symbolic-ref --quiet HEAD || git rev-parse --short HEAD)
+            __site_ref=''${__site_ref#refs/heads/}
+            if [[ ! -d $(git remote get-url --push laptop-git-backup) ]]; then
+              line+="''${yellow}[NO BACKUP]$reset "
+            fi
+          fi 2>/dev/null
+          if (( SHLVL >= 2 )); then line+="$yellow↕ $SHLVL$reset "; fi
+
+          # Bash expands these variables after decoding PS1 escapes and Readline spans.
+          local home=''${HOME%/}
+          __site_cwd=$PWD
+          if [[ $PWD == "$HOME" || $PWD == "$home" ]]; then
+            __site_cwd='~'
+          elif [[ -n $HOME && $PWD == "$home/"* ]]; then
+            __site_cwd="~''${PWD#"$home"}"
+          fi
+          __site_cwd=''${__site_cwd//[[:cntrl:]]/?}
+          __site_ref=''${__site_ref//[[:cntrl:]]/?}
+          line+="$cyan\$__site_cwd$reset"
+          if [[ -n $__site_ref ]]; then line+=" on $purple \$__site_ref$reset"; fi
+
+          jobs=''${jobs@P}
+          if (( jobs )); then
+            line+=" $blue✦"
+            if (( jobs > 1 )); then line+=" $jobs"; fi
+            line+="$reset"
+          fi
+          if (( status )); then
+            line+=" ''${red}exit $status$reset"
+            arrow=$red
+          fi
+          if [[ -n ''${__site_start-} ]]; then
+            seconds=$(( ( ''${end/[.,]/} - ''${__site_start/[.,]/} ) / 1000000 ))
+            __site_start=
+            if (( seconds >= 2 )); then
+              line+=" ''${yellow}took"
+              if (( seconds >= 3600 )); then line+=" $((seconds / 3600))h"; fi
+              if (( seconds / 60 % 60 )); then line+=" $((seconds / 60 % 60))m"; fi
+              if (( seconds % 60 )); then line+=" $((seconds % 60))s"; fi
+              line+="$reset"
+            fi
+          fi
+          line+="\n$arrow❯$reset "
+          PS1=''${__site_ps1/@prompt@/"$line"}
           return "$status"
         }
-        __starship_start=
-        __starship_ready=0
-        # Kitty wraps Starship's PS1. Arm the timer after every prompt hook has run.
-        if [[ ''${PROMPT_COMMAND[0]-} != __starship_ready=0 ]]; then
-          PROMPT_COMMAND+=(__zoxide_hook)
-          PROMPT_COMMAND=('__starship_ready=0' __starship_prompt "''${PROMPT_COMMAND[@]}" '__starship_ready=1')
+
+        if [[ ''${PROMPT_COMMAND[0]-} != __site_prompt ]]; then
+          # Bash 5.3 runs this PS0 substitution in the current shell before each command.
+          __site_start=
+          PS0+='${"$"}{ __site_start=$EPOCHREALTIME; }'
+
+          # Load VTE once with its own hook slot and keep the marks it wraps around PS1.
+          __site_hooks=("''${PROMPT_COMMAND[@]}")
+          unset PROMPT_COMMAND
+          PS1='@prompt@'
+          if [[ -z ''${KITTY_INSTALLATION_DIR-} ]]; then
+            source ${pkgs.vte}/etc/profile.d/vte.sh
+          fi
+          __site_ps1=$PS1
+          if [[ -n ''${PROMPT_COMMAND-} ]]; then __site_hooks+=("BW_SESSION= $PROMPT_COMMAND"); fi
+          PROMPT_COMMAND=(__site_prompt "''${__site_hooks[@]}" __zoxide_hook)
+          unset __site_hooks
+
+          ${lib.optionalString kittyBash ''
+            if [[ -n ''${KITTY_INSTALLATION_DIR-} ]]; then
+              KITTY_SHELL_INTEGRATION=''${KITTY_SHELL_INTEGRATION:-${lib.escapeShellArg kitty.shellIntegration.mode}}
+              if [[ " $KITTY_SHELL_INTEGRATION " != *" disabled "* ]]; then
+                # Report directory changes as percent-encoded OSC 7 file URLs.
+                if [[ " $KITTY_SHELL_INTEGRATION " != *" no-cwd "* ]]; then
+                  KITTY_SHELL_INTEGRATION+=" no-cwd"
+                  __site_kitty_pwd=
+                fi
+                BW_SESSION="" KITTY_BASH_INJECT="" source ${kitty.package}/lib/kitty/shell-integration/bash/kitty.bash
+              fi
+            fi
+          ''}
         fi
-        trap 'if (( __starship_ready )) && [[ $BASH_COMMAND != __starship_ready=0 ]]; then
-          __starship_start=$EPOCHREALTIME
-          __starship_ready=0
-        fi' DEBUG
       '';
     };
-    home.packages = [
-      starship
-      zoxide
-    ];
+    home.packages = [ zoxide ];
     programs.git = {
       enable = true;
       package = pkgs.git;

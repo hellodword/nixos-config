@@ -322,8 +322,7 @@ rec {
           pkgs.python3
           pkgs.gitMinimal
           pkgs.util-linux
-          pkgs.bash
-          pkgs.starship
+          home.programs.bash.package
         ];
       }
       ''

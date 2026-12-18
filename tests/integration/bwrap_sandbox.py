@@ -20,6 +20,7 @@ import tempfile
 import termios
 import time
 import unittest
+from urllib.parse import unquote, urlsplit
 
 
 def invoke(command, **kwargs):
@@ -820,52 +821,95 @@ source "$launcher" "$@"
         _, _, argv = self.record(config["restic"], "restore", cwd=source)
         self.assertEqual(Arguments(argv[:-2]).env["RESTIC_CACHE_DIR"], str(self.tmp))
 
-    def test_bash_prompt_after_subshell_and_empty_line(self):
-        directory = self.home / r"cwd$dollar\backslash\$dollar`tick`"
-        directory.mkdir()
-        starship_config = self.home / "starship.toml"
-        starship_config.write_text('add_newline = false\nformat = "$directory"\n[directory]\nformat = "$path"\n')
+    def bash_prompts(self, *commands, **env):
+        # Start here so the terminal never echoes the directory as command input.
+        literal = r"项目 $dollar\backslash\$dollar `true` $(>RAN)"
+        cwd = self.home / (literal + " ctl\x01\x02\n\x1b[2J")
+        cwd.mkdir()
         rc = self.home / "prompt.bash"
         rc.write_text(rf'''
-PROMPT_COMMAND=('true')
-# Give the interactive clock a known start and advance it from the command line.
+PROMPT_COMMAND=('printf "%s\n" "$?" >> "$HOME/status"')
+# After unset, EPOCHREALTIME is a regular variable that commands can advance.
 unset EPOCHREALTIME
 EPOCHREALTIME=100.900000
 tailscale() {{ :; }}
-zoxide() {{ :; }}
-sudo() {{ return 1; }}
-starship() {{
-  printf '<prompt>%s unlocked=%s cwd=' "$*" "${{BW_UNLOCKED:-0}}"
-  command starship "$@"
-  printf ' \001\002\003%s</prompt>' '$(touch PWNED) $dollar `true`'
-}}
-source {shlex.quote(config["bashInit"])}
+bash_init={shlex.quote(config["bashInit"])}
+source "$bash_init"
 shopt -q promptvars || exit 1
 ''')
-        env = self.env | {"KITTY_INSTALLATION_DIR": config["kittyDir"], "TERM": "xterm-kitty",
-                          "STARSHIP_SHELL": "bash", "STARSHIP_CONFIG": str(starship_config), "dollar": "EXPANDED"}
-        output = invoke_pty(["bash", "--noprofile", "--rcfile", str(rc), "--noediting", "-i"],
-                            input_text="false | true\nEPOCHREALTIME=101.025000\n\n(false)\nunset BW_SESSION\nexit 0\n",
-                            cwd=directory, env=env, timeout=20)
-        self.assertNotIn("_ksi_get_current_command", output)
-        self.assertIn("\x1b]133;C;cmdline=", output)
-        self.assertFalse((directory / "PWNED").exists())
-        prompts = re.findall(r"<prompt>(.*?)</prompt>", output)
-        self.assertEqual(output.count("\x1b]133;A\a"), len(prompts), output)
-        initial, pipeline, timed, empty, subshell, locked = prompts
-        self.assertNotIn("--cmd-duration=", initial)
-        self.assertIn("--status=0 --pipestatus=1 0", pipeline)
-        self.assertIn("--cmd-duration=0 ", pipeline)
-        self.assertIn("--cmd-duration=125 ", timed)
-        self.assertNotIn("--cmd-duration=", empty)
-        self.assertIn("--status=1 --pipestatus=1", subshell)
-        self.assertNotIn("--cmd-duration=", subshell)
-        self.assertIn("unlocked=1", subshell)
-        self.assertIn("unlocked=0", locked)
-        for prompt in prompts:
-            self.assertIn(f"cwd=~/{directory.name} $(touch PWNED) $dollar `true`", prompt)
-            self.assertIn("--jobs=0", prompt)
-            self.assertIn("--shlvl=1", prompt)
+        zoxide = self.home / "zoxide"
+        zoxide.write_text(f'#!{shutil.which("bash")}\nprintf "%s\\n" "$@" "$BW_SESSION" >> "$HOME/visits"\n')
+        zoxide.chmod(0o700)
+        env = self.env | env | {"LANG": "C.UTF-8", "dollar": "EXPANDED", "PATH": f'{self.home}:{self.env["PATH"]}'}
+        lines = (*commands, "exit 0")
+        output = invoke_pty(["bash", "--noprofile", "--rcfile", str(rc), "-i"],
+                            input_text="\n".join(lines) + "\n", cwd=cwd, env=env)
+        visits = (self.home / "visits").read_text()
+        self.assertIn(str(cwd), visits)
+        self.assertNotIn(env["BW_SESSION"], output + visits)
+        self.assertNotRegex(output, r"\b(?:fatal|error):")
+        self.assertNotIn("\x1b[2J", output)
+        reports = re.findall(r"\x1b\]7;(file://[^\a\x1b]+)", output)
+        self.assertIn(str(cwd), [unquote(urlsplit(uri).path) for uri in reports])
+        # Read from the OSC 133 prompt mark to the input arrow, excluding window titles.
+        prompts = re.findall(r"133;A(?:\a|\x1b\\)(.*?)❯", re.sub(r"\x1b\[[\d;]*m", "", output), re.S)
+        self.assertEqual(len(prompts), len(lines), output)
+        self.assertIn(f"~/{literal}", prompts[0])
+        self.assertRegex(prompts[0], r"ctl[^\x01\x02\r\n\x1b]+\[2J")
+        self.assertFalse(any(self.home.rglob("RAN")))
+        command_mark = "133;C;cmdline=" if "KITTY_INSTALLATION_DIR" in env else "133;C"
+        self.assertEqual(output.count(command_mark), sum(bool(line) for line in lines), output)
+        statuses = re.findall(r"133;D;(\d+)", output)
+        self.assertEqual(statuses, (self.home / "status").read_text().split(), output)
+        return statuses, prompts
+
+    def test_bash_prompt_command_status_and_duration(self):
+        statuses, prompts = self.bash_prompts(
+            'source "$bash_init" && false | true',
+            "set -o pipefail; false | true",
+            "EPOCHREALTIME=104.050000; (exit 7)",
+            "",
+            "EPOCHREALTIME=100.000000",
+            KITTY_INSTALLATION_DIR=config["kittyDir"], TERM="xterm-kitty",
+        )
+        initial, pipeline, failed, slow, empty, recovered = prompts
+        self.assertEqual(statuses, ["0", "0", "1", "7", "7", "0"])
+        self.assertNotIn("exit ", initial + pipeline + recovered)
+        self.assertIn("exit 1", failed)
+        self.assertIn("exit 7", slow)
+        self.assertIn("took 3s", slow)
+        self.assertNotIn("took ", initial + pipeline + failed + empty + recovered)
+
+    def test_bash_prompt_directory_and_git_session(self):
+        branch = "topic/$(>RAN)"
+        git = ["git", "-C", self.repo]
+        invoke([*git, "symbolic-ref", "HEAD", f"refs/heads/{branch}"], env=self.env)
+        invoke([*git, "remote", "add", "laptop-git-backup", self.home], env=self.env)
+        invoke([*git, "remote", "set-url", "--push", "laptop-git-backup", self.home / "backups/target"], env=self.env)
+
+        trace = self.home / "git-trace"
+        statuses, prompts = self.bash_prompts(
+            f'source "$bash_init" && cd {shlex.quote(str(self.repo / "nested"))}',
+            'mkdir "$HOME/backups/target"',
+            "BW_SESSION=; git -c user.name=Fixture -c user.email=fixture@example.invalid commit -qm first --allow-empty"
+            " && git switch -q --detach",
+            'rmdir "$HOME/backups/target"',
+            "cd ~",
+            VTE_VERSION="8401", GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_ENV_VARS="BW_SESSION",
+        )
+        special, worktree, available, detached, missing, home = prompts
+        self.assertEqual(statuses, ["0"] * len(prompts))
+        self.assertNotIn(self.env["BW_SESSION"], trace.read_text())
+        self.assertIn("~/dev/project with spaces/nested", worktree)
+        self.assertIn(f" {branch}", worktree)
+        revision = invoke([*git, "rev-parse", "--short", "HEAD"], env=self.env, text=True).strip()
+        self.assertIn(revision, detached)
+        self.assertNotIn(branch, detached)
+        self.assertIn("[NO BACKUP]", worktree)
+        self.assertNotIn("[NO BACKUP]", special + available + detached + home)
+        self.assertIn("[NO BACKUP]", missing)
+        self.assertIn("[BW]", available)
+        self.assertNotIn("[BW]", detached + missing + home)
 
     def test_static_etc_dependencies(self):
         static_etc_mounts = runpy.run_path(config["sandboxSource"])["static_etc_mounts"]
