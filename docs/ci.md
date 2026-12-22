@@ -61,7 +61,11 @@ VM 组只有在全部输出已可用时才能移出矩阵。远端命中须实�
 
 ### 故障定位与制品命名
 
-先看 `finalize` 的 Step Summary。升级摘要列出候选提交、通道、通过的目标与前置检查数、告警总数及对应作业和原因。写入页面失败时可在该步骤日志查看已验证的摘要。若未进入汇总阶段，从首个失败的构建或 VM 组下载诊断制品。构建组内的独立任务会继续运行，排查时优先看首次错误标注和对应日志。
+构建或 VM 作业失败时，先看该作业的 Step Summary 顶部。摘要按 `pass` 和 `phase` 分组，最新一次 `attempt` 失败时列出原因和日志路径。重试成功后可在构建组表中追溯旧记录。首次失败标注和 `build-error` 会立即发出，组内独立任务继续运行。
+
+Nix 随后给出的具体原因写入 `timings.jsonl` 中 `build` 记录的可选字段 `diagnostic`。每次 `attempt` 的独立错误共享 8 KiB 摘录，超长时保留首尾并标记 `[truncated]`。若只有通用提示或摘录被截断，按 `log` 路径查看该作业诊断制品中的完整日志。
+
+`finalize` 的升级摘要列出候选提交、通道、通过的目标与前置检查数、告警总数及对应作业和原因。写入页面失败时可在该步骤日志查看已验证的摘要。
 
 `ci.yml` 使用前缀 `diagnostics-remote` 和 `diagnostics-laptop-laptop2`，`update.yml` 使用 `diagnostics-update-<lane>`。构建诊断 `<prefix>-build-<attempt>` 和 VM 诊断 `<prefix>-<group>-<attempt>` 保留 7 天。运行内交接用的 `transfer.<prefix>.attempt-<attempt>` 和 `timings.<prefix>.attempt-<attempt>.<group>` 保留 1 天。
 

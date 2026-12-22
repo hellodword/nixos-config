@@ -404,6 +404,40 @@ def check_upgrade_cache(work, entry, secret, public):
             assert "Fixture warning" in render(state)
 
 
+def check_build_diagnostics(state):
+    first = "Cannot build 'first.drv'.\n" + "错" * 4000 + "\nfirst assertion"
+    second = "Cannot build 'second.drv'.\n" + "x" * 9000 + "\nsecond assertion"
+    dependent = "Cannot build 'dependent.drv'.\nReason: 2 dependencies failed."
+    detail = build.build_diagnostic([first, second, first, dependent, "build of 'all.drv' failed"])
+    assert len(detail.encode()) <= 8192 and "[truncated]" in detail
+    for name in ("first", "second"):
+        assert detail.count(f"{name}.drv") == 1 and f"{name} assertion" in detail
+    assert "dependent.drv" not in detail and "all.drv" not in detail
+
+    legacy = "\x1b[31mlegacy error\x1b[0m\r\n```\n</pre>\n::warning::unsafe\n##[error]unsafe"
+    for revision, phase, message, extra in [
+        ("baseline", "dependencies", legacy, {}),
+        ("candidate", "private", "progress only", {}),
+        ("candidate", "dependencies", "early notification", {"diagnostic": detail}),
+    ]:
+        context = {"pass": revision, "phase": phase, "attempt": "one", "log": f"logs/{revision}/{phase}/one.log"}
+        report.record(state, {**context, "kind": "build-start", "started": "2026-01-01T00:00:00Z"})
+        report.record(state, {**context, "kind": "build-error", "message": message, "time": "2026-01-01T00:00:01Z"})
+        report.record(state, {**context, "kind": "build", "seconds": 2, "returncode": 1, **extra})
+
+    head = render(state).split("### Nix build groups")[0]
+    assert "legacy error" in head and "progress only" in head and "early notification" not in head
+    assert "first assertion" in head and "second assertion" in head and context["log"] in head
+    assert "&lt;/pre&gt;" in head and not any(token in head for token in ("\x1b", "\r", "::warning::", "##["))
+
+    retry = {**context, "attempt": "two", "log": "logs/candidate/dependencies/two.log"}
+    report.record(state, {**retry, "kind": "build-start", "started": "2026-01-01T00:00:03Z"})
+    report.record(state, {**retry, "kind": "build", "seconds": 1, "returncode": 0})
+    head = render(state).split("### Nix build groups")[0]
+    assert "first assertion" not in head and context["log"] not in head
+    assert "legacy error" in head and "progress only" in head
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--nixpkgs-input", choices=["nixpkgs", "nixpkgs-remote"], default="nixpkgs")
@@ -502,6 +536,7 @@ def _run_suite(args):
     # Verify report.verify_results rejects missing/empty manifests and tracks duplicate-name distinct-drv entries.
     with tempfile.TemporaryDirectory(prefix="report-verify-contract-") as report_tmp:
         rroot = Path(report_tmp)
+        check_build_diagnostics(rroot / "diagnostics")
         empty_state = rroot / "missing-manifest"
         empty_state.mkdir()
         try:
@@ -1089,6 +1124,19 @@ def _run_suite(args):
                         else:
                             raise AssertionError("synthetic failing build unexpectedly succeeded")
 
+                    attempt = [
+                        e for e in read_records(state / "timings.jsonl") if e.get("attempt") == errors[0]["attempt"]
+                    ]
+                    assert [e for e in attempt if e["kind"] == "build-error"] == [errors[0]]
+                    checks.expect(annotations.getvalue().count("::error::") == 1, "annotation")
+                    assert "independent builds continue" in errors[0]["message"]
+                    failed_batch = next(e for e in attempt if e["kind"] == "build")
+                    assert "synthetic builder stderr" in failed_batch["diagnostic"]
+                    checks.expect(
+                        failed_batch["afterErrorSeconds"] == failed_batch["seconds"] - errors[0]["seconds"], "metrics"
+                    )
+                    head = render(state).split("### Cache publication")[0]
+                    assert "synthetic builder stderr" in head and failed_batch["log"] in head
                     assert valid_paths([fixture["root"]["path"]]) == set()
                     checkpoint(state, "dependencies")
                     first = set(json.loads(receipt.read_text()))
@@ -1113,6 +1161,7 @@ def _run_suite(args):
                     # Re-run clean dependencies attempt so all required groups succeeded before verify_results:
                     run_build(dependencies, state=state, phase="dependencies")
                     report.verify_results(state, "candidate")
+                    assert "synthetic builder stderr" not in render(state)
 
                     candidate_vm = [
                         event

@@ -14,14 +14,28 @@ import time
 import uuid
 
 try:
-    from .report import has_manifest, load_manifest, read_records, record, unique_fields, utc_now, validate_result, verify_results
+    from .report import (
+        clean_error, error_excerpt, has_manifest, load_manifest, read_records, record,
+        unique_fields, utc_now, validate_result, verify_results,
+    )
 except ImportError:
-    from report import has_manifest, load_manifest, read_records, record, unique_fields, utc_now, validate_result, verify_results
+    from report import (
+        clean_error, error_excerpt, has_manifest, load_manifest, read_records, record,
+        unique_fields, utc_now, validate_result, verify_results,
+    )
 
 
 # Nix internal-json activity types (src/libutil/include/nix/util/logging.hh).
 BUILD_GROUP, BUILD, SUBSTITUTE = 104, 105, 108
 PROGRESS = 105
+FOLLOW_ON_ERROR = re.compile(r"^(?:error: )?build of |^ *Reason: \d+ dependenc(?:y|ies) failed\b", re.MULTILINE)
+
+
+def build_diagnostic(messages):
+    # Nix repeats builder errors before reporting failed dependents and the final build set.
+    distinct = dict.fromkeys(messages)
+    causes = [message for message in distinct if not FOLLOW_ON_ERROR.search(message)]
+    return error_excerpt(causes or distinct)
 
 
 def valid_paths(paths):
@@ -370,12 +384,12 @@ def run_build(
 
     collection_error = None
     first_error = None
+    diagnostics = []
 
     def report_error(message, now):
         nonlocal first_error
         if first_error is not None:
             return
-        message = re.sub(r"\x1b\[[0-9;]*m", "", message)
         first_error = {
             **context,
             "kind": "build-error",
@@ -411,9 +425,12 @@ def run_build(
         elif event["action"] == "stop" and event["id"] in active:
             active.pop(event["id"])["stop"] = now
         elif event["action"] == "msg" and event.get("level") == 0:
-            message = re.sub(r"\x1b\[[0-9;]*m", "", event.get("msg", ""))
-            if "raw_msg" in event or message.startswith("error:"):
-                report_error(event.get("raw_msg", message), now)
+            message = clean_error(event.get("raw_msg") or event.get("msg", ""))
+            if message:
+                message = error_excerpt([message])
+                diagnostics.append(message)
+                if "raw_msg" in event or message.startswith("error:"):
+                    report_error(message, now)
 
     if not active_entries:
         console_log.write_text("All prepared targets in group are already cached.\n")
@@ -488,6 +505,8 @@ def run_build(
     }
     if first_error:
         batch["afterErrorSeconds"] = batch["seconds"] - first_error["seconds"]
+    if returncode and diagnostics:
+        batch["diagnostic"] = build_diagnostic(diagnostics)
     if collection_error:
         batch["evidenceError"] = str(collection_error)
     if returncode < 0:

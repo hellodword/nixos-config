@@ -4,9 +4,11 @@
 from collections import defaultdict
 from datetime import datetime, timezone
 import fcntl
+import html
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
@@ -140,6 +142,30 @@ def duration(seconds):
     if seconds is None:
         return "—"
     return f"{seconds / 60:.2f} min"
+
+
+def clean_error(message):
+    # Remove terminal hyperlinks, CSI sequences and control characters except line feeds.
+    message = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|(?:\x1b\[|\x9b)[0-?]*[ -/]*[@-~]", "", message)
+    return re.sub(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]", "", message).strip()
+
+
+def error_excerpt(messages):
+    """Share 8 KiB across errors, keeping derivation names and trailing assertions."""
+    limit = 8 * 1024
+    marker = b"\n... [truncated] ...\n"
+    parts = [message.encode() for message in messages]
+    available = limit - 2 * (len(parts) - 1)
+    if sum(map(len, parts)) <= available:
+        return "\n\n".join(messages)
+    share = available // len(parts)
+    if share < len(marker) + 2:
+        parts, share = [b"\n\n".join(parts)], limit
+    half = (share - len(marker)) // 2
+    return b"\n\n".join(
+        part if len(part) <= share else part[:half] + marker + part[-half:]
+        for part in parts
+    ).decode(errors="ignore")
 
 
 def _target_identity(attempt, item):
@@ -525,6 +551,33 @@ def render(state):
     state = Path(state)
     events = read_records(state / "timings.jsonl")
     lines = ["## Nix build and VM results"]
+    attempts = defaultdict(dict)
+    for event in events:
+        if event["kind"] in {"build-start", "build-error", "build"}:
+            attempts[event["pass"], event["phase"], event["attempt"]][event["kind"]] = event
+    # First appearance orders attempts even when an earlier build finishes after a retry.
+    latest = {(revision, phase): rows for (revision, phase, _), rows in attempts.items()}
+    for (revision, phase), rows in latest.items():
+        batch = rows.get("build", {})
+        first = rows.get("build-error", {})
+        if batch.get("returncode") == 0 or not (batch or first):
+            continue
+        event = batch or first
+        log = event.get("log") or first.get("log") or rows.get("build-start", {}).get("log", "")
+        message = batch.get("diagnostic") or first.get("message") or f"Nix exited with status {batch.get('returncode')}"
+        # The job summary also goes through tee to the Actions command parser.
+        text = html.escape(error_excerpt([clean_error(message)]), quote=False)
+        text = text.replace("::", "&#58;&#58;").replace("##[", "&#35;&#35;[")
+        lines += [
+            "",
+            f"### Nix build failure in {revision}/{phase}",
+            "",
+            f"Attempt `{event['attempt']}` · Log `{log}`",
+        ]
+        if first.get("time"):
+            lines.append(f"First Nix error at {first['time']}.")
+        lines += ["", f"<pre>{text}</pre>"]
+
     verification = next((e for e in reversed(events) if e["kind"] in {"verification", "build-start"}), {})
     manifest = load_manifest(state)
     if verification.get("complete") and "upgrade" in manifest:
@@ -622,22 +675,13 @@ def render(state):
                 f"{duration(event.get('afterErrorSeconds'))} | `{event.get('log', '')}` |"
             )
 
-    completed = {event["attempt"] for event in builds}
-    for event in events:
-        if event["kind"] == "build-start" and event["attempt"] not in completed:
+    for rows in attempts.values():
+        if "build-start" in rows and "build" not in rows:
+            event = rows["build-start"]
             lines += [
                 "",
                 f"Unfinished attempt: {event['pass']}/{event['phase']} "
                 f"started at {event['started']} (`{event['attempt']}`); log: `{event.get('log', '')}`.",
-            ]
-    for event in events:
-        if event["kind"] == "build-error":
-            lines += [
-                "",
-                f"First Nix error in {event['pass']}/{event['phase']} at {event['time']}:\n",
-                "```text",
-                event["message"],
-                "```",
             ]
 
     activities = [event for event in events if event["kind"] == "activity"]
