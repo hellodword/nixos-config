@@ -571,10 +571,14 @@ in
             power_menu["ready"](machine, visible, "drun", typed="kitty", unique=True)
             machine.send_key("ret", delay=key_delay)
 
+        # The marker exists while reading and stays empty until capture has finished.
         capture = [
-            "printf ready > ~/application-workspace/terminal-ready",
-            "IFS= read -r -n 2 value",
-            "printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt",
+            "result=~/application-workspace/terminal-ready",
+            'fail() { rc=$?; echo "$1 (exit $rc)" > "$result"; exit "$rc"; }',
+            ': > "$result"',
+            "IFS= read -r -n 2 value || fail read",
+            "printf '%s\\n' \"$value\" > ~/application-workspace/terminal.txt || fail write",
+            'echo ok > "$result"',
         ]
         user(machine, "printf '%s\\n' " + shlex.join(capture) + " > /tmp/kitty-capture")
         focused_kitty = (
@@ -595,8 +599,13 @@ in
         machine.wait_until_succeeds("test -f /home/desktop/application-workspace/terminal-ready", timeout=30)
 
         def terminal_received(_stage):
+            result = machine.succeed("cat /home/desktop/application-workspace/terminal-ready", timeout=10)
+            if not result:
+                return {"ready": False}
+            assert result == "ok\n", f"Kitty capture failed at {result.strip()}"
             status, text = machine.execute("cat /home/desktop/application-workspace/terminal.txt", timeout=10)
-            return {"ready": status == 0 and text == "你好\n", "text": text}
+            assert status == 0 and text == "你好\n", f"Unexpected Kitty capture: {status}, {text!r}"
+            return {"ready": True, "text": text}
 
         input_actions(machine, [{"pinyin": "nihao"}], "kitty", observe=terminal_received)
         machine.wait_until_succeeds("grep -Fx '你好' /home/desktop/application-workspace/terminal.txt", timeout=30)
