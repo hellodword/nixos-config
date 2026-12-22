@@ -577,7 +577,12 @@ def run_build(
             "buildSeconds": sum(a.get("stop", end) - a["start"] for a in built) if built else None,
             "restoreSeconds": sum(a.get("stop", end) - a["start"] for a in restored) if restored else None,
         }
-        record_target(state, result, upgrade)
+        try:
+            record_target(state, result, upgrade)
+        except RuntimeError:
+            if returncode:
+                record(state, batch)
+            raise
 
     record(state, batch)
     if returncode:
