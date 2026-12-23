@@ -233,6 +233,15 @@ in
         client.succeed("docker run -d --init --restart unless-stopped --name ordinary network-workflow:test")
         client.succeed(compose_command + " up -d", timeout=60)
 
+    def container_network_instance():
+        properties = client.succeed(
+            "systemctl show site-container-network.service -p ActiveState,SubState,InvocationID,MainPID,NRestarts"
+        )
+        state = dict(line.split("=", 1) for line in properties.splitlines())
+        assert state["ActiveState"] == "active" and state["SubState"] == "running", state
+        assert state["InvocationID"] and int(state["MainPID"]) > 0, state
+        return state["InvocationID"], int(state["MainPID"]), int(state["NRestarts"])
+
     def container_web(*, ipv6=False):
         checks = [
             command + " sh -c " + shlex.quote(
@@ -499,9 +508,14 @@ in
         notifications["check_notification_containers"](client, checks)
         client.succeed("systemctl stop site-notification-network.service")
         notification_network = client.succeed("docker network inspect -f '{{.Id}}' site-notifications")
-        client.succeed("docker network create disposable-workflow; systemctl start docker-prune.service", timeout=120)
+        before_prune = container_network_instance()
+        client.succeed("docker network create disposable-workflow && systemctl start docker-prune.service", timeout=120)
         client.fail("docker network inspect disposable-workflow")
         assert client.succeed("docker network inspect -f '{{.Id}}' site-notifications") == notification_network
+        container_local()
+        container_web(ipv6=True)
+        after_prune = container_network_instance()
+        assert after_prune == before_prune, (before_prune, after_prune)
         client.succeed("systemctl start site-notification-network.service", timeout=120)
         bark.check_notification_recovery("分流出口通知", checks, ready_timeout=180, send_timeout=180)
 

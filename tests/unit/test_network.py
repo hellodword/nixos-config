@@ -30,6 +30,7 @@ compiler = load_script("network/domain_policy.py")
 lockdown = load_script("network/lockdown.py")
 run_excluded = load_script("network/run_excluded.py")
 ipv6_mod = load_script("network/ipv6.py")
+docker_network = load_script("network/docker_network.py")
 
 
 @contextmanager
@@ -44,6 +45,117 @@ def fifo_timeout():
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous_handler)
+
+
+class DockerBridgeRouting(unittest.TestCase):
+    def setUp(self):
+        self.links = {"docker0", "br-pruned", "br-compose"}
+        self.keep = dict(dst="172.17.0.0/16", dev="docker0", prefsrc="172.17.0.1")
+        self.pruned = dict(dst="172.19.0.0/16", dev="br-pruned", prefsrc="172.19.0.1")
+        self.compose = dict(dst="fd12:3456:789a::/64", dev="br-compose")
+        self.main = {"-4": [self.keep, self.pruned], "-6": [self.compose]}
+        self.table = {"-4": [self.keep], "-6": []}
+        self.writes = []
+        self.before_write = lambda: self.links.discard("br-pruned")
+        self.failure = None
+        self.sysctl = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(mock.patch.multiple(docker_network.ipv6, SYSCTL=self.sysctl, ipv4_only=lambda: False))
+        api = self.enterContext(mock.patch.object(docker_network, "Docker"))
+        response = api.return_value.getresponse.return_value
+        response.status = 200
+        # The Docker inventory may still list a bridge already gone from the kernel.
+        response.read.return_value = json.dumps([
+            dict(Driver="bridge", Options={"com.docker.network.bridge.name": name},
+                 IPAM={"Config": [{"Gateway": "fd12:3456:789b::1", "Subnet": "fd12:3456:789b::/64"}]})
+            for name in self.links
+        ])
+        self.enterContext(mock.patch.object(docker_network, "run", side_effect=self.ip))
+
+    def ip(self, *command, check=True):
+        if command == ("ip", "-j", "address", "show"):
+            rows = [dict(ifname=name, addr_info=[]) for name in self.links]
+        elif command[2:6] == ("-j", "route", "show", "table"):
+            table = {"main": self.main, "64500": self.table}[command[-1]]
+            rows = [route for route in table[command[1]] if route["dev"] in self.links]
+        else:
+            # Docker prunes after the inventory has been read, just before ip applies it.
+            self.writes.append(command)
+            self.before_write()
+            if self.failure:
+                raise self.failure
+            device = command[command.index("dev") + 1]
+            if device not in self.links:
+                raise subprocess.CalledProcessError(1, command, stderr=f'Cannot find device "{device}"')
+            self.assertEqual(command[2:6], ("route", "replace", "table", "64500"))
+            route = dict(dst=command[6], dev=device)
+            if "src" in command:
+                route["prefsrc"] = command[command.index("src") + 1]
+            self.table[command[1]].append(route)
+            return
+        return subprocess.CompletedProcess(command, 0, stdout=json.dumps(rows))
+
+    def assert_surviving_bridges(self):
+        bridges, routes = docker_network.reconcile(None)
+        self.assertEqual(bridges, ["br-compose", "docker0"])
+        self.assertEqual(routes, {("-4", "172.17.0.0/16"): ("docker0", "172.17.0.1"),
+                                  ("-6", "fd12:3456:789a::/64"): ("br-compose", None)})
+        self.assertEqual(self.table, {"-4": [self.keep], "-6": [self.compose]})
+
+    def test_prune_preserves_existing_route_and_installs_other_bridge(self):
+        self.assert_surviving_bridges()
+        self.assertEqual(self.writes[0][6:9], ("172.19.0.0/16", "dev", "br-pruned"))
+
+    def test_prune_during_ipv6_route_installation(self):
+        self.main["-4"].remove(self.pruned)
+        self.main["-6"].insert(0, dict(dst="fd12:3456:789b::/64", dev="br-pruned"))
+        self.assert_surviving_bridges()
+        self.assertEqual(self.writes[0][1:4], ("-6", "route", "replace"))
+
+    def test_prune_during_ipv6_gateway_restore(self):
+        (self.sysctl / "br-pruned").mkdir()
+        (self.sysctl / "br-pruned/disable_ipv6").write_text("0")
+        self.assert_surviving_bridges()
+        self.assertEqual(self.writes[0][1:4], ("-6", "address", "replace"))
+
+    def test_failed_delete_requires_confirmation_of_route_removal(self):
+        self.main["-4"].remove(self.pruned)
+        self.table["-4"].append(self.pruned)
+        self.table["-6"].append(self.compose)
+        self.failure = subprocess.CalledProcessError(2, "ip", stderr="RTNETLINK answers: No such process")
+        self.before_write = lambda: None
+        with self.assertRaises(subprocess.CalledProcessError):
+            docker_network.reconcile(None)
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(self.writes[0][2:7], ("route", "del", "table", "64500", "172.19.0.0/16"))
+
+        def remove_route():
+            self.links.remove("br-pruned")
+            self.table["-4"].remove(self.pruned)
+
+        self.before_write = remove_route
+        self.assert_surviving_bridges()
+
+    def test_unrelated_change_and_real_errors_are_fatal(self):
+        for reason in ('Cannot find device "br-pruned"', "RTNETLINK answers: Operation not permitted",
+                       "Error: invalid argument"):
+            self.writes.clear()
+            self.links.update(("br-pruned", "br-compose"))
+            drop = "br-compose" if reason.startswith("Cannot") else "br-pruned"
+            self.before_write = lambda name=drop: self.links.discard(name)
+            self.failure = subprocess.CalledProcessError(1, "ip", stderr=reason)
+            with self.subTest(reason=reason), self.assertRaises(subprocess.CalledProcessError) as error:
+                docker_network.reconcile(None)
+            self.assertIs(error.exception, self.failure)
+            self.assertEqual(len(self.writes), 1)
+
+    def test_continuous_source_changes_exhaust_reconciliation(self):
+        addresses = iter((2, 3, 4))
+        self.before_write = lambda: self.pruned.update(prefsrc=f"172.19.0.{next(addresses)}")
+        self.failure = subprocess.CalledProcessError(2, "ip", stderr="Error: Invalid prefsrc address.")
+        with self.assertRaises(subprocess.CalledProcessError) as error:
+            docker_network.reconcile(None)
+        self.assertIs(error.exception, self.failure)
+        self.assertEqual([command[-1] for command in self.writes], ["172.19.0.1", "172.19.0.2", "172.19.0.3"])
 
 
 class NotificationDelivery(unittest.TestCase):

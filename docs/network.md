@@ -288,7 +288,9 @@ journalctl -u tailscaled -u site-tailscale-routes -b
 
 ## Docker 与 Compose
 
-同时启用 Docker 与 `site.network.enable` 时，默认 bridge 直接使用 `169.254.53.53`，自建/Compose bridge 使用 `127.0.0.11` 解析服务名并将外部查询转交宿主。`site-container-network.service` 同步网桥路由表 `64500`（优先级 `94`）、`inet site_containers` 及网桥的 IPv6 邻居发现放行规则。
+同时启用 Docker 与 `site.network.enable` 时，默认 bridge 直接使用 `169.254.53.53`，自建/Compose bridge 使用 `127.0.0.11` 解析服务名并将外部查询转交宿主。`site-container-network.service` 同步网桥路由表 `64500`（优先级 `94`），再按同步完成的拓扑更新 `inet site_containers`、DNS 和本地访问的网桥集合及 IPv6 邻居发现规则。
+
+Docker 清理网络可能与网关地址或路由更新同时发生。写入失败时，服务只在确认失败目标已消失或改变后重新采集拓扑，保留其他网桥的路由和保护规则。每轮最多尝试三次，权限、配置错误或持续失败会使服务报错退出。
 
 同一服务创建 `site-direct` 网络。加入该网络的容器直接走物理网卡，使用 `network-exclude dns` 管理的解析器。
 

@@ -18,6 +18,7 @@ ROUTE_TABLE = "64500"
 PRIORITY = "94"
 PROTOCOL = "99"
 NEIGHBOR_COMMENT = "site-container-neighbors"
+RECONCILE_ATTEMPTS = 3
 
 
 def run(*args, check=True, data=None):
@@ -31,7 +32,7 @@ class Docker(http.client.HTTPConnection):
         self.sock.connect("/run/docker.sock")
 
 
-def topology(ipv6_pending):
+def bridge_inventory(ipv6_pending):
     connection = Docker("localhost", timeout=10)
     try:
         connection.request("GET", "/networks")
@@ -42,6 +43,7 @@ def topology(ipv6_pending):
     finally:
         connection.close()
     bridges = set()
+    gateways = []
     only4 = ipv6.ipv4_only()
     reconcile = False
     addresses = {link["ifname"]: {str(ipaddress.ip_interface(f"{a['local']}/{a['prefixlen']}"))
@@ -52,14 +54,16 @@ def topology(ipv6_pending):
             continue
         name = (network.get("Options") or {}).get("com.docker.network.bridge.name")
         name = name or ("docker0" if network["Name"] == "bridge" else "br-" + network["Id"][:12])
+        if name not in addresses:
+            continue
         bridges.add(name)
         # Disabling IPv6 removes bridge addresses in the host namespace.
         # Docker retains its IPAM configuration and the containers' addresses;
         # restore its gateway when the host enables IPv6 again.
-        disabled = Path("/proc/sys/net/ipv6/conf") / name / "disable_ipv6"
+        disabled = ipv6.SYSCTL / name / "disable_ipv6"
         try:
-            ipv6_enabled = name in addresses and disabled.read_text().strip() == "0"
-        except OSError:
+            ipv6_enabled = disabled.read_text().strip() == "0"
+        except FileNotFoundError:
             continue
         if ipv6_enabled:
             if only4:
@@ -71,11 +75,15 @@ def topology(ipv6_pending):
                     prefix = ipaddress.ip_network(ipam["Subnet"]).prefixlen
                     address = str(ipaddress.ip_interface(f"{gateway}/{prefix}"))
                     if address not in addresses[name]:
-                        run("ip", "-6", "address", "replace", address, "dev", name)
+                        gateways.append((name, address))
     if reconcile and ipv6_pending is not None:
         # Docker may enable IPv6 explicitly while creating a bridge. The mode
         # coordinator owns host sysctls and serializes changes with on/off.
         ipv6_pending.touch()
+    return sorted(bridges), gateways
+
+
+def bridge_routes(bridges):
     routes = {}
     for family in ("-4", "-6"):
         for route in json.loads(run("ip", family, "-j", "route", "show", "table", "main").stdout):
@@ -85,7 +93,7 @@ def topology(ipv6_pending):
             if network.is_link_local or network.is_multicast:
                 continue
             routes[family, str(network)] = (route["dev"], route.get("prefsrc"))
-    return sorted(bridges), routes
+    return routes
 
 
 def rules(action):
@@ -97,19 +105,76 @@ def rules(action):
             run("ip", family, "rule", action, "pref", PRIORITY, "table", ROUTE_TABLE, "protocol", PROTOCOL)
 
 
+def table_routes(family):
+    result = run("ip", family, "-j", "route", "show", "table", ROUTE_TABLE, check=False)
+    if result.returncode and "FIB table does not exist" in result.stderr:
+        return {}
+    result.check_returncode()
+    return {r["dst"]: (r.get("dev"), r.get("prefsrc")) for r in json.loads(result.stdout)}
+
+
+def missing_device(error, device):
+    return (error.stderr or "").strip() in (f'Cannot find device "{device}"', "RTNETLINK answers: No such device")
+
+
+class TopologyChanged(Exception):
+    """A failed update no longer targets the observed bridge or route."""
+
+
+def restore_gateways(gateways):
+    for device, address in gateways:
+        try:
+            run("ip", "-6", "address", "replace", address, "dev", device)
+        except subprocess.CalledProcessError as error:
+            if not missing_device(error, device) or (device, address) in bridge_inventory(None)[1]:
+                raise
+            raise TopologyChanged from error
+
+
 def routing(desired):
     for family in ("-4", "-6"):
-        existing = run("ip", family, "-j", "route", "show", "table", ROUTE_TABLE, check=False)
-        current = {r["dst"]: r for r in json.loads(existing.stdout or "[]")}
+        current = table_routes(family)
         for (version, prefix), (device, source) in desired.items():
             if version != family:
                 continue
-            old = current.pop(prefix, {})
-            if old.get("dev") != device or old.get("prefsrc") != source:
+            if current.pop(prefix, None) == (device, source):
+                continue
+            try:
                 run("ip", family, "route", "replace", "table", ROUTE_TABLE, prefix,
                     "dev", device, "proto", PROTOCOL, *(["src", source] if source else []))
-        for prefix in current:
-            run("ip", family, "route", "del", "table", ROUTE_TABLE, prefix, "proto", PROTOCOL)
+            except subprocess.CalledProcessError as error:
+                invalid_source = source and (error.stderr or "").strip() == "Error: Invalid prefsrc address."
+                if not (missing_device(error, device) or invalid_source):
+                    raise
+                bridges, _ = bridge_inventory(None)
+                if bridge_routes(bridges).get((family, prefix)) == (device, source):
+                    raise
+                raise TopologyChanged from error
+        for prefix, target in current.items():
+            try:
+                run("ip", family, "route", "del", "table", ROUTE_TABLE, prefix, "proto", PROTOCOL)
+            except subprocess.CalledProcessError as error:
+                absent = ("RTNETLINK answers: No such process", "Error: FIB table does not exist.")
+                if (error.stderr or "").strip() not in absent:
+                    raise
+                if table_routes(family).get(prefix) == target:
+                    raise
+                raise TopologyChanged from error
+
+
+def reconcile(ipv6_pending):
+    # Docker can prune a bridge between inventory and an ip write. Recompute
+    # only after confirming the failed target changed, keeping live routes in place.
+    for attempt in range(1, RECONCILE_ATTEMPTS + 1):
+        try:
+            bridges, gateways = bridge_inventory(ipv6_pending)
+            restore_gateways(gateways)
+            routes = bridge_routes(bridges)
+            routing(routes)
+            return bridges, routes
+        except TopologyChanged as change:
+            if attempt == RECONCILE_ATTEMPTS:
+                raise change.__cause__
 
 
 def firewall(bridges, routes, lockdown):
@@ -238,8 +303,7 @@ def watch(dns, lockdown, local_access, ipv6_pending):
             while True:
                 if lockdown:
                     ensure_site_direct()
-                bridges, routes = topology(ipv6_pending)
-                routing(routes)
+                bridges, routes = reconcile(ipv6_pending)
                 current = (bridges, routes)
                 if current != previous or run("nft", "list", "table", "inet", TABLE, check=False).returncode:
                     firewall(bridges, routes, lockdown)
