@@ -20,7 +20,7 @@ import sys
 import tempfile
 import threading
 import time
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.request import Request, urlopen
 
 from tests.integration import finish_precheck, precheck
@@ -466,6 +466,51 @@ def check_upgrade_cache(work, entry, secret, public):
             assert "Fixture warning" in render(state)
 
 
+def check_finish_checkpoint(state):
+    directory = state.resolve() / "cache"
+    status = directory / "status.json"
+    write = cache.atomic_json
+    write(directory / "configuration.json", {})
+    started, release = threading.Event(), threading.Event()
+    publisher = Mock(dry_run=False, pending={})
+
+    def pause_after_reply(path, value):
+        write(path, value)
+        if path == status:
+            started.set()
+        elif path.parent == directory / "responses":
+            assert release.wait(10), "checkpoint did not consume the response"
+            # The publishing context can stop the worker immediately after the caller returns.
+            (directory / "stop").touch()
+            raise SystemExit(128 + cache.signal.SIGTERM)
+
+    with (
+        patch.object(cache, "Publisher", return_value=publisher),
+        patch.object(cache.signal, "signal"),
+        patch.object(cache, "atomic_json", pause_after_reply),
+        ThreadPoolExecutor(max_workers=1) as pool,
+    ):
+        worker = pool.submit(cache.serve, state)
+        try:
+            assert started.wait(10)
+            cache.checkpoint(state, "results", finish=True)
+            publisher.upload.assert_called_once_with(drain=True)
+            assert not list((directory / "requests").glob("*.json"))
+            assert json.loads(status.read_text())["result"] == "success"
+        finally:
+            release.set()
+            worker.result(timeout=10)
+        assert json.loads(status.read_text())["result"] == "success"
+
+    # A previous success cannot acknowledge a new request after the worker exited.
+    try:
+        cache.checkpoint(state, "late", finish=True)
+    except RuntimeError as error:
+        assert "exited before completing publication" in str(error)
+    else:
+        raise AssertionError("accepted a checkpoint without its response")
+
+
 def check_build_diagnostics(state):
     first = "Cannot build 'first.drv'.\n" + "错" * 4000 + "\nfirst assertion"
     second = "Cannot build 'second.drv'.\n" + "x" * 9000 + "\nsecond assertion"
@@ -598,6 +643,7 @@ def _run_suite(args):
     # Verify report.verify_results rejects missing/empty manifests and tracks duplicate-name distinct-drv entries.
     with tempfile.TemporaryDirectory(prefix="report-verify-contract-") as report_tmp:
         rroot = Path(report_tmp)
+        check_finish_checkpoint(rroot / "finish")
         check_build_diagnostics(rroot / "diagnostics")
         empty_state = rroot / "missing-manifest"
         empty_state.mkdir()

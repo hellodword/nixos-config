@@ -657,7 +657,7 @@ def serve(state):
     signal.signal(signal.SIGTERM, terminate)
     with (directory / "worker.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        active_request = None
+        active_request = final_response = None
         try:
             publisher = Publisher(state, json.loads((directory / "configuration.json").read_text()))
             atomic_json(directory / "status.json", {"result": "running"})
@@ -676,14 +676,18 @@ def serve(state):
                     publisher.collect_queue()
                     publisher.reconcile()
                     publisher.upload(drain=True)
-                    reply = {"result": "success"}
-                    if publisher.dry_run and request["finish"]:
-                        reply["dryRunCandidate"] = publisher.upgrade["head"]
-                    atomic_json(directory / "responses" / active_request.name, reply)
+                    response = directory / "responses" / active_request.name
                     active_request.unlink()
+                    reply = {"result": "success"}
+                    if request["finish"]:
+                        if publisher.dry_run:
+                            reply["dryRunCandidate"] = publisher.upgrade["head"]
+                        atomic_json(directory / "status.json", {"result": "success"})
+                        final_response = response
+                    # The caller may stop the publisher as soon as the response is visible.
+                    atomic_json(response, reply)
                     active_request = None
                     if request["finish"]:
-                        atomic_json(directory / "status.json", {"result": "success"})
                         return
                     publisher.phase = publisher.background_phase
                     next_poll = time.monotonic() + 1.0
@@ -697,18 +701,19 @@ def serve(state):
                     time.sleep(0.1)
         except BaseException as error:
             if isinstance(error, SystemExit) and (directory / "stop").exists():
-                atomic_json(directory / "status.json", {"result": "stopped"})
+                if final_response is None or not final_response.exists():
+                    atomic_json(directory / "status.json", {"result": "stopped"})
                 return
             phase = publisher.phase if publisher else "publisher-start"
             message = f"{type(error).__name__}: {error}"
             record(state, {"kind": "cache-error", "phase": phase, "error": message})
-            if active_request is not None:
-                atomic_json(
-                    directory / "responses" / active_request.name,
-                    {"result": "failure", "error": message},
-                )
-                active_request.unlink(missing_ok=True)
-            atomic_json(directory / "status.json", {"result": "failure", "error": message})
+            failure = {"result": "failure", "error": message}
+            try:
+                atomic_json(directory / "status.json", failure)
+            finally:
+                if active_request is not None:
+                    atomic_json(directory / "responses" / active_request.name, failure)
+                    active_request.unlink(missing_ok=True)
             traceback.print_exc()
             raise
 
