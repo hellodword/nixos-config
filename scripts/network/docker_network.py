@@ -113,8 +113,8 @@ def table_routes(family):
     return {r["dst"]: (r.get("dev"), r.get("prefsrc")) for r in json.loads(result.stdout)}
 
 
-def missing_device(error, device):
-    return (error.stderr or "").strip() in (f'Cannot find device "{device}"', "RTNETLINK answers: No such device")
+def missing_device(message, device):
+    return message in (f'Cannot find device "{device}"', "RTNETLINK answers: No such device")
 
 
 class TopologyChanged(Exception):
@@ -126,7 +126,10 @@ def restore_gateways(gateways):
         try:
             run("ip", "-6", "address", "replace", address, "dev", device)
         except subprocess.CalledProcessError as error:
-            if not missing_device(error, device) or (device, address) in bridge_inventory(None)[1]:
+            message = (error.stderr or "").strip()
+            if not missing_device(message, device) and message != "Error: ipv6: device is going away.":
+                raise
+            if (device, address) in bridge_inventory(None)[1]:
                 raise
             raise TopologyChanged from error
 
@@ -143,8 +146,13 @@ def routing(desired):
                 run("ip", family, "route", "replace", "table", ROUTE_TABLE, prefix,
                     "dev", device, "proto", PROTOCOL, *(["src", source] if source else []))
             except subprocess.CalledProcessError as error:
-                invalid_source = source and (error.stderr or "").strip() == "Error: Invalid prefsrc address."
-                if not (missing_device(error, device) or invalid_source):
+                message = (error.stderr or "").strip()
+                # Connected routes use different Netlink diagnostics for each family.
+                down, invalid_source = {
+                    "-4": ("Error: Device for nexthop is not up.", "Error: Invalid prefsrc address."),
+                    "-6": ("Error: Nexthop device is not up.", "Error: Invalid source address."),
+                }[family]
+                if not (missing_device(message, device) or message == down or (source and message == invalid_source)):
                     raise
                 bridges, _ = bridge_inventory(None)
                 if bridge_routes(bridges).get((family, prefix)) == (device, source):

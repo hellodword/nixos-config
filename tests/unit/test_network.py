@@ -117,6 +117,46 @@ class DockerBridgeRouting(unittest.TestCase):
         self.assert_surviving_bridges()
         self.assertEqual(self.writes[0][1:4], ("-6", "address", "replace"))
 
+    def test_netlink_errors_require_matching_operation_and_changed_target(self):
+        down4 = "Error: Device for nexthop is not up."
+        down6 = "Error: Nexthop device is not up."
+        source4 = "Error: Invalid prefsrc address."
+        source6 = "Error: Invalid source address."
+        removed6 = "Error: ipv6: device is going away."
+        diagnostics = (down4, down6, source4, source6, removed6, "RTNETLINK answers: Operation not permitted",
+                       "Error: ipv6: IPv6 is disabled on this device.", "Error: Invalid gateway address.")
+        self.table["-6"].append(self.compose)
+        prune = self.before_write
+
+        def check(operation, *applicable):
+            for removed in (False, True):
+                self.before_write = prune if removed else lambda: None
+                for reason in diagnostics:
+                    with self.subTest(operation=operation, reason=reason, removed=removed):
+                        self.links.add("br-pruned")
+                        self.writes.clear()
+                        self.failure = subprocess.CalledProcessError(2, "ip", stderr=reason)
+                        if removed and reason in applicable:
+                            self.assert_surviving_bridges()
+                        else:
+                            with self.assertRaises(subprocess.CalledProcessError) as error:
+                                docker_network.reconcile(None)
+                            self.assertIs(error.exception, self.failure)
+                        self.assertEqual(len(self.writes), 1)
+
+        check("IPv4 route with src", down4, source4)
+        del self.pruned["prefsrc"]
+        check("IPv4 route", down4)
+        self.main["-4"].remove(self.pruned)
+        route = dict(dst="fd12:3456:789b::/64", dev="br-pruned")
+        self.main["-6"].append(route)
+        check("IPv6 route", down6)
+        route["prefsrc"] = "fd12:3456:789b::1"
+        check("IPv6 route with src", down6, source6)
+        (self.sysctl / "br-pruned").mkdir()
+        (self.sysctl / "br-pruned/disable_ipv6").write_text("0")
+        check("IPv6 gateway address", removed6)
+
     def test_failed_delete_requires_confirmation_of_route_removal(self):
         self.main["-4"].remove(self.pruned)
         self.table["-4"].append(self.pruned)
