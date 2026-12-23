@@ -175,7 +175,7 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 后台调度由[测试配置](../tests/vm/background.nix)按场景安排，配置在启动和重启时一致生效。备份与网络场景准备好数据、仓库和模拟上游后，启动对应的真实 timer 或服务。备份场景将 `site-backup-*-notify` 缩短至秒级轮询以加速补发验证，其余状态刷新保留生产调度。Nix 存储、VPS 发布/证书状态与 Docker 镜像等后台清理由场景控制，供正在运行的任务完成工作。`vm-sway` 与 `vm-boot-persist` 使用确定性本地壁纸并延迟自动壁纸下载定时器，HTTPS 壁纸状态机与 Firejail 静态入口契约分别由非 VM 检查 `desktop` 与 `sandbox` 验证。
 
-[通知测试](../tests/vm/notifications.py) 以发送用户通过 `/run/site-notifications/send.sock` 提交空对象，确认 API 返回 400，再从 Apprise 容器确认 Bark 健康端点返回 200 和 `ok`。随后逐次核对上游实际收到的负载、响应状态和命令报告的投递次数。
+`vm-backup` 和 `vm-network-local` 共用[通知就绪探针](../tests/vm/notifications.py)。`sender` 通过 `/run/site-notifications/send.sock` 提交空对象，确认 Apprise API 返回 400，再从 `site-apprise` 容器请求 Bark 的 `/healthz`，确认返回 200 和 `ok`。等待期间只重复这两项探测，超时报告组件和最后一次观察。就绪后每条消息只调用一次 CLI，客户端按退避策略最多尝试三次。备份场景逐次核对模拟上游收到的负载、响应状态和客户端报告的投递次数。
 
 [VM 清单](../nix/vm-checks.nix) 列出每个场景的升级告警范围。CI 分组可用 `nix run ./infra#ci -- explain` 查看。
 
@@ -188,6 +188,8 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 - `vm-vps` 使用 `nixpkgs-remote` 构建 bootstrap 镜像和完整系统，经 SSH 验证部署、重启、回滚和出口切换。Worker 打包通过 Wrangler 沙箱 dry-run 验证，进程检查 `vps` 负责订阅协议与证书 Worker。
 
 ### 网络阻断与恢复
+
+`vm-network-local` 在首启、启动通知网络和重启 Docker 后分别验证 Bark 投递。后两次从对应命令返回时立即开始探测，两项探针共用单调时钟计时的 180 秒、90 秒期限，发送另限 180 秒、120 秒。每次成功都须在模拟 APNs 的新增记录中看到指定出口 `192.168.1.20`、对应消息和 HTTP 200。仅恢复时客户端三次尝试后仍无 HTTP 响应或返回 424，且从指定出口独立请求模拟上游只产生一条成功的 `/fixture-health` 记录，升级检查才可告警。就绪超时、发送返回 503 或接收证据不符均失败。常规 `network` 检查用模拟时钟验证就绪、单次发送和告警条件。
 
 `vm-network-local` 在策略切换前后核对 DNS 服务的主进程和实际解析。升级时，重复查询、规则跟踪或日志展示差异可告警。日志隔离须独立验证，测试分别向默认 journal 和 `network` namespace 写入标记，核对服务的 `LogNamespace` 和各自可见的记录。策略激活失败还须检查 `/run/site-network-policy/last-error.json` 及 `current` 指向的配置和凭据。
 

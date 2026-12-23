@@ -19,8 +19,9 @@ from unittest import mock
 
 from tests.fixtures import vm_network_fixture as fixture
 from tests.support import load_script
-from tests.upgrade import checks
+from tests.upgrade import Checks, checks
 from tests.vm.network_common import NetworkHarness, audit_observations, continuous_records
+from tests.vm.notifications import NetworkNotifications
 
 renderer = load_script("network/render.py")
 runtime = load_script("network/runtime_policy.py")
@@ -43,6 +44,105 @@ def fifo_timeout():
     finally:
         signal.alarm(0)
         signal.signal(signal.SIGALRM, previous_handler)
+
+
+class NotificationDelivery(unittest.TestCase):
+    def setUp(self):
+        self.now = self.api_ready = self.bark_ready = 0
+        clock = self.enterContext(mock.patch("tests.vm.notifications.time"))
+        clock.monotonic.side_effect = lambda: self.now
+        clock.sleep.side_effect = self.advance
+        self.sends = []
+        self.command_error = None
+        self.upgrade = Checks("vm-network-local", {"notification_recovery": "Bark failed"})
+        self.result = dict(channel="bark", delivered=True, attempts=1)
+        self.receipt = dict(peer="192.168.1.20", status=200, path="/3/device/synthetic-apns-token",
+                            body={"aps": {"alert": {"body": "通知"}}})
+        self.events = [self.receipt]
+        self.exit = mock.Mock()
+        client = SimpleNamespace(execute=self.execute, wait_for_unit=mock.Mock())
+        target = SimpleNamespace(succeed=self.read_events)
+        self.bark = NetworkNotifications(client, target, self.exit, python="python3", curl="curl", ca="ca.pem")
+
+    def advance(self, seconds):
+        self.now += seconds
+        self.assertLess(self.now, 400, "notification readiness did not terminate")
+
+    def execute(self, command, *, timeout):
+        if "/notify/local" in command:
+            self.assertIn("sender", command)
+            self.assertIn("/run/site-notifications/send.sock", command)
+            return 0, "400" if self.now >= self.api_ready else "503"
+        if "/healthz" in command:
+            self.assertIn("docker exec site-apprise", command)
+            return 0, "200 ok" if self.now >= self.bark_ready else "200 starting"
+        self.assertIn("bark", command)
+        self.sends.append((self.now, timeout))
+        return self.command_error or (int(not self.result["delivered"]), json.dumps({"channels": [self.result]}))
+
+    def read_events(self, command):
+        if "wc -l" in command:
+            return "4"
+        self.assertIn("tail -n +5 ", command)
+        return "\n".join(map(json.dumps, self.events))
+
+    def recover(self, policy=None):
+        self.bark.check_notification_recovery("通知", policy or self.upgrade, ready_timeout=90, send_timeout=120)
+
+    def test_startup_and_recovery_wait_before_one_send(self):
+        self.api_ready, self.bark_ready = 28, 45
+        self.bark.startup("通知")
+        self.api_ready, self.bark_ready = 73, 132
+        self.recover()
+        self.assertEqual(self.sends, [(45, 180), (132, 120)])
+        self.assertFalse(self.upgrade.failed)
+        self.exit.succeed.assert_not_called()
+
+    def test_readiness_deadline_covers_both_probes(self):
+        self.api_ready, self.bark_ready = 208, 300
+        with self.assertRaisesRegex(TimeoutError, "Apprise API.*503"):
+            self.bark.check_notification_recovery("通知", self.upgrade, ready_timeout=180, send_timeout=180)
+        self.assertEqual(self.now, 180)
+        with self.assertRaisesRegex(TimeoutError, "Bark.*200 starting"):
+            self.recover()
+        self.assertEqual(self.now, 270)
+        self.assertEqual(self.sends, [])
+
+    def test_invalid_delivery_is_not_retried_or_downgraded(self):
+        for events in ([], [self.receipt | {"peer": "192.168.1.10"}], [self.receipt | {"status": 500}],
+                       [self.receipt | {"body": {"aps": {"alert": {"body": "其他"}}}}]):
+            self.events = events
+            with self.subTest(events=events), self.assertRaises(AssertionError):
+                self.recover()
+        for attempts, status in ((3, 503), (2, 424)):
+            self.result.update(delivered=False, attempts=attempts, httpStatus=status)
+            self.sends.clear()
+            with self.subTest(result=self.result), self.assertRaises(AssertionError):
+                self.recover()
+            self.assertEqual(self.sends, [(0, 120)])
+        self.command_error = (124, "timeout")
+        with self.assertRaisesRegex(AssertionError, "通知.*124"):
+            self.recover()
+        self.exit.succeed.assert_not_called()
+
+    def test_recovery_requires_independent_fixture_evidence_before_policy(self):
+        health = dict(peer="192.168.1.20", status=200, path="/fixture-health", body={})
+        self.result.update(delivered=False, attempts=3, httpStatus=424)
+        for events in ([], [self.receipt], [health, self.receipt], [health | {"peer": "192.168.1.10"}]):
+            self.events = events
+            with self.subTest(events=events), self.assertRaises(AssertionError):
+                self.recover()
+        self.events = [health]
+        for status in (None, 424):
+            self.result["httpStatus"] = status
+            self.exit.succeed.reset_mock()
+            with self.assertRaisesRegex(AssertionError, "notification_recovery"):
+                self.recover(Checks())
+            self.upgrade.failed.clear()
+            self.recover()
+            self.assertEqual(self.upgrade.failed, {"Bark failed"})
+            self.assertEqual(self.exit.succeed.call_count, 2)
+            self.assertIn("/fixture-health", self.exit.succeed.call_args.args[0])
 
 
 class TrafficAudit(unittest.TestCase):

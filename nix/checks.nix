@@ -440,6 +440,7 @@ rec {
         ../data/network/dns-upstreams.toml
         ../tests/unit/test_network.py
         ../tests/vm/network_common.py
+        ../tests/vm/notifications.py
         ../tests/integration/dns.py
         ../tests/integration/network.py
         ../tests/fixtures/__init__.py

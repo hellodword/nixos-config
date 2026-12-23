@@ -1,6 +1,98 @@
 """Exercise sending, provider failure and confinement together using the real services."""
 import json
 import shlex
+import time
+
+
+def wait_for_notifications(machine, python, *, timeout):
+    # An empty payload reaches API validation without dispatching a notification.
+    api = (
+        "curl --max-time 5 -sS --unix-socket /run/site-notifications/send.sock "
+        "-o /dev/null -w '%{http_code}' --data '{}' http://localhost/notify/local"
+    )
+    bark = (
+        "import requests; r = requests.get('http://bark:8080/healthz', timeout=5); "
+        "print(r.status_code, r.text, end='')"
+    )
+    probes = (
+        ("Apprise API", "su -s /bin/sh sender -c " + shlex.quote(api), "400"),
+        ("Bark /healthz", f"docker exec site-apprise {python} -c {shlex.quote(bark)}", "200 ok"),
+    )
+    deadline = time.monotonic() + timeout
+    last = "no probe completed"
+
+    def remaining():
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError(f"Notification readiness timed out after {timeout}s: {last}")
+        return seconds
+
+    while True:
+        for component, command, expected in probes:
+            code, output = machine.execute(command + " 2>&1", timeout=min(10, remaining()))
+            last = f"{component} exited {code}, got {output!r}, expected {expected!r}"
+            if code or output != expected:
+                time.sleep(min(1, remaining()))
+                break
+        else:
+            remaining()
+            return
+
+
+class NetworkNotifications:
+    def __init__(self, client, target, upstream, *, python, curl, ca):
+        self.client = client
+        self.target = target
+        self.upstream = upstream
+        self.python = python
+        self.fixture_health = (
+            f"{curl} --noproxy '*' --max-time 10 -fsS --cacert {ca} "
+            "--resolve api.push.apple.com:443:198.51.100.30 "
+            "--data '{}' https://api.push.apple.com/fixture-health"
+        )
+
+    def startup(self, message):
+        self.client.wait_for_unit("docker-site-apprise.service")
+        self.client.wait_for_unit("docker-site-bark.service")
+        wait_for_notifications(self.client, self.python, timeout=180)
+        self.send(message, timeout=180)
+
+    def check_notification_recovery(self, message, checks, *, ready_timeout, send_timeout):
+        wait_for_notifications(self.client, self.python, timeout=ready_timeout)
+        failure = self._send(message, timeout=send_timeout, recovery=True)
+        if failure is not None:
+            checks.expect(False, "notification_recovery", (message, failure))
+
+    def send(self, message, *, timeout):
+        self._send(message, timeout=timeout, recovery=False)
+
+    def _send(self, message, *, timeout, recovery):
+        log = "/run/notification-fixture/events.jsonl"
+        offset = int(self.target.succeed(f"if test -f {log}; then wc -l < {log}; else echo 0; fi"))
+        command = "su -s /bin/sh sender -c " + shlex.quote(shlex.join(["bark", message]))
+        code, output = self.client.execute(command, timeout=timeout)
+        try:
+            [result] = json.loads(output)["channels"]
+        except json.JSONDecodeError:
+            raise AssertionError(f"bark {message!r} exited {code} without a JSON result") from None
+        assert result["channel"] == "bark", result
+        if code:
+            assert recovery and code == 1 and result["delivered"] is False, (code, result)
+            assert result["attempts"] == 3 and result["httpStatus"] in (None, 424), result
+            # Test the TLS simulator from the designated exit independently of Bark.
+            self.upstream.succeed(self.fixture_health)
+
+        lines = self.target.succeed(f"tail -n +{offset + 1} {log}")
+        events = [json.loads(line) for line in lines.splitlines()]
+        assert events and all(event["peer"] == "192.168.1.20" and event["status"] == 200
+                              for event in events), events
+        if code:
+            assert len(events) == 1 and events[0]["path"] == "/fixture-health", events
+            return result
+        assert result["delivered"] is True and all(
+            event["path"] == "/3/device/synthetic-apns-token"
+            and event["body"]["aps"]["alert"]["body"] == message for event in events
+        ), (message, result, events)
 
 
 def notification_smoke(machine, upstream, python, runtime, checks):
@@ -85,14 +177,7 @@ def exercise_notifications(machine, upstream, python, checks):
     machine.wait_for_unit("haproxy.service")
     machine.wait_for_unit("docker-site-apprise.service")
     machine.wait_for_unit("docker-site-bark.service")
-    # An empty payload reaches API validation without dispatching a notification.
-    api_probe = (
-        "test \"$(curl --max-time 5 -sS --unix-socket /run/site-notifications/send.sock "
-        "-o /dev/null -w '%{http_code}' --data '{}' http://localhost/notify/local)\" = 400"
-    )
-    machine.wait_until_succeeds("su -s /bin/sh sender -c " + shlex.quote(api_probe), timeout=180)
-    bark_probe = "import requests; r = requests.get('http://bark:8080/healthz', timeout=5); assert r.status_code == 200 and r.text == 'ok'"
-    machine.wait_until_succeeds(f"docker exec site-apprise {python} -c {shlex.quote(bark_probe)}", timeout=180)
+    wait_for_notifications(machine, python, timeout=180)
 
     event_count = 0
 
