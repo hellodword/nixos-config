@@ -3,13 +3,16 @@
 
 import argparse
 import base64
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, redirect_stderr
+from contextlib import closing, contextmanager, redirect_stderr
+from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import socket
 import subprocess
@@ -60,28 +63,69 @@ def verify(uri, roots, public):
     ])
 
 
-def free_port():
-    with socket.socket() as listener:
-        listener.bind(("127.0.0.1", 0))
-        return listener.getsockname()[1]
+def startup_messages(path):
+    with path.open(errors="replace") as log:
+        for line in log:
+            message = line.strip()
+            if message == "stack backtrace:":
+                # Keep the oranc panic in the bounded log excerpt.
+                break
+            if message.startswith("{"):
+                try:
+                    message = json.loads(message).get("msg")
+                except json.JSONDecodeError:
+                    continue
+            if not isinstance(message, str) or not message:
+                continue
+            if re.search(r"(?i)authorization|password|passwd|secret|token|signing[_ -]?key|basic |bearer |\$2[aby]\$", message):
+                message = "[redacted]"
+            yield message[:256]
+
+
+def wait_for_service(process, log_path, *, oranc_port=None, expected_status=200):
+    registry = oranc_port is None
+    name, path = ("registry", "/v2/") if registry else ("oranc", "/")
+    greeting = b"oranc: OCI Registry As Nix Cache"
+    port = oranc_port
+    last = "no listening address"
+    deadline = time.monotonic() + 30
+    while process.poll() is None and time.monotonic() < deadline:
+        if port is None:
+            for message in startup_messages(log_path):
+                match = re.fullmatch(r"listening on 127\.0\.0\.1:([1-9][0-9]{0,4})", message)
+                if match and int(match[1]) <= 65535:
+                    port = int(match[1])
+                    break
+        if port is not None:
+            try:
+                with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as connection:
+                    connection.request("GET", path)
+                    with connection.getresponse() as response:
+                        status = response.status
+                        matched = (
+                            response.getheader("Docker-Distribution-API-Version") == "registry/2.0"
+                            if registry else response.read(len(greeting) + 1) == greeting
+                        )
+                if status == expected_status and matched:
+                    if process.poll() is None:
+                        return port
+                    break
+                last = f"HTTP {status}" + ("" if matched else f" without {name} identity")
+            except (OSError, HTTPException) as error:
+                last = type(error).__name__
+        time.sleep(0.1)
+    status = process.poll()
+    reason = f"exited with status {status}" if status is not None else "timed out"
+    tail = list(deque(startup_messages(log_path), maxlen=6))
+    raise RuntimeError(f"{name} {reason} waiting for {path} HTTP {expected_status} (last: {last}): {tail!r}")
 
 
 @contextmanager
-def listening(command, port, log=None):
-    process = subprocess.Popen(command, stdout=log or sys.stderr, stderr=log or sys.stderr)
+def listening(command, log_path, **probe):
+    with log_path.open("wb") as log:
+        process = subprocess.Popen(command, stdout=log, stderr=log)
     try:
-        deadline = time.monotonic() + 30
-        while True:
-            if process.poll() is not None:
-                raise RuntimeError("cache service exited before listening")
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=0.2):
-                    break
-            except OSError:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("cache service did not become ready")
-                time.sleep(0.1)
-        yield process
+        yield process, wait_for_service(process, log_path, **probe)
     finally:
         if process.poll() is None:
             process.terminate()
@@ -90,6 +134,34 @@ def listening(command, port, log=None):
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def local_registry(work, *, htpasswd=None):
+    name = "authenticated-registry" if htpasswd else "registry"
+    configuration = work / f"{name}.json"
+    settings = {
+        "version": 0.1,
+        "log": {"level": "info", "formatter": "json"},
+        "storage": {"filesystem": {"rootdirectory": str(work / name)}},
+        "http": {"addr": "127.0.0.1:0"},
+    }
+    if htpasswd:
+        settings["auth"] = {"htpasswd": {"realm": "synthetic", "path": str(htpasswd)}}
+    configuration.write_text(json.dumps(settings))
+    return listening(
+        ["registry", "serve", str(configuration)],
+        work / f"{name}.log",
+        expected_status=401 if htpasswd else 200,
+    )
+
+
+def local_oranc(log_path):
+    # With --listen 127.0.0.1:0 oranc only reports port zero in its log.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        command = ["oranc", "server", "--no-ssl", "--listen", f"127.0.0.1:{port}"]
+    return listening(command, log_path, oranc_port=port)
 
 
 @contextmanager
@@ -208,24 +280,13 @@ def authenticated_recovery(
     htpasswd.write_text(
         "synthetic:$2y$05$.NdRFJroQ.3tRrXEUgXFgu9kRotvL5mnO58wyQmtOgaveSjL5z8Gq\n"
     )
-    port = free_port()
-    registry = f"127.0.0.1:{port}"
-    configuration = work / "authenticated-registry.json"
-    configuration.write_text(
-        json.dumps({
-            "version": 0.1,
-            "log": {"level": "error"},
-            "storage": {"filesystem": {"rootdirectory": str(work / "authenticated-registry")}},
-            "http": {"addr": registry},
-            "auth": {"htpasswd": {"realm": "synthetic", "path": str(htpasswd)}},
-        })
-    )
     netrc = work / "netrc"
     netrc.write_text(f"machine 127.0.0.1\nlogin {username}\npassword {password}\n")
     netrc.chmod(0o600)
-    origin = f"http://127.0.0.1:{proxy_port}/{registry}/synthetic/source"
     output_path = entry["outputs"][0]
-    with listening(["registry", "serve", str(configuration)], port):
+    with local_registry(work, htpasswd=htpasswd) as (_, port):
+        registry = f"127.0.0.1:{port}"
+        origin = f"http://127.0.0.1:{proxy_port}/{registry}/synthetic/source"
         run(["nix", "build", "--no-link", entry["drv"] + "^*"])
         content = Path(output_path).read_bytes()
         with patch.dict(os.environ, credentials):
@@ -302,6 +363,7 @@ def authenticated_recovery(
 
         logs = [
             proxy_log,
+            work / "authenticated-registry.log",
             state / "publisher.log",
             state / "timings.jsonl",
             *(state / "logs").rglob("*.log"),
@@ -912,26 +974,11 @@ def _run_suite(args):
                     fixture["forgedSigned"]["path"],
                 ])
 
-            registry_port, proxy_port = free_port(), free_port()
-            configuration = work / "registry.json"
-            configuration.write_text(
-                json.dumps({
-                    "version": 0.1,
-                    "log": {"level": "error"},
-                    "storage": {"filesystem": {"rootdirectory": str(work / "registry")}},
-                    "http": {"addr": f"127.0.0.1:{registry_port}"},
-                })
-            )
             proxy_log = work / "oranc.log"
             with (
                 patch.dict(os.environ, {"RUST_LOG": "oranc=info,oranc::registry=debug"}),
-                proxy_log.open("w") as log,
-                listening(["registry", "serve", str(configuration)], registry_port) as registry_process,
-                listening(
-                    ["oranc", "server", "--no-ssl", "--listen", f"127.0.0.1:{proxy_port}"],
-                    proxy_port,
-                    log,
-                ),
+                local_registry(work) as (registry_process, registry_port),
+                local_oranc(proxy_log) as (_, proxy_port),
             ):
                 shared_uri = (
                     f"http://127.0.0.1:{proxy_port}/127.0.0.1:{registry_port}/synthetic/shared-core"
