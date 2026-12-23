@@ -11,6 +11,10 @@ let
       ./__init__.py
       ./integration/__init__.py
       ./integration/desktop.py
+      ./unit/__init__.py
+      ./unit/test_vscode_cdp.py
+      ../infra/testing/runtime.py
+      ../infra/testing/vscode_cdp.py
       ../scripts/desktop/wallpaper.py
     ];
   };
@@ -37,7 +41,10 @@ import ./upgrade.nix
     pkgs.runCommand "desktop-configuration-and-fonts"
       {
         nativeBuildInputs = with pkgs; [
-          (python3.withPackages (p: [ p.pillow ]))
+          (python3.withPackages (p: [
+            p.pillow
+            p.playwright
+          ]))
           fontconfig
           openssl
           pango.bin
@@ -56,6 +63,7 @@ import ./upgrade.nix
         cp -r ${source}/. .
         ${mode.setup}
         mkdir -p $out
+        python3 -m unittest -v tests.unit.test_vscode_cdp
         dbus-run-session --config-file ${dbusSessionConf} -- \
           python3 -m tests.integration.desktop --sway-config ${
             home.xdg.configFile."sway/config".source
