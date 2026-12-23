@@ -477,7 +477,7 @@ in
         harness.check_log(checks, dns_log + "cache.nixos.org", "40-purpose-", retry=retry)
 
         container_start()
-        runpy.run_path("${./network_exclude.py}")["run"](client, target)
+        runpy.run_path("${./network_exclude.py}")["run"](client, target, container_request)
         harness.containers_active = True
         container_web(ipv6=True)
         container_local()

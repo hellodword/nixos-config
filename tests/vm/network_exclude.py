@@ -2,7 +2,7 @@
 import shlex
 
 
-def run(client, target):
+def run(client, target, container_request):
     def user(command):
         return client.succeed("runuser -u desktop -- " +
                               "env HOME=/home/desktop SHELL=/run/current-system/sw/bin/bash " +
@@ -25,7 +25,11 @@ def run(client, target):
 
     client.succeed("docker run -d --name excluded --network site-direct network-workflow:test")
     client.succeed("docker run -d --name excluded-web --network site-direct network-workflow:test httpd -f -p 8080 -h /www")
-    client.succeed("docker exec excluded curl -fsS http://excluded-web:8080 | grep -Fx 'container service'")
+    container_request(
+        client,
+        'body=$(docker exec excluded curl --noproxy "*" --max-time 6 -fsS http://excluded-web:8080) && '
+        'test "$body" = "container service"',
+    )
     assert client.succeed("docker exec excluded " + request).strip() == "192.168.1.10"
     assert client.succeed("docker run --rm --network site-direct --dns 192.168.1.20 "
                           "network-workflow:test " + query).strip() == "192.168.1.20"
