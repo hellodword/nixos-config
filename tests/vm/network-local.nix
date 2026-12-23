@@ -555,29 +555,46 @@ in
         container_web(ipv6=True)
         shared_cache(cache_nar_hash)
 
-        with subtest("Tailscale crash or stop never disrupts host, container, DNS, or notification traffic"):
-            client.succeed(
-                "mkdir -p /run/systemd/system/tailscaled.service.d; "
-                "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/tailscaled.service.d/crash-test.conf; "
-                "systemctl daemon-reload"
-            )
+        with subtest("First Bark call and network traffic after a Tailscale crash and a clean stop"):
+            def wait_for_tailscaled():
+                client.wait_for_unit("tailscaled.service")
+                client.wait_until_succeeds(
+                    'pid=$(systemctl show tailscaled -p MainPID --value) && test "$pid" -gt 0 && '
+                    'kill -0 "$pid" && test -e /sys/class/net/tailscale0',
+                    timeout=30,
+                )
+
             try:
+                client.succeed(
+                    "mkdir -p /run/systemd/system/tailscaled.service.d && "
+                    "printf '[Service]\\nRestart=no\\n' > /run/systemd/system/tailscaled.service.d/crash-test.conf && "
+                    "systemctl daemon-reload"
+                )
+                wait_for_tailscaled()
                 client.succeed("systemctl kill -s SIGKILL --kill-whom=main tailscaled")
                 client.wait_until_succeeds("test $(systemctl show tailscaled -p ActiveState --value) = failed", timeout=30)
+                result = client.succeed("systemctl show tailscaled -p Result,ExecMainStatus")
+                assert set(result.splitlines()) == {"Result=signal", "ExecMainStatus=9"}, result
+                bark.send("Tailscale崩溃后首次通知", timeout=120)
                 client.succeed("systemctl is-active sing-box")
                 harness.healthy()
                 harness.intercepted_dns(client, "web.proxy.test", ["", "docker exec ordinary ", compose_exec + " "], dual=True)
+
+                client.succeed("systemctl reset-failed tailscaled && systemctl start tailscaled")
+                wait_for_tailscaled()
                 client.succeed("systemctl stop tailscaled")
+                result = client.succeed("systemctl show tailscaled -p ActiveState,Result,MainPID")
+                assert set(result.splitlines()) == {"ActiveState=inactive", "Result=success", "MainPID=0"}, result
+                bark.send("Tailscale正常停止后首次通知", timeout=120)
                 harness.healthy()
                 container_local()
-                bark.send("Tailscale异常隔离", timeout=120)
             finally:
-                client.succeed(
-                    "rm -f /run/systemd/system/tailscaled.service.d/crash-test.conf; "
-                    "systemctl daemon-reload; systemctl reset-failed tailscaled; systemctl start tailscaled"
-                )
-                client.wait_for_unit("tailscaled.service")
-                client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
+                with runtime["cleanup_step"]("restoring tailscaled"):
+                    client.succeed(
+                        "rm -f /run/systemd/system/tailscaled.service.d/crash-test.conf && "
+                        "systemctl daemon-reload && systemctl reset-failed tailscaled && systemctl start tailscaled"
+                    )
+                    wait_for_tailscaled()
             harness.healthy()
 
         with subtest("live policy hot-update, invalid rejection, and atomic activation rollback"):
