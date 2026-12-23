@@ -13,9 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 import dns.message
 
 from tests.upgrade import checks
-from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port, plain_server
-
-
+from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, plain_server
+from tests.fixtures.network_fixture import PortReservations, TCP, UDP
 from tests.fixtures.dns_stack import processes, query, marker, read_events
 from tests.support import ROOT
 
@@ -54,10 +53,11 @@ def main():
         tailnet = Resolver("tailnet", 0)
         tailnet.ipv4 = "192.0.2.33"
         tailnet_port = stack.enter_context(plain_server(tailnet))
+        ports = stack.enter_context(PortReservations())
         # Reserve adjacent internal ranges separately from ephemeral fixture ports.
         config = {"groups": groups, "caStore": str(cert),
                   "tailnetUpstream": {"address": "127.0.0.1", "port": tailnet_port},
-                  "frontPort": free_port(), "bootstrapPort": free_port(),
+                  "frontPort": ports.reserve(TCP, UDP, ipv6=True), "bootstrapPort": ports.reserve(TCP, UDP),
                   "legPortBase": 15400, "racePortBase": 15500, "tunnelPortBase": 15600,
                   "routeFragments": {
                       "00-defaults.json": {"final": "proxy"},
@@ -101,7 +101,7 @@ def main():
                     for _, release in gates:
                         release.set()
 
-        with processes(args, config, root / "first"):
+        with processes(args, config, root / "first", reservations=ports):
             for winner in range(len(resolvers["cn"])):
                 name = f"winner-{winner}.cn.test"
                 for branch, resolver in enumerate(resolvers["cn"]):

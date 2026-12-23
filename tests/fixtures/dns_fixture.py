@@ -1,6 +1,5 @@
 """Authenticated local DoT/HTTP2 DoH fixtures with observable race branches."""
 import contextlib
-import socket
 import socketserver
 import ssl
 import struct
@@ -15,13 +14,7 @@ import h2.config
 import h2.connection
 import h2.events
 
-from .network_fixture import TCPServer, read_exact, serve
-
-
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+from .network_fixture import TCPServer, read_exact, serve, serve_pair
 
 
 def certificate(root):
@@ -83,7 +76,7 @@ class Resolver:
 
 @contextlib.contextmanager
 def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", address="127.0.0.1", port=0,
-                     *, on_query=None, on_sent=None):
+                     *, include_port=False, on_query=None, on_sent=None):
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(cert, key)
     context.set_alpn_protocols(["h2"] if protocol == "https" else ["dot"])
@@ -123,7 +116,7 @@ def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", ad
                             if isinstance(event, h2.events.RequestReceived):
                                 headers = dict(event.headers)
                                 assert headers[b":method"] == b"POST"
-                                assert headers[b":authority"] == hostname.encode()
+                                assert headers[b":authority"] == authority.encode()
                                 assert headers[b":path"] == b"/dns-query"
                                 bodies[event.stream_id] = bytearray()
                             elif isinstance(event, h2.events.DataReceived):
@@ -143,7 +136,9 @@ def encrypted_server(resolver, protocol, key, cert, hostname="resolver.test", ad
             except (OSError, EOFError):
                 pass
 
-    with serve(Server((address, port), Handler)) as server:
+    server = Server((address, port), Handler)
+    authority = f"{hostname}:{server.server_address[1]}" if include_port else hostname
+    with serve(server):
         yield server.server_address[1]
 
 
@@ -164,7 +159,5 @@ def plain_server(resolver):
             data, sock = self.request
             sock.sendto(resolver.response(data), self.client_address)
 
-    with serve(TCPServer(("127.0.0.1", 0), Stream)) as tcp:
-        port = tcp.server_address[1]
-        with serve(socketserver.ThreadingUDPServer(("127.0.0.1", port), Datagram)):
-            yield port
+    with serve_pair(Stream, lambda port: socketserver.ThreadingUDPServer(("127.0.0.1", port), Datagram)) as port:
+        yield port

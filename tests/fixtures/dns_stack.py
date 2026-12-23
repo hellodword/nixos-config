@@ -19,7 +19,7 @@ runtime = load_script("network/runtime_policy.py")
 
 
 @contextlib.contextmanager
-def processes(args, config, root, fragments=None, ipv4_only=False):
+def processes(args, config, root, fragments=None, ipv4_only=False, *, reservations=None):
     root.mkdir(parents=True, exist_ok=True)
     config = {**config, "logSocket": str(root / "dnstap.sock")}
     source = root / "policy.json"
@@ -58,6 +58,8 @@ def processes(args, config, root, fragments=None, ipv4_only=False):
             for group in config["groups"]:
                 if (root / f"race-{group}.json").exists():
                     start(f"race-{group}", [args.dnsproxy, "--config-path", str(root / f"race-{group}.json")], f"race-{group}.log")
+            if reservations is not None:
+                reservations.close()
             start("dnsdist", [args.dnsdist, "--supervised", "--disable-syslog", "-C", str(root / "dnsdist.conf")], "dnsdist.log")
             pending = {(port, tcp): "not queried" for port in (config["frontPort"], config["bootstrapPort"])
                        for tcp in (False, True)}

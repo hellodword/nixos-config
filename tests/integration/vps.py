@@ -31,8 +31,8 @@ import dns.message
 import dns.query
 
 from tests.support import ROOT, load_script
-from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port
-from tests.fixtures.network_fixture import http_server, socks_server, socks_http, proxy_process, serve
+from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server
+from tests.fixtures.network_fixture import PortReservations, TCP, UDP, http_server, socks_server, socks_http, proxy_process, serve
 
 model = load_script("vps/model.py")
 clients = load_script("vps/clients.py")
@@ -200,15 +200,11 @@ class InventoryProtocol(unittest.TestCase):
             for branch, upstream in enumerate(clients.DNS_UPSTREAMS["direct"]):
                 resolver = Resolver("cn", branch)
                 resolver.ipv4 = f"127.0.0.{branch + 1}"
-                port = free_port()
-                stack.enter_context(encrypted_server(resolver, upstream["protocol"], key, cert,
-                                                    hostname=f"resolver.test:{port}", port=port))
+                port = stack.enter_context(encrypted_server(resolver, upstream["protocol"], key, cert, include_port=True))
                 resolvers.append(resolver)
                 upstreams.append(upstream | {"address": "127.0.0.1", "port": port, "serverName": "resolver.test"})
             proxy_dns = Resolver("global", 0)
-            proxy_dns_port = free_port()
-            stack.enter_context(encrypted_server(proxy_dns, "https", key, cert,
-                                                hostname=f"resolver.test:{proxy_dns_port}", port=proxy_dns_port))
+            proxy_dns_port = stack.enter_context(encrypted_server(proxy_dns, "https", key, cert, include_port=True))
             socks, calls = stack.enter_context(socks_server(proxy_dns_port, origin))
             provider = {
                 "outbounds": [{"type": "socks", "tag": "fixture-path", "server": "127.0.0.1", "server_port": socks}],
@@ -232,7 +228,8 @@ class InventoryProtocol(unittest.TestCase):
                     clients.purposes, "sing_box", side_effect=lambda groups: sing_box_policy(groups, catalog)):
                 config = clients.mobile(provider)
             config["http_clients"][0]["tls"] = {"enabled": True, "certificate_path": str(cert)}
-            dns_port, socks_port = free_port(), free_port()
+            ports = stack.enter_context(PortReservations())
+            dns_port, socks_port = ports.reserve(TCP, UDP), ports.reserve()
             config["inbounds"] = [
                 {"type": "direct", "tag": "dns-test", "listen": "127.0.0.1", "listen_port": dns_port},
                 {"type": "socks", "tag": "socks-test", "listen": "127.0.0.1", "listen_port": socks_port},
@@ -273,6 +270,7 @@ class InventoryProtocol(unittest.TestCase):
                         for _, release in gates:
                             release.set()
 
+            ports.close()
             with (root / "sing-box.log").open("w") as log, proxy_process(CLIENT_SING_BOX, root, log, socks_port):
                 try:
                     bootstrap_resolvers = [i for i, resolver in enumerate(resolvers)
@@ -320,9 +318,7 @@ class InventoryProtocol(unittest.TestCase):
                 for branch in range(2):
                     resolver = Resolver(group, branch)
                     # Branch zero returns SERVFAIL for sf.* and NXDOMAIN for nx.*.
-                    port = free_port()
-                    stack.enter_context(encrypted_server(resolver, "https", key, cert,
-                                                        hostname=f"resolver.test:{port}", port=port))
+                    port = stack.enter_context(encrypted_server(resolver, "https", key, cert, include_port=True))
                     resolvers.append(resolver)
                     ports.append(port)
                 socks, calls = stack.enter_context(socks_server(ports, origin))
@@ -340,12 +336,13 @@ class InventoryProtocol(unittest.TestCase):
             }}
             vps = model.Inventory(inventory)
             server = vps.server("edge")
-            ports = {protocol: free_port() for protocol in ("trojan", "hysteria2")}
-            for inbound in server["inbounds"]:
-                inbound.update(listen="127.0.0.1", listen_port=ports[inbound["type"]],
-                               tls={"enabled": True, "certificate_path": str(cert), "key_path": str(key)})
-            (root / "network.json").write_text(json.dumps(server))
-            with (root / "sing-box.log").open("w") as log, proxy_process(SERVER_SING_BOX, root, log, ports["trojan"]):
+            with PortReservations() as reserved:
+                ports = {"trojan": reserved.reserve(), "hysteria2": reserved.reserve(UDP)}
+                for inbound in server["inbounds"]:
+                    inbound.update(listen="127.0.0.1", listen_port=ports[inbound["type"]],
+                                   tls={"enabled": True, "certificate_path": str(cert), "key_path": str(key)})
+                (root / "network.json").write_text(json.dumps(server))
+            with (root / "sing-box.log").open("w") as log, proxy_process(SERVER_SING_BOX, root, log, ports["trojan"], tls_cert=cert):
                 for name, (resolvers, calls) in observations.items():
                     path = next(p for p in vps.provider("primary", "trojan")["outbounds"]
                                 if p["tag"] == f"edge · [{name}] · Trojan")
@@ -353,9 +350,10 @@ class InventoryProtocol(unittest.TestCase):
                                 tls={"enabled": True, "server_name": "resolver.test", "certificate_path": str(cert)})
                     client = root / name
                     client.mkdir()
-                    port = free_port()
-                    (client / "network.json").write_text(json.dumps({
-                        "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": port}], "outbounds": [path]}))
+                    with PortReservations() as reserved:
+                        port = reserved.reserve()
+                        (client / "network.json").write_text(json.dumps({
+                            "inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": port}], "outbounds": [path]}))
                     with (client / "sing-box.log").open("w") as client_log, proxy_process(CLIENT_SING_BOX, client, client_log, port):
                         for domain in ("cached.fixture.example", "sf.fixture.example"):
                             self.assertEqual(socks_http(port, domain, origin), "proxy", (root / "sing-box.log").read_text())
@@ -593,7 +591,6 @@ class InventoryProtocol(unittest.TestCase):
             # Exercise the certificate Worker's upstream boundary with generated bindings.
             subprocess.run(["node", "--test", str(ROOT / "tests/integration/vps-workers.mjs")],
                            env=os.environ | {"VPS_DIRECTORY": str(root)}, check=True)
-            port = free_port()
             key, cert = root / "https.key", root / "https.crt"
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
                             "-keyout", str(key), "-out", str(cert), "-days", "1",
@@ -601,9 +598,12 @@ class InventoryProtocol(unittest.TestCase):
                            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             tls = ssl.create_default_context(cafile=str(cert))
             with (root / "wrangler.log").open("w") as log:
-                process = subprocess.Popen(["wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", str(port),
-                                            "--local-protocol=https", "--https-key-path", str(key), "--https-cert-path", str(cert),
-                                            "--inspector-port", "0", "--show-interactive-dev-session=false"],
+                with PortReservations() as reserved:
+                    port = reserved.reserve()
+                    command = ["wrangler", "dev", "--local", "--ip", "127.0.0.1", "--port", str(port),
+                               "--local-protocol=https", "--https-key-path", str(key), "--https-cert-path", str(cert),
+                               "--inspector-port", "0", "--show-interactive-dev-session=false"]
+                process = subprocess.Popen(command,
                                            cwd=root / "workers/subscriptions", stdout=log, stderr=log,
                                            env=os.environ | {"CI": "true", "WRANGLER_SEND_METRICS": "false", "HOME": temp})
                 try:
@@ -686,7 +686,8 @@ class InventoryProtocol(unittest.TestCase):
                 "path": "/7ae7d48e-6d6c-4b0d-b108-72eb8c20ed7b", "key": "b6" * 32,
                 "entries": ["edge"], "exits": ["edge-socks"], "groups": {"proxy": {"exits": ["edge-socks"]}},
             }
-            ports = {protocol: free_port() for protocol in ("trojan", "hysteria2")}
+            reserved = stack.enter_context(PortReservations())
+            ports = {"trojan": reserved.reserve(), "hysteria2": reserved.reserve(UDP)}
             front, front_calls = stack.enter_context(socks_server(ports["trojan"], []))
             server_root = root / "server"
             server_root.mkdir()
@@ -696,15 +697,16 @@ class InventoryProtocol(unittest.TestCase):
             expected = {exit_id: [] for exit_id in calls}
 
             def connect(path):
-                mixed = free_port()
                 outbound = copy.deepcopy(path)
                 outbound.update(server="127.0.0.1", server_port=ports[path["type"]],
                                 tls={"enabled": True, "server_name": "resolver.test", "certificate_path": str(cert)})
-                client = {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": mixed}],
-                          "outbounds": [outbound]}
-                if outbound.get("detour") == "CHAIN":
-                    client["outbounds"].append({"type": "socks", "tag": "CHAIN", "server": "127.0.0.1", "server_port": front})
-                (client_root / "network.json").write_text(json.dumps(client))
+                with PortReservations() as client_ports:
+                    mixed = client_ports.reserve()
+                    client = {"inbounds": [{"type": "socks", "listen": "127.0.0.1", "listen_port": mixed}],
+                              "outbounds": [outbound]}
+                    if outbound.get("detour") == "CHAIN":
+                        client["outbounds"].append({"type": "socks", "tag": "CHAIN", "server": "127.0.0.1", "server_port": front})
+                    (client_root / "network.json").write_text(json.dumps(client))
                 with (client_root / "sing-box.log").open("w") as client_log, proxy_process(CLIENT_SING_BOX, client_root, client_log, mixed):
                     return socks_http(mixed, "198.51.100.1", origin)
 
@@ -734,7 +736,8 @@ class InventoryProtocol(unittest.TestCase):
                                    tls={"enabled": True, "certificate_path": str(cert), "key_path": str(key)})
                 (server_root / "network.json").write_text(json.dumps(server))
                 providers = {name: {mode: vps.provider(name, mode) for mode in model.MODES} for name in inventory["subscriptions"]}
-                with proxy_process(SERVER_SING_BOX, server_root, log, ports["trojan"]):
+                reserved.close()
+                with proxy_process(SERVER_SING_BOX, server_root, log, ports["trojan"], tls_cert=cert):
                     if previous:
                         providers["guest"] = previous["guest"]
                     for name, subscription in inventory["subscriptions"].items():

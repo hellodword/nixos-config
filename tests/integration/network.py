@@ -18,9 +18,10 @@ import urllib.request
 import dns.message
 
 from tests.upgrade import checks
-from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, free_port
+from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server
 from tests.fixtures.network_fixture import (
-    TCPServer, TCPServer6, http_server, socks_server, socks_http, serve, proxy_process, wait_for_proxy,
+    PortReservations, TCP, UDP, TCPServer6, http_server, socks_server, socks_http, serve, serve_pair,
+    proxy_process, wait_for_proxy,
 )
 
 
@@ -30,6 +31,21 @@ from tests.fixtures import dns_stack as dns_test
 compiler = load_script("network/dns_policy.py")
 assembler = load_script("network/assemble.py")
 renderer = load_script("network/render.py")
+
+
+def reserve_listeners(stack, policy, base, *, ipv4_only=False):
+    dns_ports = stack.enter_context(PortReservations())
+    proxy_ports = stack.enter_context(PortReservations())
+    front = dns_ports.reserve(TCP, UDP, ipv6=not ipv4_only)
+    bootstrap = dns_ports.reserve(TCP, UDP)
+    mixed = proxy_ports.reserve(address="0.0.0.0", ipv6=not ipv4_only)
+    policy.update(frontPort=front, bootstrapPort=bootstrap)
+    for server in base["dns"]["servers"]:
+        if server["type"] == "tcp":
+            server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
+    for inbound in base["inbounds"]:
+        inbound["listen_port"] = mixed
+    return dns_ports, proxy_ports, front, mixed
 
 
 def remote_ip_rules(executable, root):
@@ -46,9 +62,9 @@ def remote_ip_rules(executable, root):
     (published / "ips.srs").write_bytes(initial.read_bytes())
     server = ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=published))
     download_port = server.server_address[1]
-    mixed = free_port()
     with http_server() as origin, socks_server([download_port], origin) as (proxy, calls), \
-            (root / "sing-box.log").open("w") as log:
+            (root / "sing-box.log").open("w") as log, PortReservations() as ports:
+        mixed = ports.reserve()
         policy = {"connectionFragments": {"10-ips.json": {
             "rules": [{"rule_set": "remote-ips", "outbound": "direct"}],
             "rule_set": [{"type": "remote", "tag": "remote-ips", "format": "binary",
@@ -60,6 +76,7 @@ def remote_ip_rules(executable, root):
                   "route": assembler.domain_policy.compile_policy(policy)["connection_route"],
                   "experimental": {"cache_file": {"enabled": True, "path": str(root / "cache.db")}}}
         (root / "network.json").write_text(json.dumps(config))
+        ports.close()
         with serve(server), proxy_process(executable, root, log, mixed):
             assert socks_http(mixed, "127.0.0.1", origin) == "direct"
             compile_to(published / "ips.srs", "192.0.2.0/24")
@@ -115,21 +132,16 @@ def purpose_paths(args, templates):
                                              ("apple", "apple"), ("google", "google"))} |
                       {"downloads": "proxy", "payment": "hideme", "giffgaff": "cryptocurrency"},
         }
-        front, bootstrap, mixed = free_port(), free_port(), free_port()
         policy = json.loads(Path(args.purpose_policy).read_text())
         policy.update(groups={name: {"upstreams": upstreams} for name in ["cn", "global", *policy["purposeGroups"]]},
                       tunnelGroups=["global", *policy["purposeGroups"]], caStore=str(cert),
-                      frontPort=front, bootstrapPort=bootstrap,
                       legPortBase=17400, racePortBase=17500, tunnelPortBase=17600)
         # No test process can reach the public addresses from the catalog or DNS answers.
         base = copy.deepcopy(templates["combined"])
         base["outbounds"] = [node if node["tag"] != "direct" else {
             "type": "socks", "tag": "direct", "server": "127.0.0.1", "server_port": exits["cn"][0]}
             for node in base["outbounds"]]
-        for server in base["dns"]["servers"]:
-            server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
-        for inbound in base["inbounds"]:
-            inbound["listen_port"] = mixed
+        dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, policy, base, ipv4_only=True)
         for name, value in (("base", base), ("policy", policy), ("provider", provider)):
             (root / f"{name}.json").write_text(json.dumps(value))
         selection = root / "selections.json"
@@ -157,9 +169,10 @@ def purpose_paths(args, templates):
             aliases = json.loads((generation / "dns-groups.json").read_text())
             assert aliases["giffgaff"] == aliases["cryptocurrency"]
             assert aliases["payment"] == aliases["hideme"]
+            proxy_ports.close()
             with (generation / "sing-box.log").open("w") as log, \
                     proxy_process(args.sing_box, generation, log, mixed), \
-                    dns_test.processes(args, bound, generation / "dns", ipv4_only=True):
+                    dns_test.processes(args, bound, generation / "dns", ipv4_only=True, reservations=dns_ports):
                 cases = [
                     ("github.com", "west"), ("release-assets.githubusercontent.com", "east"),
                     ("storage.googleapis.com", "east"), ("discord-attachments.storage.googleapis.com", "east"),
@@ -273,14 +286,11 @@ def main():
                 self.send_header("Content-Length", "6")
                 self.end_headers()
                 self.wfile.write(b"direct")
-        origin = stack.enter_context(serve(TCPServer(("127.0.0.1", 0), Origin))).server_address[1]
-        stack.enter_context(serve(TCPServer6(("::1", origin), Origin)))
+        origin = stack.enter_context(serve_pair(Origin, lambda port: TCPServer6(("::1", port), Origin)))
         proxy_context = socks_server(global_ports, origin)
         proxy, proxy_calls = proxy_context.__enter__()
         stack.callback(proxy_context.__exit__, None, None, None)
-        front, bootstrap, mixed = free_port(), free_port(), free_port()
         policy = {"groups": groups, "tunnelGroups": ["global"], "caStore": str(cert),
-                  "frontPort": front, "bootstrapPort": bootstrap,
                   "legPortBase": 16400, "racePortBase": 16500, "tunnelPortBase": 16600,
                   "routeFragments": {
                     "00-defaults.json": {"final": "proxy"},
@@ -312,16 +322,13 @@ def main():
             '{"domain":"connection.direct.test", "port":' + str(origin) + ', "network":"tcp", "outbound":"fixture"},'
             '{"rule_set":"local-ips", "port":' + str(origin) + ', "outbound":"fixture"},],'
             '"rule_set":[{"type":"local","tag":"local-ips","path":' + json.dumps(str(addresses)) + '},], }')
-        model = assembler.domain_policy.compile_policy(policy, connection_directory=connections)
-        _, transports = compiler.compile_policy(policy, root / "dns", model)
         templates = json.loads(Path(args.template).read_text())
         base = templates["combined"]
-        for server in base["dns"]["servers"]:
-            server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
-        for inbound in base["inbounds"]:
-            inbound["listen_port"] = mixed
+        dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, policy, base)
+        model = assembler.domain_policy.compile_policy(policy, connection_directory=connections)
+        _, transports = compiler.compile_policy(policy, root / "dns", model)
         config = assembler.assemble(base, policy, transports, model)
-        api_port = free_port()
+        api_port = proxy_ports.reserve()
         config["experimental"]["clash_api"] = {"external_controller": f"127.0.0.1:{api_port}", "secret": "synthetic-api-token"}
         def api(method="GET", data=None):
             request = urllib.request.Request(f"http://127.0.0.1:{api_port}/proxies/proxy", method=method,
@@ -352,10 +359,11 @@ def main():
         provider.write_text("// proxy credentials\n" + json.dumps({"outbounds": [node]}))
         renderer.render(template, provider, output, args.sing_box)
         log = stack.enter_context((root / "sing-box.log").open("w"))
+        proxy_ports.close()
         process = subprocess.Popen([args.sing_box, "run", "-D", str(root), "-c", str(output)], stdout=log, stderr=log)
         try:
             wait_for_proxy(process, root, mixed)
-            with dns_test.processes(args, policy, root / "dns"):
+            with dns_test.processes(args, policy, root / "dns", reservations=dns_ports):
                 assert "fixture" in api()["all"]
                 api("PUT", {"name": "fixture"})
                 process.terminate()
@@ -441,6 +449,7 @@ def main():
         family_model = assembler.domain_policy.compile_policy(family_policy | {
             "connectionFragments": base["_connectionFragments"]})
         with socks_server(global_ports, origin) as (family_proxy, calls):
+            dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, family_policy, base)
             provider.write_text(json.dumps({"outbounds": [node | {"server_port": family_proxy}]}))
             for only4 in (True, False):
                 directory = root / ("ipv4" if only4 else "restored")
@@ -448,8 +457,9 @@ def main():
                 template.write_text(json.dumps(assembler.assemble(base, family_policy,
                     transports, family_model, only4)))
                 renderer.render(template, provider, output, args.sing_box)
+                proxy_ports.close()
                 with proxy_process(args.sing_box, root, log, mixed), \
-                     dns_test.processes(args, family_policy, directory, ipv4_only=only4):
+                     dns_test.processes(args, family_policy, directory, ipv4_only=only4, reservations=dns_ports):
                     answer = dns_test.query(front, "family.proxy.test", "AAAA")
                     assert answer.rcode() == 0 and bool(answer.answer) != only4
                     assert socks_http(mixed, "family.direct.test", origin) == "direct"
@@ -479,18 +489,14 @@ def main():
         fake_base = templates["fakeip"]
         fake_model = assembler.domain_policy.compile_policy(fake_policy | {
             "connectionFragments": fake_base["_connectionFragments"] | fake_policy["connectionFragments"]})
-        fake_dns = free_port()
-        for server in fake_base["dns"]["servers"]:
-            if server["type"] == "tcp":
-                server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
-        for inbound in fake_base["inbounds"]:
-            inbound["listen_port"] = mixed
-        fake_base["inbounds"].append({"type": "direct", "tag": "test-dns", "listen": "127.0.0.1",
-                                     "listen_port": fake_dns, "override_address": "1.1.1.1", "override_port": 53})
         exclude = root / "fakeip-exclude.jsonc"
         exclude.write_text('// Applications that need real addresses\n{"domain":["real.direct.test"],"domain_suffix":[]}')
         saved = {}
         with socks_server(global_ports, origin) as (first, first_calls), socks_server([], origin) as (second, second_calls):
+            dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, fake_policy, fake_base)
+            fake_dns = proxy_ports.reserve(TCP, UDP)
+            fake_base["inbounds"].append({"type": "direct", "tag": "test-dns", "listen": "127.0.0.1",
+                                         "listen_port": fake_dns, "override_address": "1.1.1.1", "override_port": 53})
             provider.write_text(json.dumps({"outbounds": [node | {"tag": tag, "server_port": port}
                 for tag, port in (("first", first), ("second", second))]}))
             for only4 in (False, True, False):
@@ -500,7 +506,9 @@ def main():
                     transports, fake_model, only4,
                     assembler.domain_policy.read_json(exclude))))
                 renderer.render(template, provider, output, args.sing_box)
-                with proxy_process(args.sing_box, root, log, mixed), dns_test.processes(args, fake_policy, directory, ipv4_only=only4):
+                proxy_ports.close()
+                with proxy_process(args.sing_box, root, log, mixed), \
+                     dns_test.processes(args, fake_policy, directory, ipv4_only=only4, reservations=dns_ports):
                     for name, calls in (("foo.direct.test", first_calls), ("bar.direct.test", second_calls),
                                         ("ip.direct.test", second_calls)):
                         address = dns_test.marker(dns_test.query(fake_dns, name))

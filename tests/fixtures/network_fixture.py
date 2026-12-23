@@ -1,13 +1,48 @@
 """Synthetic DNS/egress fixtures; loopback by default, explicit VM LAN optional."""
 import contextlib
+import errno
 import ipaddress
 import select
 import socket
 import socketserver
+import ssl
 import struct
 import subprocess
 import time
 import threading
+
+
+TCP, UDP = socket.SOCK_STREAM, socket.SOCK_DGRAM
+
+
+class PortReservations(contextlib.ExitStack):
+    """Keep a configuration's listeners reserved until the child can bind them."""
+
+    def __init__(self):
+        super().__init__()
+        self.ports = set()
+
+    def reserve(self, *protocols, address="127.0.0.1", ipv6=False):
+        addresses = [address, "::1"] if ipv6 else [address]
+        for _ in range(32):
+            with contextlib.ExitStack() as candidate:
+                port = 0
+                try:
+                    for host in addresses:
+                        for kind in protocols or (TCP,):
+                            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+                            sock = candidate.enter_context(socket.socket(family, kind))
+                            sock.bind((host, port))
+                            port = sock.getsockname()[1]
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE:
+                        raise
+                    continue
+                if port not in self.ports:
+                    self.enter_context(candidate.pop_all())
+                    self.ports.add(port)
+                    return port
+        raise OSError(errno.EADDRINUSE, f"cannot reserve a distinct port for {addresses} {protocols}")
 
 
 def read_exact(sock, size):
@@ -62,6 +97,24 @@ def serve(server):
 
 
 @contextlib.contextmanager
+def serve_pair(handler, companion, address="127.0.0.1", port=0):
+    """Bind both servers to one port before starting either."""
+    for attempt in range(32):
+        tcp = TCPServer((address, port), handler)
+        number = tcp.server_address[1]
+        try:
+            other = companion(number)
+        except OSError as error:
+            tcp.server_close()
+            if port or error.errno != errno.EADDRINUSE or attempt == 31:
+                raise
+            continue
+        with serve(tcp), serve(other):
+            yield number
+            return
+
+
+@contextlib.contextmanager
 def dns_server(ipv4, ipv6="fd00::11", address="127.0.0.1", port=0):
     calls = []
     def response(data):
@@ -84,10 +137,8 @@ def dns_server(ipv4, ipv6="fd00::11", address="127.0.0.1", port=0):
                     self.request.sendall(struct.pack("!H", len(result)) + result)
             except (EOFError, OSError):
                 return
-    udp = UDPServer((address, port), UDP)
-    port = udp.server_address[1]
-    with serve(udp), serve(TCPServer((address, port), TCP)):
-        yield port, calls
+    with serve_pair(TCP, lambda number: UDPServer((address, number), UDP), address, port) as number:
+        yield number, calls
 
 
 @contextlib.contextmanager
@@ -164,12 +215,16 @@ def socks_server(dns_port, http_port, address="127.0.0.1", port=0, *, source_add
                     pass
 
 
+def socks_handshake(sock):
+    sock.sendall(b"\x05\x01\x00")
+    if read_exact(sock, 2) != b"\x05\x00":
+        raise OSError("SOCKS authentication rejected")
+
+
 def socks_http(port, domain, destination, payload=None):
     with socket.create_connection(("127.0.0.1", port), timeout=4) as sock:
         sock.settimeout(4)
-        sock.sendall(b"\x05\x01\x00")
-        if read_exact(sock, 2) != b"\x05\x00":
-            raise OSError("SOCKS authentication rejected")
+        socks_handshake(sock)
         try:
             address = ipaddress.ip_address(domain)
             host = bytes([1 if address.version == 4 else 4]) + address.packed
@@ -198,23 +253,38 @@ def socks_http(port, domain, destination, payload=None):
         return body.decode()
 
 
-def wait_for_proxy(process, root, port):
+def wait_for_proxy(process, root, port, *, tls_cert=None):
+    tls = ssl.create_default_context(cafile=str(tls_cert)) if tls_cert else None
+    log = root / "sing-box.log"
+
+    def check_running():
+        if (status := process.poll()) is not None:
+            raise AssertionError(f"proxy exited with status {status} on port {port}\n{log.read_text()}")
+
     deadline = time.monotonic() + 30
     while True:
-        assert process.poll() is None, (root / "sing-box.log").read_text()
+        check_running()
         try:
-            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
-                return
-        except OSError:
-            assert time.monotonic() < deadline, f"proxy listener {port} did not become ready"
+            with socket.create_connection(("127.0.0.1", port), timeout=1) as sock:
+                if tls:
+                    with tls.wrap_socket(sock, server_hostname="resolver.test"):
+                        pass
+                else:
+                    socks_handshake(sock)
+        except (OSError, EOFError) as error:
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"proxy listener {port} not ready: {error}\n{log.read_text()}") from error
             time.sleep(0.05)
+        else:
+            check_running()
+            return
 
 
 @contextlib.contextmanager
-def proxy_process(executable, root, log, port):
+def proxy_process(executable, root, log, port, *, tls_cert=None):
     process = subprocess.Popen([executable, "run", "-D", str(root), "-c", str(root / "network.json")], stdout=log, stderr=log)
     try:
-        wait_for_proxy(process, root, port)
+        wait_for_proxy(process, root, port, tls_cert=tls_cert)
         yield
     finally:
         process.terminate()
