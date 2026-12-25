@@ -79,6 +79,11 @@ assert pkgs.lib.all (
   && !(pkgs.lib.hasPrefix "/" path)
   && !(pkgs.lib.elem ".." (pkgs.lib.splitString "/" path))
 ) maskedRelPaths;
-pkgs.writeShellScriptBin name ''
+(pkgs.writeShellScriptBin name ''
   exec ${pkgs.python3}/bin/python3 ${../scripts/devtools/sandbox.py} ${policy} "$@"
-''
+'').overrideAttrs
+  (old: {
+    passthru = (old.passthru or { }) // {
+      unwrapped = package;
+    };
+  })

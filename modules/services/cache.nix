@@ -35,6 +35,11 @@ in
       default = "";
       description = "GHCR owner/repository containing the Nix binary cache.";
     };
+    privateRepository = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "Optional private GHCR owner/repository containing restricted Nix binary cache outputs.";
+    };
     publicKey = lib.mkOption {
       type = lib.types.str;
       default = "";
@@ -65,6 +70,15 @@ in
         {
           assertion = builtins.match "[a-z0-9_.-]+/[a-z0-9_.-]+" cfg.repository != null;
           message = "OCI cache requires an explicit owner/repository.";
+        }
+        {
+          assertion =
+            cfg.privateRepository == null
+            || (
+              builtins.match "[a-z0-9_.-]+/[a-z0-9_.-]+" cfg.privateRepository != null
+              && cfg.privateRepository != cfg.repository
+            );
+          message = "Private OCI cache requires a distinct explicit owner/repository.";
         }
         {
           assertion = builtins.match "[^ :]+:[A-Za-z0-9+/]{43}=" cfg.publicKey != null;

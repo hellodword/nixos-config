@@ -82,7 +82,7 @@ assert cacheDirEnv == null || mode == "rw-work";
 assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
   variables ++ builtins.attrNames extraEnvironment
 );
-pkgs.writeTextFile {
+(pkgs.writeTextFile {
   inherit name;
   destination = "/bin/${name}";
   meta.mainProgram = name;
@@ -475,4 +475,9 @@ pkgs.writeTextFile {
       )
     } "$@"
   '';
-}
+}).overrideAttrs
+  (old: {
+    passthru = (old.passthru or { }) // {
+      unwrapped = package;
+    };
+  })

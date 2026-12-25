@@ -28,7 +28,13 @@ in
   site.storage.persistRoot = "/persist";
   site.cache = caches.project // {
     enable = true;
+    netrcFile = "/persist/etc/nix/oranc.netrc";
   };
+  systemd.tmpfiles.rules = [
+    "d /persist/etc 0755 root root -"
+    "d /persist/etc/nix 0700 root root -"
+    "f /persist/etc/nix/oranc.netrc 0600 root root -"
+  ];
   site.virtualbox.environment.ANV_DEBUG = "video-decode,video-encode";
   services.thermald.enable = true;
 

@@ -111,6 +111,7 @@ projectWithUpgrades {
     remote = {
       description = "VPS bootstrap images, Colmena deployment environment, protocol checks, and VPS deployment VM suite";
       inherit system cacheIdentity;
+      privateCacheIdentity = null;
       buildName = "dependencies";
       driverKvm = true;
       driverGroupName = "vm-vps-driver";

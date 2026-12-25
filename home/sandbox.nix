@@ -192,8 +192,6 @@ let
       whitelist ''${HOME}/share
       whitelist ''${HOME}/dev
       read-only ''${HOME}/dev
-      blacklist ''${HOME}/dev/workspace/*/.secrets
-      blacklist ''${HOME}/dev/workspace/*/keys.txt
       include ${profiles}/whitelist-common.inc
       include ${profiles}/whitelist-runuser-common.inc
     '';

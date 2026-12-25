@@ -165,50 +165,6 @@ in
     '';
   })
   (pkgs.writeShellApplication {
-    name = "honor-downloader";
-    runtimeInputs = with pkgs; [
-      coreutils
-      docker
-    ];
-    text = ''
-      mkdir -p "$HOME/Downloads/honor-downloader"
-      exec docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --runtime=runsc --name honor-downloader \
-        -v "$HOME/Downloads/honor-downloader:/tmp" --user "$(id -u):$(id -g)" \
-        ghcr.io/hellodword/honor-downloader "$@"
-    '';
-  })
-  (pkgs.writeShellApplication {
-    name = "gopeed";
-    runtimeInputs = with pkgs; [
-      coreutils
-      docker
-    ];
-    text = ''
-      mkdir -p "$HOME/Downloads/gopeed/Downloads" "$HOME/Downloads/gopeed/storage"
-      exec docker run --rm --init --cap-drop=ALL --security-opt=no-new-privileges:true \
-        --runtime=runsc --name gopeed \
-        -v "$HOME/Downloads/gopeed/Downloads:/app/Downloads" \
-        -v "$HOME/Downloads/gopeed/storage:/app/storage" \
-        -p 127.0.0.1:9999:9999 --user "$(id -u):$(id -g)" \
-        --entrypoint /app/gopeed liwei2633/gopeed "$@"
-    '';
-  })
-  (pkgs.writeShellApplication {
-    name = "charles";
-    runtimeInputs = with pkgs; [
-      coreutils
-      docker
-    ];
-    text = ''
-      mkdir -p "$HOME/Downloads/charles"
-      exec docker run --rm --init --runtime=runsc --name charles \
-        -v "$HOME/Downloads/charles:/home/app" \
-        -p 127.0.0.1:5800:5800 -p 8888:8888 -p 8889:8889 \
-        ghcr.io/hellodword/charles "$@"
-    '';
-  })
-  (pkgs.writeShellApplication {
     name = "mitm";
     runtimeInputs = with pkgs; [
       coreutils

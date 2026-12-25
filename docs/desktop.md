@@ -219,7 +219,7 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 `docker-port-forward` 提供前台临时端口转发（重复传入 `--forward <容器> <宿主端点> <容器端点>`，端点支持 `<端口>` 或 `<IPv4>:<端口>`，宿主缺省 `0.0.0.0:<端口>`、容器缺省 `127.0.0.1:<端口>`，提供运行中容器名补全）：目标容器含 `socat` 时直接经 `docker exec -i` 转发，无 `socat` 时按目标容器懒启动并复用单个与父进程 `stdin` 生命周期绑定的 `docker run --rm -i` `alpine/socat` 辅助容器，按 `Ctrl+C` 退出即自动回收。
 
-`qrencode` 与 `qrencode-png` 在无网络的 Bubblewrap 沙箱中通过标准输入输出转换数据。`apkid`、`honor-downloader`、`gopeed`、`charles` 在 Docker + `runsc`（gVisor）容器中运行，需要宿主网络或内核隧道接口管理的 `mitm`（`--network=host`）与 `wg-serve`（`--cap-add=NET_ADMIN`）封装在常规 Docker 容器中，均仅按需挂载当前任务所需的最小输入输出路径。`httpserver [目录或文件]` 提供临时 HTTPS 分享，按 Ctrl+C 停止。长期共享与证书配置见[文件服务](files.md)。
+`qrencode` 与 `qrencode-png` 在无网络的 Bubblewrap 沙箱中通过标准输入输出转换数据。`apkid` 在无网络 Docker + `runsc`（gVisor）容器中运行，需要宿主网络或内核隧道接口管理的 `mitm`（`--network=host`）与 `wg-serve`（`--cap-add=NET_ADMIN`）封装在常规 Docker 容器中，均仅按需挂载当前任务所需的最小输入输出路径。`httpserver [目录或文件]` 提供临时 HTTPS 分享，按 Ctrl+C 停止。长期共享与证书配置见[文件服务](files.md)。
 
 ## 应用隔离
 
@@ -235,7 +235,7 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 | feh | 可查看工作目录、共享目录及个人图片，也可打开 `~/.codex/generated_images` 与 `~/.gemini/{antigravity-cli,antigravity}/brain` 会话目录中的图片文件 |
 | SQLite Browser | 应用配置和文档目录 |
 | KDE Connect | 自身配置、下载目录和 `~/share`，允许局域网配对与传输 |
-| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读。`~/dev/workspace/` 下各仓库根目录的 `.secrets/` 和 `keys.txt` 禁止读取。应用离线运行 |
+| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读；应用离线运行 |
 | Anytype | 自身配置与文档、下载目录 |
 | Remmina | 自身配置、只读 `~/.ssh` 与下载目录；SSH 公私钥用于远程连接认证 |
 
