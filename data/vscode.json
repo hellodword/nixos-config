@@ -58,6 +58,7 @@
     "github.gitAuthentication": false,
     "github.showAvatar": false,
     "remote.autoForwardPortsSource": "hybrid",
+    "remote.containers.mountWaylandSocket": true,
     "telemetry.enableTelemetry": false,
     "telemetry.telemetryLevel": "off",
     "terminal.integrated.fontFamily": "'JetBrainsMono Nerd Font', 'Sarasa Term SC', monospace",

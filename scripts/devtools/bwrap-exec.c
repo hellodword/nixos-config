@@ -16,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-static const int signals[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGCHLD};
+static const int signals[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGWINCH, SIGCHLD};
 #define SIGNAL_COUNT (sizeof(signals) / sizeof(signals[0]))
 
 static void set_handlers(void (*handler)(int))
@@ -90,29 +90,64 @@ static FILE *open_proc(pid_t pid, const char *entry)
     return fopen(path, "re");
 }
 
-static int open_child_pidfd(pid_t child, pid_t bwrap)
+enum child_lookup {
+    CHILD_READY,
+    CHILD_GONE,
+    CHILD_RETRY,
+};
+
+static bool is_transient_errno(int errnum)
 {
-    int fd = syscall(SYS_pidfd_open, child, 0);
+    return errnum == EINTR || errnum == EAGAIN || errnum == EWOULDBLOCK ||
+           errnum == EMFILE || errnum == ENFILE || errnum == ENOMEM;
+}
+
+static enum child_lookup open_child_pidfd(pid_t child, pid_t bwrap, int *fd_out)
+{
+    int fd;
+    do {
+        fd = syscall(SYS_pidfd_open, child, 0);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        if (errno != ESRCH)
-            err(1, "pidfd_open(%d)", child);
-        return -1;
+        if (errno == ESRCH)
+            return CHILD_GONE;
+        if (is_transient_errno(errno))
+            return CHILD_RETRY;
+        err(1, "pidfd_open(%d)", child);
     }
     // bwrap is still unreaped and forks no more children after --info-fd.
-    FILE *status = open_proc(child, "status");
-    if (status) {
-        char expected[32], line[128];
-        snprintf(expected, sizeof(expected), "PPid:\t%d\n", bwrap);
-        while (fgets(line, sizeof(line), status)) {
-            if (strcmp(line, expected) == 0) {
-                fclose(status);
-                return fd;
-            }
+    FILE *status;
+    do {
+        status = open_proc(child, "status");
+    } while (!status && errno == EINTR);
+    if (!status) {
+        int saved = errno;
+        close(fd);
+        if (saved == ENOENT || saved == ESRCH)
+            return CHILD_GONE;
+        if (is_transient_errno(saved))
+            return CHILD_RETRY;
+        errno = saved;
+        warn("open /proc/%d/status", child);
+        return CHILD_GONE;
+    }
+    char expected[32], line[128];
+    snprintf(expected, sizeof(expected), "PPid:\t%d\n", bwrap);
+    bool matched = false;
+    while (fgets(line, sizeof(line), status)) {
+        if (strcmp(line, expected) == 0) {
+            matched = true;
+            break;
         }
-        fclose(status);
+    }
+    bool read_error = ferror(status) != 0;
+    fclose(status);
+    if (matched) {
+        *fd_out = fd;
+        return CHILD_READY;
     }
     close(fd);
-    return -1;
+    return read_error ? CHILD_RETRY : CHILD_GONE;
 }
 
 static bool is_group_leader(pid_t pid)
@@ -240,7 +275,8 @@ int main(int argc, char **argv)
     bool parsed = false;
     int child_fd = -1;
     for (;;) {
-        if (poll(fds, 2, sigisemptyset(&pending) ? -1 : 5) < 0) {
+        int timeout = (!sigisemptyset(&pending) || (child > 0 && child_fd < 0)) ? 5 : -1;
+        if (poll(fds, 2, timeout) < 0) {
             if (errno == EINTR)
                 continue;
             err(1, "poll");
@@ -259,9 +295,6 @@ int main(int argc, char **argv)
                 child = parse_child_pid(info);
                 if (child) {
                     parsed = true;
-                    child_fd = open_child_pidfd(child, bwrap);
-                    if (child_fd < 0)
-                        child = 0;
                     used = 0;
                 } else if (used == sizeof(info) - 1) {
                     errx(1, "missing child-pid in bwrap info");
@@ -298,6 +331,11 @@ int main(int argc, char **argv)
                 return WEXITSTATUS(status);
             if (WIFSIGNALED(status))
                 return 128 + WTERMSIG(status);
+        }
+        if (child > 0 && child_fd < 0) {
+            enum child_lookup lookup = open_child_pidfd(child, bwrap, &child_fd);
+            if (lookup == CHILD_GONE)
+                child = 0;
         }
         if (child_fd >= 0) {
             for (size_t i = 0; i < SIGNAL_COUNT; i++) {

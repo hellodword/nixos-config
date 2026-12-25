@@ -4,11 +4,13 @@ from collections import defaultdict
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
 
 ACTIONS = ("Log out", "Reboot", "Power off")
+DEVC_CONTAINER_LABEL = "org.nixos-config.devc=true"
 APPLICATIONS = {
     "firefox": "Firefox", "firefox-bin": "Firefox",
     "chrome": "Chrome", "google-chrome": "Chrome", "google-chrome-stable": "Chrome",
@@ -109,8 +111,45 @@ def logout_command(args):
     raise RuntimeError("This desktop has no configured logout action")
 
 
+def devc_blockers(docker=None):
+    docker_bin = (
+        docker
+        or shutil.which("docker")
+        or ("/run/current-system/sw/bin/docker" if os.access("/run/current-system/sw/bin/docker", os.X_OK) else None)
+    )
+    if not docker_bin:
+        return []
+    try:
+        result = subprocess.run(
+            [
+                docker_bin,
+                "ps",
+                "--filter",
+                "status=running",
+                "--filter",
+                f"label={DEVC_CONTAINER_LABEL}",
+                "--format",
+                "{{.Names}}",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={**os.environ, "LC_ALL": "C"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if result.returncode != 0:
+        return []
+    names = sorted({line.strip() for line in result.stdout.splitlines() if line.strip()})
+    if not names:
+        return []
+    shown = ", ".join(names[:6]) + (", …" if len(names) > 6 else "")
+    return [f"devc: {len(names)} container(s), {shown}"]
+
+
 def show_blockers(args, action, system_action):
-    blockers = process_blockers(system_action)
+    blockers = process_blockers(system_action) + devc_blockers()
     if system_action:
         blockers += backup_blockers(args.systemctl)
     if blockers:

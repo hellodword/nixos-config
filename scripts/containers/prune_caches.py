@@ -1,6 +1,8 @@
 """Prune shared devcontainer caches inside an isolated, networkless container."""
 
 import argparse
+import contextlib
+import fcntl
 import json
 import os
 import stat
@@ -94,15 +96,44 @@ def candidate_roots(cache_root: Path, persist_root: str | None) -> set[str]:
     return roots
 
 
+def try_lock_cache_root(cache_root: Path) -> int | None:
+    fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _is_missing_object_error(stderr: str) -> bool:
+    lines = [line.strip().lower() for line in stderr.splitlines() if line.strip()]
+    return bool(lines) and all(
+        "no such object" in line
+        or "no such container" in line
+        or "not found" in line
+        for line in lines
+    )
+
+
 def caches_in_use(roots: set[str]) -> bool:
     ids = subprocess.check_output(["docker", "ps", "-q"], text=True).split()
     for start in range(0, len(ids), 100):
-        containers = json.loads(
-            subprocess.check_output(
-                ["docker", "inspect", *ids[start : start + 100]],
-                text=True,
-            )
+        result = subprocess.run(
+            ["docker", "inspect", *ids[start : start + 100]],
+            capture_output=True,
+            text=True,
+            check=False,
         )
+        if result.returncode != 0:
+            if not _is_missing_object_error(result.stderr):
+                raise RuntimeError(result.stderr.strip() or "docker inspect failed")
+            if not result.stdout.strip():
+                continue
+        containers = json.loads(result.stdout)
         for container in containers:
             for mount in container.get("Mounts") or []:
                 source = mount.get("Source")
@@ -161,53 +192,80 @@ def main(argv: list[str] | None = None) -> int:
         label_json=label_json,
     )
     volume_args: list[str] = []
-    if dry_run:
-        if not cache_root.exists():
-            print(
-                f"devcontainer-cache-prune: skipping dry-run, cache root does not exist: {cache_root}",
-                flush=True,
-            )
-            return 0
-        reject_symlink(cache_root)
-        for mount_id, target, _ in mounts:
-            pool = cache_root / mount_id
-            if pool.exists():
-                reject_symlink(pool)
-                volume_args.extend(["-v", f"{pool}:{target}"])
-        if not volume_args:
-            print(
-                f"devcontainer-cache-prune: skipping dry-run, no cache directories present in {cache_root}",
-                flush=True,
-            )
-            return 0
-    else:
-        prepare_cache_dirs(cache_root, mounts)
-        for mount_id, target, _ in mounts:
-            volume_args.extend(["-v", f"{cache_root / mount_id}:{target}"])
-
-    roots = candidate_roots(cache_root, args.persist_root)
     mode_args: list[str] = []
-    if "--idle" not in passthrough and not caches_in_use(roots):
-        mode_args.append("--idle")
+    explicit_idle = "--idle" in passthrough
 
-    command = [
-        "docker",
-        "run",
-        "--pull=never",
-        "--rm",
-        "--network",
-        "none",
-        "--cap-drop=ALL",
-        "--security-opt=no-new-privileges:true",
-        "--pids-limit=256",
-        *volume_args,
-        image_id,
-        "devcontainer-runtime",
-        "prune-caches",
-        *mode_args,
-        *passthrough,
-    ]
-    return subprocess.run(command, check=False).returncode
+    with contextlib.ExitStack() as stack:
+        if dry_run:
+            if not cache_root.exists():
+                print(
+                    f"devcontainer-cache-prune: skipping dry-run, cache root does not exist: {cache_root}",
+                    flush=True,
+                )
+                return 0
+            reject_symlink(cache_root)
+            for mount_id, target, _ in mounts:
+                pool = cache_root / mount_id
+                if pool.exists():
+                    reject_symlink(pool)
+                    volume_args.extend(["-v", f"{pool}:{target}:ro"])
+            if not volume_args:
+                print(
+                    f"devcontainer-cache-prune: skipping dry-run, no cache directories present in {cache_root}",
+                    flush=True,
+                )
+                return 0
+            if not explicit_idle:
+                probe_fd = try_lock_cache_root(cache_root)
+                if probe_fd is not None:
+                    os.close(probe_fd)
+                    roots = candidate_roots(cache_root, args.persist_root)
+                    if not caches_in_use(roots):
+                        mode_args.append("--idle")
+        else:
+            reject_symlink(cache_root)
+            cache_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+            reject_symlink(cache_root)
+            os.chmod(cache_root, 0o700)
+            lock_fd = try_lock_cache_root(cache_root)
+            if lock_fd is not None:
+                stack.callback(os.close, lock_fd)
+            prepare_cache_dirs(cache_root, mounts)
+            for mount_id, target, _ in mounts:
+                volume_args.extend(["-v", f"{cache_root / mount_id}:{target}"])
+            roots = candidate_roots(cache_root, args.persist_root)
+            if explicit_idle:
+                if lock_fd is None or caches_in_use(roots):
+                    print(
+                        "devcontainer-cache-prune: refusing --idle while devcontainer caches are in use",
+                        file=sys.stderr,
+                    )
+                    return 1
+            elif lock_fd is not None:
+                if not caches_in_use(roots):
+                    mode_args.append("--idle")
+                else:
+                    # Release the exclusive lock before non-idle pruning so devc launches proceed.
+                    stack.close()
+
+        command = [
+            "docker",
+            "run",
+            "--pull=never",
+            "--rm",
+            "--network",
+            "none",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--pids-limit=256",
+            *volume_args,
+            image_id,
+            "devcontainer-runtime",
+            "prune-caches",
+            *mode_args,
+            *passthrough,
+        ]
+        return subprocess.run(command, check=False).returncode
 
 
 if __name__ == "__main__":

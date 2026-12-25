@@ -9,11 +9,22 @@ import subprocess
 import sys
 import time
 
-def main():
+POWER_SUPPLY_DIR = Path("/sys/class/power_supply")
+BACKUP_STATUS_FILE = Path("/run/site-backup/status.json")
+
+
+def notify(command):
+    try:
+        return subprocess.run(command, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--waybar", action="store_true", help="show failed-unit counts and names as Waybar JSON")
     parser.add_argument("--check-backup", action="store_true", help="include backup repository health checks")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     state = Path(os.environ["XDG_RUNTIME_DIR"]) / "desktop-health.json"
     try:
         previous = json.loads(state.read_text())
@@ -31,7 +42,7 @@ def main():
         return 0
     current = {}
     levels = []
-    for battery in Path("/sys/class/power_supply").glob("*"):
+    for battery in POWER_SUPPLY_DIR.glob("*"):
         try:
             if (battery / "type").read_text().strip() != "Battery":
                 continue
@@ -41,25 +52,33 @@ def main():
         except (OSError, ValueError):
             continue
     if levels:
-        current["battery"] = "critical" if min(levels) <= 50 else "warning" if min(levels) <= 60 else "normal"
-        if current["battery"] != previous.get("battery") and current["battery"] != "normal":
-            subprocess.run(["notify-send", "-u", "critical", "电量不足", f"剩余 {min(levels)}%，请连接电源。"], check=False)
+        battery_state = "critical" if min(levels) <= 50 else "warning" if min(levels) <= 60 else "normal"
+        if battery_state == "normal" or battery_state == previous.get("battery"):
+            current["battery"] = battery_state
+        elif notify(["notify-send", "-u", "critical", "电量不足", f"剩余 {min(levels)}%，请连接电源。"]):
+            current["battery"] = battery_state
+        elif "battery" in previous:
+            current["battery"] = previous["battery"]
     if args.check_backup:
         try:
-            health = json.loads(Path("/run/site-backup/status.json").read_text())
+            health = json.loads(BACKUP_STATUS_FILE.read_text())
             labels = {"backup": "备份", "check": "校验", "canaryRestore": "恢复抽检", "maintenance": "空间回收"}
             states = {"failed": "失败", "stale": "超期", "unknown": "状态不可用"}
-            current["backup"] = sorted(
+            backup_alerts = sorted(
                 f"{name}：{labels[operation]}{states[value[operation]['state']]}"
                 for name, value in health["repositories"].items() for operation in labels
                 if value[operation]["state"] in states)
             if not health["repositories"] or time.time() - health["generated"] > 2 * 3600:
-                current["backup"] = ["备份状态暂不可用"]
+                backup_alerts = ["备份状态暂不可用"]
         except (OSError, ValueError, KeyError, TypeError):
-            current["backup"] = ["备份状态暂不可用"]
-        if current["backup"] and current["backup"] != previous.get("backup"):
-            subprocess.run(["notify-send", "-u", "critical", "备份需要检查",
-                            "\n".join(current["backup"]) + "\n运行 backup-status 查看详情。"], check=False)
+            backup_alerts = ["备份状态暂不可用"]
+        if not backup_alerts or backup_alerts == previous.get("backup"):
+            current["backup"] = backup_alerts
+        elif notify(["notify-send", "-u", "critical", "备份需要检查",
+                     "\n".join(backup_alerts) + "\n运行 backup-status 查看详情。"]):
+            current["backup"] = backup_alerts
+        elif "backup" in previous:
+            current["backup"] = previous["backup"]
     previous_notify_ids = previous.get("notifyIds") if isinstance(previous.get("notifyIds"), dict) else {}
     notify_ids = {}
     for scope in ("system", "user"):
@@ -87,10 +106,10 @@ def main():
                         *(["-r", str(prev_id)] if prev_id else []),
                         "服务运行异常", body,
                     ]
-                    sent = subprocess.run(notify_cmd, capture_output=True, text=True, check=False)
                     try:
-                        new_id = int(sent.stdout.strip())
-                    except ValueError:
+                        sent = subprocess.run(notify_cmd, capture_output=True, text=True, check=False)
+                        new_id = int(sent.stdout.strip()) if sent.returncode == 0 else None
+                    except (OSError, ValueError):
                         new_id = None
                     if new_id and new_id > 0:
                         notify_ids[scope] = new_id

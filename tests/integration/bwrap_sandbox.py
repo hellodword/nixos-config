@@ -396,6 +396,7 @@ source "$launcher" "$@"
                     for path in ("/tmp", self.home / "Downloads", self.tmp):
                         args.index("--bind", path, path)
                     work = args.index("--bind", self.home / "dev", self.home / "dev")
+                    self.assertLess(work, args.index("--ro-bind", self.repo / ".git", self.repo / ".git"))
                 else:
                     self.assertFalse(any(op[0] == "--bind" for op in args.options))
                     args.index("--share-net")
@@ -504,24 +505,93 @@ source "$launcher" "$@"
             pass
         else:
             self.addCleanup(x11.rmdir)
+        ice = Path("/tmp/.ICE-unix")
+        try:
+            ice.mkdir()
+        except FileExistsError:
+            pass
+        else:
+            self.addCleanup(ice.rmdir)
         display = Path(self.enterContext(tempfile.TemporaryDirectory(dir=x11))) / "X0"
         agent = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="ssh-"))) / "agent"
-        for path in (display, agent):
+        tmux_dir = Path(self.enterContext(tempfile.TemporaryDirectory(dir="/tmp", prefix="tmux-")))
+        tmux = tmux_dir / "default"
+        kitty = Path(f"/tmp/kitty-sandbox-test-{os.getpid()}-{time.monotonic_ns()}")
+        for path in (display, agent, tmux, kitty):
             self.enterContext(socket.socket(socket.AF_UNIX)).bind(str(path))
-        return display, agent
+        self.addCleanup(kitty.unlink, missing_ok=True)
+        return display, ice, agent, tmux, kitty
 
     def test_ssh_socket_masks(self):
-        display, agent = self.ipc_sockets()
+        display, ice, agent, tmux, kitty = self.ipc_sockets()
         del self.env["XDG_RUNTIME_DIR"]
         self.env["TMPDIR"] = "/tmp"
-        for mode, flag in (("ro-host", "--ro-bind"), ("scoped", "--bind"), ("ro-full", "--ro-bind")):
+        for mode, flag in (
+            ("ro-host", "--ro-bind"),
+            ("rw-work", "--bind"),
+            ("scoped", "--bind"),
+            ("ro-full", "--ro-bind"),
+        ):
             with self.subTest(mode=mode):
                 args = self.wrapper(mode)
                 base = args.index(flag, "/tmp", "/tmp")
                 self.assert_directory_mask(args, agent.parent, base)
+                self.assert_directory_mask(args, display.parents[1], base)
+                self.assert_directory_mask(args, ice, base)
+                self.assert_directory_mask(args, tmux.parent, base)
+                self.assertLess(base, args.index("--ro-bind", "/dev/null", kitty))
                 self.assertEqual(("--ro-bind", "/dev/null", str(self.agent)) in args.options, mode != "scoped")
-                if mode == "ro-full":
-                    self.assert_directory_mask(args, display.parents[1], base)
+
+    def test_protected_credentials_and_rw_work_git_metadata(self):
+        extra_protected = [
+            self.home / ".android",
+            self.home / ".config/opencode",
+            self.home / ".local/share/opencode",
+            self.home / ".local/state/opencode",
+            self.home / ".config/mozilla/firefox",
+            self.home / ".cache/mozilla/firefox",
+            self.home / ".config/google-chrome",
+            self.home / ".config/google-chrome-direct",
+            self.home / ".cache/google-chrome-direct",
+        ]
+        for path in extra_protected:
+            path.mkdir(mode=0o700, parents=True)
+            (path / "secret").write_text("fixture\n")
+
+        bare = self.home / "dev/bare.git"
+        invoke(["git", "init", "--bare", "--quiet", bare])
+        bare_wt = bare / "worktrees/linked"
+        bare_wt.mkdir(parents=True)
+        (bare_wt / "commondir").write_text("../..\n")
+        worktree = self.home / "dev/linked-worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text(f"gitdir: {bare_wt}\n")
+
+        symlink_repo = self.home / "dev/symlink-git"
+        symlink_repo.mkdir()
+        target_dir = self.home / "dev/ordinary-dir"
+        target_dir.mkdir()
+        (symlink_repo / ".git").symlink_to(target_dir)
+
+        for mode in ("ro-host", "rw-work"):
+            with self.subTest(mode=mode):
+                args = self.wrapper(mode, cwd=self.repo)
+                home_bind = args.index("--ro-bind", self.home, self.home)
+                for path in extra_protected:
+                    self.assert_directory_mask(args, path, home_bind)
+                if mode == "rw-work":
+                    dev_bind = args.index("--bind", self.home / "dev", self.home / "dev")
+                    for git_path in (self.repo / ".git", worktree / ".git", bare):
+                        self.assertLess(dev_bind, args.index("--ro-bind", git_path, git_path))
+                    self.assertNotIn(("--ro-bind", str(symlink_repo / ".git"), str(symlink_repo / ".git")), args.options)
+                    self.assertNotIn(("--ro-bind", str(target_dir), str(target_dir)), args.options)
+
+        ext_repo = self.home.parent / "external-git-repo"
+        ext_hooks = ext_repo / ".git/hooks"
+        ext_hooks.mkdir(parents=True)
+        args = self.wrapper("rw-work", cwd=ext_hooks)
+        args.index("--ro-bind", ext_hooks, ext_hooks)
+        self.assertNotIn(("--bind", str(ext_hooks), str(ext_hooks)), args.options)
 
     def test_audio_inside_masked_runtime(self):
         self.env["TMPDIR"] = "/tmp"
@@ -821,8 +891,9 @@ source "$launcher" "$@"
                     args.index("--bind", root / "restic", root / "restic")
                     self.assertTrue((root / "restic").is_dir())
                 else:
-                    self.assertEqual(args.env["XDG_CACHE_HOME"], "/tmp")
-                    args.index("--bind", "/tmp", "/tmp")
+                    self.assertEqual(args.env["XDG_CACHE_HOME"], "/run/bwrap-cache")
+                    cache_tmp = args.index("--tmpfs", "/run/bwrap-cache")
+                    self.assertEqual(args.options[cache_tmp - 1], ("--perms", "0700"))
                     if root is not None:
                         self.assertFalse((root / "restic").exists())
         self.env["RESTIC_CACHE_DIR"] = str(self.tmp)
@@ -1061,7 +1132,7 @@ done
 if touch "$HOME/new" 2>/dev/null; then exit 1; fi
 test -z "${SSH_AUTH_SOCK+x}"
 '''
-        display, agent = self.ipc_sockets()
+        display, _ice, agent, _tmux, _kitty = self.ipc_sockets()
         host_user_ns = os.readlink("/proc/self/ns/user")
         host_net_ns = os.readlink("/proc/self/ns/net")
         scripts = {
@@ -1083,7 +1154,7 @@ for path in "$HOME" . .secrets /tmp; do
   if touch "$path/ro-full-write" 2>/dev/null; then exit 1; fi
 done
 ''',
-            "rw-work": host + 'touch new "$HOME/Downloads/new"',
+            "rw-work": host + 'touch new "$HOME/Downloads/new"\nif touch .git/injected 2>/dev/null; then exit 1; fi',
             "scoped": '''
 test "$(cat "$HOME/input")" = fixture
 test "$(cat "$HOME/.ssh/config")" = fixture
@@ -1222,6 +1293,25 @@ subprocess.Popen = signal_after_spawn
                     else:
                         os.killpg(proc.pid, signal.SIGTERM)
                     self.assertEqual(proc.wait(timeout=5), 128 + signal.SIGTERM)
+                finally:
+                    proc.kill()
+
+        winch_script = '''
+trap 'echo caught-WINCH; exit 0' WINCH
+echo ready
+while true; do sleep 0.05; done
+'''
+        for mode in ("hermetic", "host-pid"):
+            with self.subTest(winch_mode=mode), subprocess.Popen(
+                [config["real"][mode], "-c", winch_script], cwd=self.repo, env=self.env,
+                start_new_session=True, stdout=subprocess.PIPE, text=True,
+            ) as proc:
+                try:
+                    self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "WINCH trap not ready")
+                    self.assertEqual(proc.stdout.readline().strip(), "ready")
+                    os.kill(proc.pid, signal.SIGWINCH)
+                    self.assertEqual(proc.wait(timeout=5), 0)
+                    self.assertEqual(proc.stdout.readline().strip(), "caught-WINCH")
                 finally:
                     proc.kill()
 

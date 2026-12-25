@@ -15,6 +15,7 @@ import time
 
 
 MASKED_PROJECT_DIRS = ("tmp", ".wrangler", ".config", ".secrets", ".codex")
+STOP_TIMEOUT = 30.0
 
 
 def pid1_ready(child_pid, sig):
@@ -179,14 +180,17 @@ def main():
             elif path.exists() or path.is_symlink():
                 args.extend(["--ro-bind", "/dev/null", str(path)])
 
+        def mask_project_secrets(base):
+            for name in (*MASKED_PROJECT_DIRS, "keys.txt"):
+                mask(base / name)
+            for key_file in sorted(base.glob("*.key")):
+                mask(key_file)
+
         writable_roots = [directory(root / name).resolve() for name in policy["writable"]]
         if policy["project"] and in_repo:
             mount(root)
             # Decrypted deployment files and local credentials need explicit grants.
-            for name in (*MASKED_PROJECT_DIRS, "keys.txt"):
-                mask(root / name)
-            for key_file in sorted(root.glob("*.key")):
-                mask(key_file)
+            mask_project_secrets(root)
         for writable_path in writable_roots:
             mount(writable_path, writable=True)
         mount(cache, writable=True)
@@ -225,6 +229,18 @@ def main():
             ((kind, end, count) for target, kind, end, count in reversed(coverage) if cwd.is_relative_to(target)),
             (None, mount_start, 0),
         )
+        if not (policy["project"] and in_repo) and cwd_state in ("ro", "rw") and cwd not in (Path("/"), Path("/tmp")):
+            args, later_mounts = args[:view_at], args[view_at:]
+            masked, later_masked = masked[:remount_at], masked[remount_at:]
+            mask_project_secrets(cwd)
+            if cache.is_relative_to(cwd):
+                mount(cache, writable=True)
+                if policy["nix"]:
+                    mount(home / ".cache/nix", cache / "nix", writable=True)
+            if logs.is_relative_to(cwd):
+                mount(logs, writable=True)
+            args.extend(later_mounts)
+            masked.extend(later_masked)
         subdirs = policy["roCwdWritableSubdirs"]
         markers = policy["roCwdMarkers"]
         if cwd_state != "mask" and subdirs and (not markers or any((cwd / name).is_file() for name in markers)):
@@ -270,50 +286,62 @@ def main():
         info_read, info_write = os.pipe()
         args += ["--chdir", str(cwd), "--remount-ro", "/", "--as-pid-1", "--info-fd", str(info_write),
                  "--", policy["init"], "-g", "--", policy["command"], *arguments]
-        child_fd, deadline, pending = None, None, None
+        return run_supervised(args, info_read, info_write, stack)
 
-        def stop(signum, _frame):
-            nonlocal deadline, pending
-            if deadline is None:
-                deadline = time.monotonic() + 30
-            pending = signum
 
-        for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
-            signal.signal(signum, stop)
+def run_supervised(args, info_read, info_write, stack, *, stop_timeout=STOP_TIMEOUT):
+    child_fd, child_pid, deadline, pending = None, None, None, None
+
+    def stop(signum, _frame):
+        nonlocal deadline, pending
+        if deadline is None:
+            deadline = time.monotonic() + stop_timeout
+        pending = signum
+
+    for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(signum, stop)
+    try:
         process = subprocess.Popen(args, pass_fds=(info_write,), process_group=0)
+    finally:
         os.close(info_write)
-        with os.fdopen(info_read) as information:
-            data = information.read()
-        if data:
-            child_pid = json.loads(data)["child-pid"]
+    with os.fdopen(info_read) as information:
+        data = information.read()
+    if data:
+        child_pid = json.loads(data)["child-pid"]
+        try:
+            fd = os.pidfd_open(child_pid)
+            stack.callback(os.close, fd)
+            # Keep bwrap unreaped until this check. It forks no other child
+            # after writing --info-fd, even if this PID has been recycled.
+            if f"PPid:\t{process.pid}".encode() in Path(f"/proc/{child_pid}/status").read_bytes().splitlines():
+                child_fd = fd
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+    while True:
+        result = process.poll()
+        if result is not None:
+            break
+        signum = pending
+        if signum is not None and child_fd is not None and pid1_ready(child_pid, signum):
             try:
-                fd = os.pidfd_open(child_pid)
-                stack.callback(os.close, fd)
-                # Keep bwrap unreaped until this check. It forks no other child
-                # after writing --info-fd, even if this PID has been recycled.
-                if f"PPid:\t{process.pid}".encode() in Path(f"/proc/{child_pid}/status").read_bytes().splitlines():
-                    child_fd = fd
-            except (FileNotFoundError, ProcessLookupError):
+                signal.pidfd_send_signal(child_fd, signum)
+            except ProcessLookupError:
                 pass
-        while True:
-            result = process.poll()
-            if result is not None:
-                break
-            signum = pending
-            if signum is not None and child_fd is not None and pid1_ready(child_pid, signum):
+            if pending == signum:
+                pending = None
+        if deadline is not None and time.monotonic() >= deadline:
+            if child_fd is not None:
                 try:
-                    signal.pidfd_send_signal(child_fd, signum)
+                    signal.pidfd_send_signal(child_fd, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
-                if pending == signum:
-                    pending = None
-            if deadline is not None and time.monotonic() >= deadline:
-                process.kill()
-            try:
-                process.wait(timeout=0.005 if pending is not None else 0.05)
-            except subprocess.TimeoutExpired:
-                pass
-        return result if result >= 0 else 128 - result
+            process.kill()
+            pending = None
+        try:
+            process.wait(timeout=0.005 if pending is not None else 0.05)
+        except subprocess.TimeoutExpired:
+            pass
+    return result if result >= 0 else 128 - result
 
 
 if __name__ == "__main__":

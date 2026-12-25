@@ -16,6 +16,8 @@ import tempfile
 from pathlib import Path
 
 HELPER_IMAGE = "alpine/socat"
+HELPER_WAIT_TIMEOUT = 5.0
+HELPER_RM_TIMEOUT = 10.0
 
 
 def parse_endpoint(raw: str, *, default_ip: str, label: str) -> tuple[str, int]:
@@ -92,9 +94,63 @@ async def _pump_to_client(
         pass
 
 
+async def _force_remove_container(
+    container_id: str, *, timeout: float = HELPER_RM_TIMEOUT
+) -> None:
+    try:
+        rm_proc = await asyncio.create_subprocess_exec(
+            "docker",
+            "rm",
+            "-f",
+            container_id,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        try:
+            await asyncio.wait_for(rm_proc.wait(), timeout=timeout)
+        except TimeoutError:
+            with contextlib.suppress(ProcessLookupError):
+                rm_proc.kill()
+            with contextlib.suppress(OSError):
+                await rm_proc.wait()
+    except OSError:
+        pass
+
+
+async def _cleanup_helper(
+    helper_cid: str | None,
+    proc: asyncio.subprocess.Process,
+    *,
+    wait_timeout: float = HELPER_WAIT_TIMEOUT,
+) -> None:
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    exited_cleanly = False
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=wait_timeout)
+        exited_cleanly = proc.returncode == 0
+    except (TimeoutError, OSError):
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (TimeoutError, OSError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(OSError):
+                    await proc.wait()
+    if helper_cid and not exited_cleanly:
+        await _force_remove_container(helper_cid)
+
+
 async def serve_forwards(
     mappings: list[tuple[str, str, str, int, str, int]],
     has_socat: dict[str, bool],
+    *,
+    stop_event: asyncio.Event | None = None,
+    helper_wait_timeout: float = HELPER_WAIT_TIMEOUT,
 ) -> int:
     locks = {cid: asyncio.Lock() for cid in has_socat}
     helpers: dict[str, tuple[str, asyncio.subprocess.Process]] = {}
@@ -139,12 +195,13 @@ async def serve_forwards(
                         )
                     helper_cid = cid_file.read_text(encoding="utf-8").strip()
                 except BaseException:
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
-                    if proc.returncode is None:
-                        with contextlib.suppress(ProcessLookupError):
-                            proc.terminate()
-                    await proc.wait()
+                    helper_cid = None
+                    if cid_file.is_file():
+                        with contextlib.suppress(OSError):
+                            helper_cid = cid_file.read_text(encoding="utf-8").strip() or None
+                    await _cleanup_helper(
+                        helper_cid, proc, wait_timeout=helper_wait_timeout
+                    )
                     raise
                 helpers[cid] = (helper_cid, proc)
                 return helper_cid
@@ -187,7 +244,13 @@ async def serve_forwards(
                 if proc is not None and proc.returncode is None:
                     with contextlib.suppress(ProcessLookupError):
                         proc.terminate()
-                    await proc.wait()
+                    try:
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
+                    except (TimeoutError, OSError):
+                        with contextlib.suppress(ProcessLookupError):
+                            proc.kill()
+                        with contextlib.suppress(OSError):
+                            await proc.wait()
                 writer.close()
                 with contextlib.suppress(OSError):
                     await writer.wait_closed()
@@ -204,10 +267,13 @@ async def serve_forwards(
 
             return _on_connect
 
-        stop_event = asyncio.Event()
+        managed_signals = stop_event is None
+        if stop_event is None:
+            stop_event = asyncio.Event()
         loop = asyncio.get_running_loop()
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            loop.add_signal_handler(sig, stop_event.set)
+        if managed_signals:
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                loop.add_signal_handler(sig, stop_event.set)
 
         try:
             for name, cid, host_ip, host_port, dst_ip, dst_port in mappings:
@@ -235,22 +301,30 @@ async def serve_forwards(
             await stop_event.wait()
             return 0
         finally:
+            if managed_signals:
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    loop.remove_signal_handler(sig)
             for srv in servers:
                 srv.close()
+            # Cancel active streams before waiting for servers to close their connections.
+            tasks = list(active_tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
             for srv in servers:
                 with contextlib.suppress(OSError):
                     await srv.wait_closed()
-            for task in list(active_tasks):
-                task.cancel()
-            if active_tasks:
-                await asyncio.gather(*active_tasks, return_exceptions=True)
-            for _, proc in helpers.values():
-                if proc.stdin is not None:
-                    with contextlib.suppress(OSError):
-                        proc.stdin.close()
-            for _, proc in helpers.values():
-                with contextlib.suppress(OSError):
-                    await asyncio.wait_for(proc.wait(), timeout=5.0)
+            if helpers:
+                await asyncio.gather(
+                    *(
+                        _cleanup_helper(
+                            helper_cid, proc, wait_timeout=helper_wait_timeout
+                        )
+                        for helper_cid, proc in helpers.values()
+                    ),
+                    return_exceptions=True,
+                )
 
 
 def main(argv: list[str] | None = None) -> int:

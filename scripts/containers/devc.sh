@@ -61,24 +61,38 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
         pull_policy="$2"
         shift 2
         ;;
-      --network=none | --net=none)
-        net_none=1
+      --network=* | --net=*)
+        if [[ "${1#*=}" == "none" ]]; then
+          net_none=1
+        else
+          net_none=0
+        fi
         docker_args+=("$1")
         shift
         ;;
       --network | --net)
-        if (($# >= 2)) && [[ "$2" == "none" ]]; then
-          net_none=1
+        if (($# < 2)); then
+          echo "devc: $1 requires a value" >&2
+          exit 2
         fi
-        docker_args+=("$1")
-        shift
+        if [[ "$2" == "none" ]]; then
+          net_none=1
+        else
+          net_none=0
+        fi
+        docker_args+=("$1" "$2")
+        shift 2
         ;;
       -e | --env)
-        if (($# >= 2)) && [[ "$2" == TZ || "$2" == TZ=* ]]; then
+        if (($# < 2)); then
+          echo "devc: $1 requires a value" >&2
+          exit 2
+        fi
+        if [[ "$2" == TZ || "$2" == TZ=* ]]; then
           has_tz_arg=1
         fi
-        docker_args+=("$1")
-        shift
+        docker_args+=("$1" "$2")
+        shift 2
         ;;
       -eTZ | -eTZ=* | --env=TZ | --env=TZ=*)
         has_tz_arg=1
@@ -175,11 +189,29 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   rule_real="$(realpath -e -- "$rule_base")"
 
   add_devcontainer_guard() {
-    local ws_dir="$1" ws_name="$2" guard_target
-    if [[ -e "$ws_dir/.devcontainer" ]]; then
-      guard_target="$(realpath -e -- "$ws_dir/.devcontainer")"
-      ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/.devcontainer:ro")
-    fi
+    local ws_dir="$1" ws_name="$2" ws_ro="$3" name guard_path guard_target
+    for name in .devcontainer .devcontainer.json; do
+      guard_path="$ws_dir/$name"
+      if [[ -L "$guard_path" ]]; then
+        echo "devc: refusing symlinked $guard_path" >&2
+        exit 1
+      fi
+      if [[ ! -e "$guard_path" ]]; then
+        continue
+      fi
+      guard_target="$(realpath -e -- "$guard_path")"
+      if [[ "$guard_target" != "${ws_dir%/}/$name" ]]; then
+        echo "devc: refusing $guard_path resolving outside $ws_dir: $guard_target" >&2
+        exit 1
+      fi
+      if [[ "$name" == ".devcontainer.json" && ! -f "$guard_path" ]]; then
+        echo "devc: expected a regular file at $guard_path" >&2
+        exit 1
+      fi
+      if ((ws_ro == 0)); then
+        ro_mounts+=(-v "$guard_target:/workspaces/$ws_name/$name:ro")
+      fi
+    done
   }
 
   rule_placeholder_matches() {
@@ -218,7 +250,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     done
   }
 
-  add_devcontainer_guard "$workdir" "$repo_name"
+  add_devcontainer_guard "$workdir" "$repo_name" 0
   add_rule_mounts "$workdir" "$repo_name" 0
 
   # --add-dir accepts a sibling name or path, optionally suffixed with :ro.
@@ -281,8 +313,8 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
       peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name:ro")
     else
       peer_mounts+=(-v "$peer_dir:/workspaces/$peer_name")
-      add_devcontainer_guard "$peer_dir" "$peer_name"
     fi
+    add_devcontainer_guard "$peer_dir" "$peer_name" "$peer_ro"
     add_rule_mounts "$peer_dir" "$peer_name" "$peer_ro"
   done
 
@@ -364,6 +396,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     docker run --rm -it --pull=never
     --name "$container_name"
     --hostname "$container_name"
+    --label org.nixos-config.devc=true
     --init
     --cap-drop=ALL
     --security-opt=no-new-privileges:true
@@ -395,6 +428,10 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     exit 0
   fi
 
+  if [[ -L "$state_root" || -L "$state_root/cache" ]]; then
+    echo "devc: refusing symlinked cache state directory under $state_root" >&2
+    exit 1
+  fi
   for dir in \
     "$codex_dir" \
     "$gemini_dir" \
@@ -406,6 +443,12 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
     "$state_root/cache"; do
     [[ -d "$dir" ]] || install -d -m 0700 "$dir"
   done
+
+  # Hold a shared advisory lock on the shared cache root while the container
+  # starts and runs so idle cache reclamation waits for active sessions.
+  exec 9< "$state_root/cache"
+  python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_SH)'
+
   for entry in "${cache_dirs[@]}"; do
     cache_dir="${entry#*:}"
     [[ -d "$cache_dir" ]] || install -d -m "${entry%%:*}" "$cache_dir"

@@ -383,7 +383,10 @@ in
           profile = generatedProfiles.libreoffice;
         })
         (wrap {
-          package = pkgs.anytype;
+          package = swayXwayland {
+            package = pkgs.anytype;
+            binary = "anytype";
+          };
           binaries = [ "anytype" ];
           arguments = [ "--password-store=gnome-libsecret" ];
           profile = generatedProfiles.anytype;

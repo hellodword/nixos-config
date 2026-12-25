@@ -173,10 +173,14 @@ assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
     ${lib.optionalString (mode != "hermetic" && mode != "ro-full") ''
       tmpdir=$(realpath -m -- "''${TMPDIR:-/tmp}")
       home_work_dirs=("''${home%/}"/{Downloads,Documents,Pictures,Videos,Music,Desktop,share,dev})
-      protected=("$home"/{.ssh,.gnupg,.pki,.codex,.gemini,.docker,.secrets,.git-credentials,backups}
-                 "$home/.config"/{sops,Bitwarden,"Bitwarden CLI",site-files}
-                 "$home/.local/share/kwalletd" /etc/ssh /etc/shadow /etc/gshadow
-                 /etc/NetworkManager/system-connections /run/site-identity /run/secrets /persist /tmp/ssh-*)
+      protected=("$home"/{.ssh,.gnupg,.pki,.codex,.gemini,.docker,.secrets,.git-credentials,.android,backups}
+                 "$home/.config"/{sops,Bitwarden,"Bitwarden CLI",site-files,opencode,mozilla/firefox,google-chrome,google-chrome-direct}
+                 "$home/.cache"/{mozilla/firefox,google-chrome-direct}
+                 "$home/.local/share"/{kwalletd,opencode}
+                 "$home/.local/state/opencode"
+                 /etc/ssh /etc/shadow /etc/gshadow
+                 /etc/NetworkManager/system-connections /run/site-identity /run/secrets /persist
+                 /tmp/.X11-unix /tmp/.ICE-unix /tmp/ssh-* /tmp/tmux-* /tmp/kitty*)
       declare -A protected_repos=()
       protect_repo() {
         local repo=$1
@@ -243,7 +247,7 @@ assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
 
     ${lib.optionalString (cacheDirEnv != null) ''
       if [[ -z ''${${cacheDirEnv}:-} ]]; then
-        cache_home=/tmp
+        cache_home=""
         if [[ ''${XDG_CACHE_HOME:-} == /* && -d $XDG_CACHE_HOME ]] && cache_root=$(realpath -e -- "$XDG_CACHE_HOME"); then
           cache_dir=$cache_root/${lib.escapeShellArg name}
           protect_parent_repos "$cache_root"
@@ -253,6 +257,10 @@ assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
             rw["$cache_dir"]=1
             cache_home=$cache_root
           fi
+        fi
+        if [[ -z $cache_home ]]; then
+          cache_home=/run/bwrap-cache
+          args+=(--perms 0700 --tmpfs "$cache_home")
         fi
         args+=(--setenv XDG_CACHE_HOME "$cache_home")
       fi
@@ -349,6 +357,56 @@ assert lib.all (key: builtins.match "[a-zA-Z_][a-zA-Z0-9_]*" key != null) (
       done
       masks["$path"]=1
     done
+
+    ${lib.optionalString (mode == "rw-work") ''
+      protect_git_path() {
+        local target=$1 repo=$2
+        if [[ -d $target && ! -L $target ]] && ! within "$repo" "$target" &&
+           [[ ! -v rw["$target"] ]] && mounted "$target" rw; then
+          ro["$target"]=1
+        fi
+      }
+      # Repository metadata stays read-only inside writable trees.
+      for repo in "''${!protected_repos[@]}"; do
+        git_meta="$repo/.git"
+        if [[ ! -L $git_meta && ( -d $git_meta || -f $git_meta ) ]] &&
+           git_real=$(realpath -e -- "$git_meta" 2>/dev/null) && [[ $git_real == "$git_meta" ]]; then
+          for path in "''${!rw[@]}"; do
+            if within "$path" "$git_meta"; then
+              unset 'rw[$path]'
+              ro["$path"]=1
+            fi
+          done
+          if mounted "$repo" rw; then
+            ro["$git_meta"]=1
+          fi
+        fi
+      done
+      for repo in "''${!protected_repos[@]}"; do
+        git_meta="$repo/.git"
+        if [[ -f $git_meta && ! -L $git_meta ]] &&
+           git_real=$(realpath -e -- "$git_meta" 2>/dev/null) && [[ $git_real == "$git_meta" ]]; then
+          IFS= read -r gitdir_line < "$git_meta" || gitdir_line=""
+          if [[ $gitdir_line == "gitdir: "* ]]; then
+            gitdir=''${gitdir_line#gitdir: }
+            if [[ $gitdir != /* ]]; then gitdir="$repo/$gitdir"; fi
+            if gitdir_real=$(realpath -e -- "$gitdir" 2>/dev/null); then
+              if [[ -f "$gitdir_real/commondir" && ! -L "$gitdir_real/commondir" ]]; then
+                IFS= read -r commondir_line < "$gitdir_real/commondir" || commondir_line=""
+                if [[ -n $commondir_line ]]; then
+                  commondir=$commondir_line
+                  if [[ $commondir != /* ]]; then commondir="$gitdir_real/$commondir"; fi
+                  if commondir_real=$(realpath -e -- "$commondir" 2>/dev/null); then
+                    protect_git_path "$commondir_real" "$repo"
+                  fi
+                fi
+              fi
+              protect_git_path "$gitdir_real" "$repo"
+            fi
+          fi
+        fi
+      done
+    ''}
 
     # A read-only host directory needs a private mountpoint for a missing entry
     # or a symlink. Rebuild its immediate entries on tmpfs before mounting the
