@@ -101,11 +101,8 @@ import ../tests/upgrade.nix
         checks.expect(not files, 'gofmt', files)
         lint('shellcheck', '--shell=bash', '--format=json', *scripts)
         lint('ruff', 'check', '--no-cache', '--select', 'E4,E7,E9,F,B023,RUF100', '--output-format=json', '.')
-        ${pkgs.lib.optionalString mode.upgrade ''
-          Path(sys.argv[1]).mkdir()
-          checks.write(sys.argv[1])
-        ''}
+        Path(sys.argv[1]).mkdir()
+        checks.write(sys.argv[1])
         PY
-        touch "$out"
       ''
   )

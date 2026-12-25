@@ -115,10 +115,16 @@ let
             directInputs = builtins.filter (name: !(builtins.hasAttr name followedByName)) declaredInputs;
           in
           {
-            inherit followedList followedByName directInputs;
+            inherit
+              lock
+              followedList
+              followedByName
+              directInputs
+              ;
           }
         else
           {
+            lock = null;
             followedList = [ ];
             followedByName = { };
             directInputs = declaredInputs;
@@ -126,8 +132,51 @@ let
     in
     {
       inherit unitLabel lockfileRel declaredInputs;
-      inherit (resolved) followedList followedByName directInputs;
+      inherit (resolved)
+        lock
+        followedList
+        followedByName
+        directInputs
+        ;
     };
+
+  checkSharedInputs =
+    root: sub:
+    let
+      resolve =
+        lock: edge:
+        if builtins.isList edge then
+          builtins.foldl' (node: name: resolve lock node.inputs.${name}) lock.nodes.${lock.root} edge
+        else
+          lock.nodes.${edge};
+      inputsOf = unit: unit.lock.nodes.${unit.lock.root}.inputs;
+      rootInputs = inputsOf root;
+      infraInputs =
+        if rootInputs ? infra then (resolve root.lock rootInputs.infra).inputs or { } else { };
+      identity =
+        lock: edge:
+        let
+          inherit (resolve lock edge) locked;
+        in
+        {
+          rev = locked.rev or null;
+          narHash = locked.narHash or null;
+        };
+    in
+    if sub == null || root.lock == null || sub.lock == null then
+      true
+    else
+      map (
+        name:
+        let
+          expected = identity sub.lock (inputsOf sub).${name};
+          matches = inputs: !(inputs ? ${name}) || identity root.lock inputs.${name} == expected;
+        in
+        if matches rootInputs && matches infraInputs then
+          true
+        else
+          fail "shared input '${name}' differs between ${root.lockfileRel} and ${sub.lockfileRel} (rev or narHash)"
+      ) sub.directInputs;
 
   checkDirectInput =
     unit: location: inputName:
@@ -732,6 +781,7 @@ let
         manualSubflakesOk
         rootClassificationOk
         subflakeClassificationsOk
+        (checkSharedInputs rootUnit (subflakeUnits."./infra" or null))
         (map (sName: scopesMetadata.${sName}.groups) scopeNames)
       ] true;
       baseContract = {

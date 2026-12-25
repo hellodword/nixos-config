@@ -26,7 +26,7 @@ class Checks:
         result = unittest.main(exit=False, **kwargs).result
         if not result.wasSuccessful() or not result.testsRun:
             raise SystemExit(1)
-        if self.warnings is not None and any(case.id() != allowed_skip for case, _ in result.skipped):
+        if any(case.id() != allowed_skip for case, _ in result.skipped):
             raise SystemExit("required test skipped")
         self.complete(step)
 

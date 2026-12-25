@@ -249,6 +249,12 @@ def prepare_inventory(manifest, *, group_name=None):
                     private_drvs.add(drv)
                     private_outputs.update(derivation_outputs(bundles[drv]))
     root_drvs = {Path(drv).name for drv in roots}
+    root_drvs.update(
+        Path(entry["rawCheck"]["drv"]).name
+        for group in manifest.get("groups", [])
+        for entry in group.get("entries", [])
+        if entry.get("rawCheck") and entry["drv"] in roots
+    )
     substitutable_drvs = []
     outputs = set()
     for drv, node in graph.items():

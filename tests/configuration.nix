@@ -183,20 +183,17 @@ let
           }
           (
             mode:
-            if mode.upgrade then
-              pkgs.runCommand job { nativeBuildInputs = [ pkgs.python3 ]; } ''
-                mkdir -p "$out"
-                python3 - "$out" <<'PY'
-                from runpy import run_path
-                import sys
+            pkgs.runCommand job { nativeBuildInputs = [ pkgs.python3 ]; } ''
+              mkdir -p "$out"
+              python3 - "$out" <<'PY'
+              from runpy import run_path
+              import sys
 
-                checks = run_path("${mode.module}")["checks"]
-                checks.expect(${if combination then "True" else "False"}, "combination")
-                checks.write(sys.argv[1])
-                PY
-              ''
-            else
-              lib.lazyDerivation { derivation = strict; }
+              checks = run_path("${mode.module}")["checks"]
+              checks.expect(${if combination then "True" else "False"}, "combination")
+              checks.write(sys.argv[1])
+              PY
+            ''
           )
     );
 in

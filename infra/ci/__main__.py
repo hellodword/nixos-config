@@ -255,6 +255,9 @@ def build_parser():
         help="Bootstrap pre-update lane discovery without exempting post-update metadata validation (repeatable)",
     )
     update_parser.add_argument(
+        "--timings", type=Path, help="Read verified candidate warnings from the final timings file",
+    )
+    update_parser.add_argument(
         "--expected-head",
         default=None,
         help="Expected candidate commit SHA when applying a git bundle",
@@ -415,6 +418,7 @@ def main(argv=None):
             update_merge(
                 project_dir=args.project_dir,
                 state=state,
+                timings=args.timings,
             )
             return 0
 

@@ -90,10 +90,10 @@ let
                         checks = run_path("${mode.module}")["checks"]
                       '';
                     }
-                  ]
-                  ++ vmPkgs.lib.optional mode.upgrade {
-                    testScript = vmPkgs.lib.mkAfter "checks.write(driver.out_dir)";
-                  };
+                    {
+                      testScript = vmPkgs.lib.mkAfter "checks.write(driver.out_dir)";
+                    }
+                  ];
                 }
               );
       }

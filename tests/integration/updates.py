@@ -13,12 +13,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from tests.integration import finish_precheck, precheck
 from tests.support import ROOT
 
 sys.path.insert(0, str(ROOT / "infra/ci"))
 import evaluate as eval_mod
+import report
 import update as update_mod
 
 NIX_CI = [sys.executable, "-B", str(ROOT / "infra/ci")]
@@ -104,6 +106,40 @@ def synthetic_group_events(phase, attempt, name, drv, *, vm=False, seconds=1.5):
     ]
 
 
+def upgrade_timings(state, candidate):
+    head = candidate["head"]
+    warnings = {"lint": ["Format warning"], "vm": ["VM warning"]}
+    manifest = {
+        "scope": candidate["scope"], "groups": [], "roots": [],
+        "upgrade": {"head": head, "lane": candidate["lane"], "warnings": warnings, "prechecks": {}},
+    }
+    report.record(state, {"kind": "phase", "phase": "evaluate", "returncode": 0, "seconds": 0, "prechecks": {}})
+    for job, messages in warnings.items():
+        vm = job == "vm"
+        phase = "vm-fixture" if vm else "build"
+        drv = f"/nix/store/{'1' if vm else '2'}{'0' * 31}-{job}.drv"
+        events = synthetic_group_events(phase, f"attempt-{job}", job, drv, vm=vm)
+        entry = {key: events[1][key] for key in ("drv", "outputs", "name", "vm")}
+        manifest["groups"].append({"name": phase, "vm": "nixos" if vm else None, "entries": [entry]})
+        manifest["roots"].append(drv)
+        report.record(state, {
+            "attr": job, "drvPath": drv, "outputs": {"out": entry["outputs"][0]}, "extraValue": {"warnings": messages},
+        }, "evaluation.jsonl")
+        filename = f"timings-{phase}.jsonl" if vm else "timings.jsonl"
+        if vm:
+            report.record(state, {
+                "kind": "vm-plan", "pass": "candidate", "candidate": head,
+                "cachedGroups": [], "uncachedGroups": [phase],
+            })
+            report.record(state, {"kind": "phase", "phase": f"instantiate-{phase}", "returncode": 0, "seconds": 0}, filename)
+        events[1]["upgradeResult"] = {
+            "job": job, "mode": "upgrade", "version": 1, "required": "passed", "warnings": messages,
+        }
+        for event in events:
+            report.record(state, event | {"candidate": head, "stage": "vm" if vm else "build"}, filename)
+    (state / "manifest.json").write_text(json.dumps(manifest))
+
+
 class UpdateContractAndCandidates(unittest.TestCase):
     def test_mkproject_compile_time_input_classification_invariants(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -125,7 +161,12 @@ class UpdateContractAndCandidates(unittest.TestCase):
                                 "disko": "disko",
                             }
                         },
-                        "infra": {"locked": {"type": "path", "path": "./infra"}},
+                        "infra": {
+                            "locked": {"type": "path", "path": "./infra"},
+                            "inputs": {"nixpkgs": "nixpkgs_2", "oranc": "oranc"},
+                        },
+                        "nixpkgs_2": {"locked": {"rev": "a" * 40, "narHash": "hash-a"}},
+                        "oranc": {"locked": {"rev": "b" * 40, "narHash": "hash-b"}},
                         "nixpkgs-remote": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}},
                         "addon": {"locked": {"type": "github", "owner": "example", "repo": "addon"}},
                         "disko": {"locked": {"type": "github", "owner": "nix-community", "repo": "disko"}},
@@ -138,10 +179,10 @@ class UpdateContractAndCandidates(unittest.TestCase):
                     "version": 7,
                     "root": "root",
                     "nodes": {
-                        "root": {"inputs": {"nixpkgs": "nixpkgs", "oranc": "oranc"}}
+                        "root": {"inputs": {"nixpkgs": "nixpkgs", "oranc": "oranc"}},
+                        "nixpkgs": {"locked": {"rev": "a" * 40, "narHash": "hash-a"}},
+                        "oranc": {"locked": {"rev": "b" * 40, "narHash": "hash-b"}},
                     },
-                    "nixpkgs": {"locked": {"type": "github", "owner": "NixOS", "repo": "nixpkgs"}},
-                    "oranc": {"locked": {"type": "github", "owner": "linyinfeng", "repo": "oranc"}},
                 }),
                 encoding="utf-8",
             )
@@ -200,6 +241,15 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 )
             )
             self.assertEqual(valid_res.returncode, 0, valid_res.stderr)
+            original = infra_lock.read_text()
+            for name, field in [("nixpkgs", "rev"), ("oranc", "narHash")]:
+                drift = json.loads(original)
+                drift["nodes"][name]["locked"][field] = "c" * 40
+                infra_lock.write_text(json.dumps(drift))
+                rejected = eval_nix_expr(mk_expr(all_lane))
+                self.assertNotEqual(rejected.returncode, 0)
+                self.assertIn(f"shared input '{name}' differs", rejected.stderr)
+            infra_lock.write_text(original)
             valid_meta = json.loads(valid_res.stdout)
             self.assertFalse(valid_meta["scopes"]["default"]["driverKvm"])
             self.assertEqual(valid_meta["update"]["laneOrder"], ["remote", "base"])
@@ -434,7 +484,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertNotEqual(null_cache.returncode, 0)
             self.assertIn("outputs.lib.ci.cacheConfig is null", null_cache.stderr)
 
-            # verify_project(state=None) must preserve its temporary diagnostics directory on failure (#1d).
+            # Failed verification preserves the temporary diagnostics directory.
             broken_dir = untracked_dir / "broken-flake"
             broken_dir.mkdir()
             (broken_dir / "flake.nix").write_text(
@@ -505,6 +555,78 @@ class UpdateContractAndCandidates(unittest.TestCase):
         source_changed = copy.deepcopy(rules_only)
         source_changed["nodes"]["sing-box-geosite"]["locked"]["repo"] = "different-source"
         self.assertTrue(update_mod.needs_candidate(baseline, source_changed, ignore_only))
+
+    def test_github_subtree_comparison(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = init_git_repo(Path(temporary) / "core")
+            (repo / "infra").mkdir()
+            (repo / "infra/flake.nix").write_text("{}")
+            git(repo, "add", "--", "infra/flake.nix")
+            git_commit(repo, "add infra")
+            source = {"type": "github", "owner": "fixture", "repo": "core", "dir": "infra"}
+
+            def lock():
+                return {"nodes": {"core": {"locked": source | {"rev": git(repo, "rev-parse", "HEAD")}}}}
+
+            before = lock()
+            (repo / "README").write_text("project")
+            git(repo, "add", "--", "README")
+            git_commit(repo, "document project")
+            with patch.dict(os.environ, {
+                "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
+                "GIT_CONFIG_KEY_0": f"url.{repo.as_uri()}.insteadOf",
+                "GIT_CONFIG_VALUE_0": "https://github.com/fixture/core.git",
+                "GITHUB_TOKEN": "fixture",
+            }):
+                self.assertFalse(update_mod.needs_candidate(before, lock(), []))
+                (repo / "infra/flake.nix").write_text("{ outputs = _: {}; }")
+                git(repo, "add", "--", "infra/flake.nix")
+                git_commit(repo, "declare outputs")
+                self.assertTrue(update_mod.needs_candidate(before, lock(), []))
+
+    def test_multi_lock_transaction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            project = init_git_repo(work / "project")
+            (project / "infra").mkdir()
+            paths = ["flake.lock", "infra/flake.lock", "new/flake.lock"]
+            for path in paths[:2]:
+                (project / path).write_text('{"nodes": {}}')
+            git(project, "add", "--", *paths[:2])
+            git_commit(project, "baseline")
+            (project / "new").mkdir()
+            policy = {
+                "name": "base", "scope": "default", "commitTitle": "update", "branchPrefix": "automation/base",
+                "targets": [{"flake": ".", "inputs": ["infra"]}, {"flake": "./infra", "inputs": ["base"]}],
+                "allowedLockfiles": paths,
+            }
+            original_run = subprocess.run
+            calls = []
+
+            def run(command, **kwargs):
+                if command[:3] != ["nix", "flake", "update"]:
+                    return original_run(command, **kwargs)
+                calls.append(command)
+                if "--flake" not in command:
+                    (project / paths[0]).write_text('{"nodes": {}, "version": 7}')
+                else:
+                    (project / paths[1]).write_text("invalid JSON")
+                    (project / paths[2]).write_text("{}")
+                    if fail_update:
+                        raise subprocess.CalledProcessError(1, command)
+
+            for fail_update in (True, False):
+                calls.clear()
+                with (
+                    patch.object(update_mod, "load_lane_policy", return_value=(policy, "flake.lock")),
+                    patch.object(subprocess, "run", side_effect=run),
+                    self.assertRaises(subprocess.CalledProcessError if fail_update else json.JSONDecodeError),
+                ):
+                    update_mod.prepare(project_dir=project, state=work / "state", update_locks=True)
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(git(project, "status", "--porcelain"), "")
+                self.assertFalse((project / paths[2]).exists())
+                self.assertFalse((work / "state/update.json").exists())
 
     def test_multi_lane_updates_bootstrap_override_and_dynamic_branch_merge(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -674,6 +796,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "    if method == 'GET' and '/git/ref/heads/' in endpoint:\n"
                 "        print(git_bare('rev-parse', 'refs/heads/' + endpoint.split('/git/ref/heads/', 1)[1])); raise SystemExit(0)\n"
                 "    if method == 'PATCH' and '/git/refs/heads/' in endpoint:\n"
+                "        if data.get('fail') == 'patch': raise SystemExit(1)\n"
                 "        branch, sha = endpoint.split('/git/refs/heads/', 1)[1], fields['sha']\n"
                 "        cur = git_bare('rev-parse', f'refs/heads/{branch}')\n"
                 "        anc = subprocess.run(['git', f'--git-dir={ORIGIN}', 'merge-base', '--is-ancestor', cur, sha])\n"
@@ -687,12 +810,19 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "        raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'list']:\n"
                 "    head = args[args.index('--head') + 1]\n"
-                "    matches = [p['url'] for p in data['prs'] if p['head'] == head]\n"
-                "    print(matches[0] if matches else ''); raise SystemExit(0)\n"
+                "    base = args[args.index('--base') + 1]\n"
+                "    print(json.dumps([p for p in data['prs'] if p['head'] == head and p['base'] == base])); raise SystemExit(0)\n"
+                "elif args[:2] == ['pr', 'edit']:\n"
+                "    pr = next(p for p in data['prs'] if p['url'] == args[2] and p['state'] == 'OPEN')\n"
+                "    pr['body'] = Path(args[args.index('--body-file') + 1]).read_text()\n"
+                "    STATE.write_text(json.dumps(data)); raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'create']:\n"
+                "    if data.get('fail') == 'create': raise SystemExit(1)\n"
                 "    base, head = args[args.index('--base') + 1], args[args.index('--head') + 1]\n"
                 "    url = f'https://github.example/owner/repo/pull/{len(data[\"prs\"]) + 1}'\n"
-                "    data['prs'].append({'url': url, 'base': base, 'head': head, 'state': 'OPEN'})\n"
+                "    data['prs'].append({'url': url, 'base': base, 'head': head, 'state': 'OPEN', 'mergeCommit': None,\n"
+                "                        'headRefOid': git_bare('rev-parse', f'refs/heads/{head}'),\n"
+                "                        'body': Path(args[args.index('--body-file') + 1]).read_text()})\n"
                 "    STATE.write_text(json.dumps(data)); print(url); raise SystemExit(0)\n"
                 "elif args[:2] == ['pr', 'view']:\n"
                 "    print(next(p['state'] for p in data['prs'] if p['url'] == args[2])); raise SystemExit(0)\n"
@@ -716,7 +846,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
 
             def run_prepare(checkout, lane, tag):
-                st, out = work / f"state-{lane}-{tag}", work / f"out-{lane}-{tag}"
+                st, out = work / f"state-{lane}-{tag}" / "update", work / f"out-{lane}-{tag}"
                 subprocess.run(
                     [*NIX_CI, "update", "prepare", "--update-locks", "--project-dir", str(checkout), "--lane", lane, "--state", str(st)],
                     cwd=checkout,
@@ -739,10 +869,38 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertEqual(locked_rev(project / "flake.lock", "disko"), revs_v1["up-manual"])
 
             merge_out_1, merge_sum_1 = work / "merge-out-1", work / "merge-sum-1.md"
+            upgrade_timings(st_remote.parent, rec_remote)
+            merge_command = ["bash", str(ROOT / "infra/ci/runner.sh"), "merge-candidate"]
+            merge_env = base_env | {
+                "INPUT_UPGRADE": "true", "NIX_CI_STATE": str(st_remote.parent), "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
+                "NIX_CI_PROJECT_DIR": str(project),
+            }
+            rejected = subprocess.run(merge_command, env=merge_env, capture_output=True, text=True)
+            self.assertIn("Missing complete upgrade verification", rejected.stderr)
+            summary = work / "finalize-summary.md"
             subprocess.run(
-                [*NIX_CI, "update", "merge", "--project-dir", str(project), "--state", str(st_remote)],
+                ["bash", str(ROOT / "infra/ci/runner.sh"), "finalize-report"],
+                env=merge_env | {
+                    "VM_GROUPS_JSON": '["vm-fixture"]', "VM_TIMINGS_DIR": str(st_remote.parent),
+                    "GITHUB_STEP_SUMMARY": str(summary),
+                },
+                check=True,
+                capture_output=True,
+            )
+            for failure in ("create", "patch"):
+                data = json.loads(gh_state_path.read_text())
+                gh_state_path.write_text(json.dumps(data | {"fail": failure}))
+                failed = subprocess.run(merge_command, env=merge_env, capture_output=True, text=True)
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertEqual(git(origin_bare, "branch", "--list", rec_remote["branch"]), "")
+                self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), rec_remote["base"])
+            data = json.loads(gh_state_path.read_text())
+            self.assertEqual([pr["state"] for pr in data["prs"]], ["CLOSED"])
+            gh_state_path.write_text(json.dumps(data | {"fail": None}))
+            subprocess.run(
+                merge_command,
                 cwd=project,
-                env=base_env | {"GITHUB_OUTPUT": str(merge_out_1), "GITHUB_STEP_SUMMARY": str(merge_sum_1)},
+                env=merge_env | {"GITHUB_OUTPUT": str(merge_out_1), "GITHUB_STEP_SUMMARY": str(merge_sum_1)},
                 check=True,
                 capture_output=True,
                 text=True,
@@ -750,6 +908,15 @@ class UpdateContractAndCandidates(unittest.TestCase):
             m1_vals = dict(line.split("=", 1) for line in merge_out_1.read_text().splitlines())
             self.assertEqual((m1_vals["merged"], m1_vals["target_branch"], m1_vals["sha"]), ("true", "main", rec_remote["head"]))
             self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), rec_remote["head"])
+            subprocess.run(merge_command, env=merge_env, check=True, capture_output=True)
+            prs = json.loads(gh_state_path.read_text())["prs"]
+            self.assertEqual([pr["state"] for pr in prs], ["CLOSED", "MERGED"])
+            self.assertEqual(m1_vals["pr"], prs[1]["url"])
+            self.assertEqual(git(origin_bare, "branch", "--list", rec_remote["branch"]), "")
+            for text in (prs[1]["body"], summary.read_text()):
+                self.assertIn("### Upgrade warnings", text)
+                self.assertIn("`lint` — Format warning", text)
+                self.assertIn("`vm` — VM warning", text)
             checks.expect(merge_sum_1.is_file() and bool(merge_sum_1.read_text().strip()), "display")
 
             # Lane 2a: rules-only change is ignored and restores a clean working tree.
@@ -766,10 +933,16 @@ class UpdateContractAndCandidates(unittest.TestCase):
             git_commit(up_addon, "v2")
             revs_v2["up-addon"] = git(up_addon, "rev-parse", "HEAD")
 
-            st_2b, _rec_2b, out_2b = run_prepare(checkout_2, "laptop-addons", "mixed")
+            st_2b, rec_2b, out_2b = run_prepare(checkout_2, "laptop-addons", "mixed")
             self.assertEqual(out_2b["changed"], "true")
             self.assertEqual(locked_rev(checkout_2 / "flake.lock", "arkenfox-userjs"), revs_v2["up-addon"])
             self.assertEqual(locked_rev(checkout_2 / "flake.lock", "sing-box-geosite"), revs_v2["up-rules"])
+            data = json.loads(gh_state_path.read_text())
+            data["prs"].append({
+                "state": "OPEN", "url": "https://github.example/owner/repo/pull/3", "base": "main",
+                "head": rec_2b["branch"], "headRefOid": rec_2b["head"], "body": "pending",
+            })
+            gh_state_path.write_text(json.dumps(data))
             subprocess.run(
                 [*NIX_CI, "update", "merge", "--project-dir", str(checkout_2), "--state", str(st_2b)],
                 cwd=checkout_2,
@@ -778,6 +951,11 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+
+            prs = json.loads(gh_state_path.read_text())["prs"]
+            self.assertEqual(len(prs), 3)
+            self.assertIn(rec_2b["head"], prs[-1]["body"])
+            self.assertNotIn("### Upgrade warnings", prs[-1]["body"])
 
             # Lane 3: laptop-base updates both infra/flake.lock and flake.lock while manual inputs stay pinned.
             checkout_3 = work / "checkout-3"
@@ -811,9 +989,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertEqual((stale_vals["merged"], stale_vals["remote_head"]), ("false", concurrent_sha))
             checks.expect(stale_summary.is_file() and "laptop-base" in stale_summary.read_text(), "display")
 
-            # Bootstrap deadlock fix (#1c): external consumer whose pre-update flake.lock pins an older core
-            # lacking mkProject/schemaVersion bootstraps via --bootstrap-override-input, rejects non-core lanes
-            # cleanly with rolled-back lockfiles until core advances, and locks real remote SHA on base lane!
+            # Bootstrap overrides allow lane discovery when the pinned core lacks mkProject.
             core_origin = init_git_repo(work / "nixos-config", branch="main")
             (core_origin / "infra").mkdir()
             (core_origin / "infra/flake.nix").write_text("{ outputs = _: { lib = {}; }; }\n", encoding="utf-8")
@@ -871,8 +1047,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 eval_mod.load_ci_metadata(ext_consumer)
 
-            # Running non-core 'tools' lane first MUST fail post-update metadata validation, roll back
-            # flake.lock to clean HEAD, and emit no candidate commit or update.json!
+            # The candidate must evaluate without bootstrap overrides.
             tools_fail_state = work / "ext-tools-fail-state"
             with self.assertRaises(RuntimeError) as tools_err:
                 update_mod.prepare(
@@ -887,8 +1062,6 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertEqual(git(ext_consumer, "rev-parse", "HEAD"), ext_baseline_head)
             self.assertFalse((tools_fail_state / "update.json").exists())
 
-            # Now running 'base' lane updates 'core' to modern_core_rev and passes native validation,
-            # after which 'tools' lane also succeeds natively without overrides!
             boot_res = update_mod.prepare(
                 project_dir=ext_consumer,
                 state=work / "ext-bootstrap-state",
@@ -908,6 +1081,32 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
             self.assertTrue(tools_ok_res["changed"])
             self.assertEqual(locked_rev(ext_consumer / "flake.lock", "addon"), modern_addon_rev)
+
+            (core_origin / "README").write_text("outside the flake\n")
+            git(core_origin, "add", "--", "README")
+            git_commit(core_origin, "update root documentation")
+            _, record, outputs = run_prepare(ext_consumer, "base", "same-tree")
+            self.assertEqual(outputs["changed"], "false")
+            self.assertIsNone(record)
+            self.assertEqual(git(ext_consumer, "status", "--porcelain"), "")
+            self.assertEqual(locked_rev(ext_consumer / "flake.lock", "core"), modern_core_rev)
+
+            root_rev = git(core_origin, "rev-parse", "HEAD")
+            source = {"type": "path", "path": str(core_origin)}
+            before = {"nodes": {"core": {"original": {"dir": "infra"}, "locked": source | {"rev": modern_core_rev}}}}
+            after = copy.deepcopy(before)
+            after["nodes"]["core"]["locked"]["rev"] = root_rev
+            self.assertFalse(update_mod.needs_candidate(before, after, []))
+            after["nodes"]["core"]["locked"]["rev"] = "0" * 40
+            self.assertTrue(update_mod.needs_candidate(before, after, []))
+
+            (core_origin / "infra/README").write_text("inside the flake\n")
+            git(core_origin, "add", "--", "infra/README")
+            git_commit(core_origin, "update infra documentation")
+            _, record, outputs = run_prepare(ext_consumer, "base", "new-tree")
+            self.assertEqual(outputs["changed"], "true")
+            self.assertEqual(record["lockfiles"], ["flake.lock"])
+            self.assertEqual(locked_rev(ext_consumer / "flake.lock", "core"), git(core_origin, "rev-parse", "HEAD"))
 
     def test_distributed_bundle_handoff_runner_finalize_and_diagnostics(self):
         runner_sh = str(ROOT / "infra/ci/runner.sh")
@@ -1133,7 +1332,6 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 self.assertIn(event, merged_events)
             checks.expect(step_summary.is_file() and bool(step_summary.read_text().strip()), "display")
 
-            # Verify `runner.sh teardown` assembles diagnostics including `update/{update.json,candidate.bundle}` (#1b).
             subprocess.run(
                 ["bash", runner_sh, "teardown"],
                 env=runner_base_env

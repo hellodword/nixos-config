@@ -257,6 +257,7 @@ GITCONFIG
         --env INFRA_INPUT \
         --env HOST_UID \
         --env HOST_GID \
+        --env GITHUB_TOKEN \
         --env GITHUB_RUN_ID \
         --env GITHUB_RUN_ATTEMPT \
         -- bash -euo pipefail <<'BASH'
@@ -842,10 +843,14 @@ cmd_exec_hook() {
 }
 
 cmd_merge_candidate() {
+  local -a args=()
+  if [[ "${INPUT_UPGRADE:-false}" == true ]]; then
+    args+=(--timings "$NIX_CI_STATE/timings.jsonl")
+  fi
   python3 -IB "$NIX_CI_INFRA_DIR/ci" update \
     --state "$NIX_CI_STATE/update" \
     --project-dir "$NIX_CI_PROJECT_DIR" \
-    merge
+    merge "${args[@]}"
 }
 
 cmd_export_job() {

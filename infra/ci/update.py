@@ -1,18 +1,24 @@
 #!/usr/bin/env python3
 """Prepare multi-lane flake update candidates and atomically fast-forward verified PRs."""
 
+import base64
+from contextlib import contextmanager, nullcontext
 import copy
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
+import tempfile
 import time
 from urllib.parse import unquote, urlparse
 
 try:
     from .evaluate import load_ci_metadata
+    from .report import latest_verification, read_records, warning_section
 except ImportError:
     from evaluate import load_ci_metadata
+    from report import latest_verification, read_records, warning_section
 
 
 def run(command, **kwargs):
@@ -48,25 +54,74 @@ def load_lane_policy(project_dir, lane=None, *, override_inputs=None):
     return lanes[lane_name], root_lockfile
 
 
-def needs_candidate(before, after, ignore_only_inputs):
-    """Return True when lockfile changes include anything beyond ignored snapshot revisions."""
-    if not ignore_only_inputs:
-        return after != before
+def _same_subtree(old_lock, new_lock, directory, flake_dir):
+    """Only matching, reachable Git trees can suppress a revision update."""
+    revisions = [lock.get("rev") for lock in (old_lock, new_lock)]
+    if not all(isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev) for rev in revisions):
+        return False
+    if not isinstance(directory, str) or Path(directory).is_absolute() or ".." in Path(directory).parts:
+        return False
+
+    def tree(repo, rev):
+        return run(
+            ["git", "rev-parse", "--verify", f"{rev}:{directory.rstrip('/')}/"],
+            cwd=repo, stderr=subprocess.DEVNULL, timeout=30,
+        )
+
+    try:
+        if new_lock["type"] == "github":
+            owner, repo = new_lock["owner"], new_lock["repo"]
+            if not all(re.fullmatch(r"[A-Za-z0-9_.-]+", part) for part in (owner, repo)):
+                return False
+            with tempfile.TemporaryDirectory() as bare:
+                run(["git", "init", "--quiet", "--bare"], cwd=bare)
+                env = os.environ | {"GIT_TERMINAL_PROMPT": "0"}
+                git = ["git"]
+                if token := os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"):
+                    auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+                    env["GITHUB_AUTH_HEADER"] = f"Authorization: Basic {auth}"
+                    git.append("--config-env=http.https://github.com/.extraheader=GITHUB_AUTH_HEADER")
+                run(
+                    [*git, "fetch", "--quiet", "--filter=blob:none", "--no-tags", "--depth=1",
+                     f"https://github.com/{owner}/{repo}.git", *revisions],
+                    cwd=bare, env=env, stderr=subprocess.DEVNULL, timeout=90,
+                )
+                return tree(bare, revisions[0]) == tree(bare, revisions[1])
+        if new_lock["type"] not in ("git", "path"):
+            return False
+        url = urlparse(new_lock.get("url") or new_lock.get("path", ""))
+        if not url.path or url.scheme not in ("", "file", "git+file") or url.netloc:
+            return False
+        local = Path(flake_dir) / unquote(url.path)
+        return tree(local, revisions[0]) == tree(local, revisions[1])
+    except (KeyError, OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def needs_candidate(before, after, ignore_only_inputs, *, flake_dir="."):
+    """Compare the lock graph while ignoring snapshot metadata for unchanged inputs."""
     normalized = copy.deepcopy(after)
     before_root_inputs = before.get("nodes", {}).get(before.get("root"), {}).get("inputs", {})
     after_root_inputs = after.get("nodes", {}).get(after.get("root"), {}).get("inputs", {})
-    for name in ignore_only_inputs:
-        old_node = before_root_inputs.get(name)
-        new_node = after_root_inputs.get(name)
-        if not isinstance(old_node, str) or old_node != new_node:
+    ignored = {
+        key for name in ignore_only_inputs
+        if isinstance(key := before_root_inputs.get(name), str) and key == after_root_inputs.get(name)
+    }
+
+    def source(lock):
+        return {k: v for k, v in lock.items() if k not in {"rev", "narHash", "lastModified", "revCount"}}
+
+    for key, node in normalized.get("nodes", {}).items():
+        old_lock = before.get("nodes", {}).get(key, {}).get("locked")
+        new_lock = node.get("locked")
+        if not old_lock or not new_lock or old_lock == new_lock:
             continue
-        old_lock = before["nodes"].get(old_node, {}).get("locked", {})
-        new_lock = normalized["nodes"].get(new_node, {}).get("locked", {})
-        for field in ("rev", "narHash", "lastModified", "revCount"):
-            if field in old_lock:
-                new_lock[field] = old_lock[field]
-            else:
-                new_lock.pop(field, None)
+        if source(old_lock) != source(new_lock):
+            continue
+        directory = new_lock.get("dir") or node.get("original", {}).get("dir")
+        if key not in ignored and not (directory and _same_subtree(old_lock, new_lock, directory, flake_dir)):
+            continue
+        node["locked"] = old_lock
     return normalized != before
 
 
@@ -112,6 +167,36 @@ def _dirty_worktree_paths(project_dir):
     return changed, untracked, sorted(dict.fromkeys([*changed, *untracked]))
 
 
+@contextmanager
+def _lock_transaction(project_dir, policy):
+    _, _, dirty = _dirty_worktree_paths(project_dir)
+    if dirty:
+        raise RuntimeError(
+            f"Working tree must be clean before running --update-locks (dirty paths: {dirty})"
+        )
+    allowed = policy["allowedLockfiles"]
+    if not allowed:
+        raise RuntimeError(f"Update lane '{policy['name']}' defines no lockfiles")
+    tracked = run(["git", "--literal-pathspecs", "ls-files", "--", *allowed], cwd=project_dir).splitlines()
+    new = set(allowed) - set(tracked)
+    for path in new:
+        lock = project_dir / path
+        if not lock.resolve().is_relative_to(project_dir) or lock.exists() or lock.is_symlink():
+            raise RuntimeError(f"Cannot create lockfile: {path}")
+
+    try:
+        run_update_targets(project_dir, policy)
+        yield new
+    except BaseException:
+        if tracked:
+            run(["git", "checkout", "HEAD", "--", *tracked], cwd=project_dir)
+        if new:
+            run(["git", "--literal-pathspecs", "reset", "--quiet", "HEAD", "--", *sorted(new)], cwd=project_dir)
+            for path in new:
+                (project_dir / path).unlink(missing_ok=True)
+        raise
+
+
 def prepare(
     *,
     project_dir,
@@ -131,86 +216,71 @@ def prepare(
     )
     lane_name = policy["name"]
     scope_label = policy["scope"]
-
-    if update_locks:
-        _, _, pre_dirty = _dirty_worktree_paths(project_dir)
-        if pre_dirty:
-            raise RuntimeError(
-                f"Working tree must be clean before running --update-locks (dirty paths: {pre_dirty})"
-            )
-        run_update_targets(project_dir, policy)
-
     allowed = list(policy["allowedLockfiles"])
     ignore_only = list(policy.get("ignoreOnlyInputs") or [])
     commit_title = policy["commitTitle"]
     branch_prefix = policy["branchPrefix"]
 
-    changed, untracked, all_touched = _dirty_worktree_paths(project_dir)
-
-    if not all_touched:
-        write_github_outputs(changed="false", lane=lane_name, scope=scope_label)
-        print(f"Tracked inputs for lane '{lane_name}' are current.", flush=True)
-        return {"changed": False, "lane": lane_name, "scope": scope_label}
-
-    disallowed = [path for path in all_touched if path not in allowed]
-    if disallowed:
-        raise RuntimeError(
-            f"Modified paths outside lane '{lane_name}' allowedLockfiles ({allowed}): {disallowed}"
-        )
-
-    substantive = False
-    for rel_path in changed:
-        before_raw = run(["git", "show", f"HEAD:{rel_path}"], cwd=project_dir)
-        before = json.loads(before_raw)
-        after = json.loads((project_dir / rel_path).read_text(encoding="utf-8"))
-        if needs_candidate(before, after, ignore_only if rel_path == root_lockfile else []):
-            substantive = True
-    if untracked:
-        substantive = True
-
-    if not substantive:
-        if update_locks and changed:
-            subprocess.run(["git", "checkout", "HEAD", "--", *changed], cwd=project_dir, check=True)
-        write_github_outputs(changed="false", lane=lane_name, scope=scope_label)
-        print(
-            f"Only ignored snapshot revisions changed in lane '{lane_name}'; skipping candidate creation.",
-            flush=True,
-        )
-        return {"changed": False, "lane": lane_name, "scope": scope_label}
-
-    if update_locks:
-        try:
-            load_ci_metadata(project_dir, override_inputs=override_inputs)
-        except RuntimeError as error:
-            if changed:
-                subprocess.run(["git", "checkout", "HEAD", "--", *changed], cwd=project_dir, check=True)
-            for rel_path in untracked:
-                (project_dir / rel_path).unlink(missing_ok=True)
+    transaction = _lock_transaction(project_dir, policy) if update_locks else nullcontext(set())
+    with transaction as new:
+        changed, untracked, all_touched = _dirty_worktree_paths(project_dir)
+        disallowed = [path for path in all_touched if path not in allowed]
+        if disallowed:
             raise RuntimeError(
-                f"Updated lockfiles for lane '{lane_name}' cannot evaluate outputs.lib.ci.metadata "
-                "without bootstrap overrides; advance the CI infrastructure input lane first."
-            ) from error
+                f"Modified paths outside lane '{lane_name}' allowedLockfiles ({allowed}): {disallowed}"
+            )
 
-    state.mkdir(parents=True, exist_ok=True)
-    base = run(["git", "rev-parse", "HEAD"], cwd=project_dir)
-    subprocess.run(["git", "add", "--", *all_touched], cwd=project_dir, check=True)
-    subprocess.run(
-        [
-            "git",
-            "-c",
-            "user.name=github-actions[bot]",
-            "-c",
-            "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-            "-c",
-            "commit.gpgsign=false",
-            "commit",
-            "--no-gpg-sign",
-            "-m",
-            commit_title,
-        ],
-        cwd=project_dir,
-        check=True,
-    )
+        substantive = False
+        for rel_path in all_touched:
+            path = project_dir / rel_path
+            after = json.loads(path.read_text(encoding="utf-8"))
+            if rel_path in new or rel_path in untracked:
+                substantive = True
+                continue
+            before = json.loads(run(["git", "show", f"HEAD:{rel_path}"], cwd=project_dir))
+            if needs_candidate(
+                before, after, ignore_only if rel_path == root_lockfile else [], flake_dir=path.parent,
+            ):
+                substantive = True
+
+        if not substantive:
+            if update_locks and changed:
+                subprocess.run(["git", "checkout", "HEAD", "--", *changed], cwd=project_dir, check=True)
+            write_github_outputs(changed="false", lane=lane_name, scope=scope_label)
+            print(f"No substantive input changes in lane '{lane_name}'.", flush=True)
+            return {"changed": False, "lane": lane_name, "scope": scope_label}
+
+        if update_locks:
+            try:
+                load_ci_metadata(project_dir, override_inputs=override_inputs)
+            except RuntimeError as error:
+                if not bootstrap_override_inputs:
+                    raise
+                raise RuntimeError(
+                    f"Updated lockfiles for lane '{lane_name}' cannot evaluate outputs.lib.ci.metadata "
+                    "without bootstrap overrides; advance the CI infrastructure input lane first."
+                ) from error
+
+        state.mkdir(parents=True, exist_ok=True)
+        base = run(["git", "rev-parse", "HEAD"], cwd=project_dir)
+        subprocess.run(["git", "add", "--", *all_touched], cwd=project_dir, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-c",
+                "user.name=github-actions[bot]",
+                "-c",
+                "user.email=41898282+github-actions[bot]@users.noreply.github.com",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--no-gpg-sign",
+                "-m",
+                commit_title,
+            ],
+            cwd=project_dir,
+            check=True,
+        )
     head = run(["git", "rev-parse", "HEAD"], cwd=project_dir)
     run_id = os.environ.get("GITHUB_RUN_ID", "local")
     run_attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "1")
@@ -402,7 +472,44 @@ def _report_stale_target_branch(*, target_branch, lane_label, base, head, curren
     raise RuntimeError(message)
 
 
-def merge(*, project_dir, state):
+def _fast_forward(project_dir, repository, target, record, pr):
+    head, base = record["head"], record["base"]
+    try:
+        run(
+            ["gh", "api", "--method", "PATCH", f"repos/{repository}/git/refs/heads/{target}",
+             "-f", f"sha={head}", "-F", "force=false"],
+            cwd=project_dir,
+        )
+    except subprocess.CalledProcessError:
+        current = run(
+            ["gh", "api", f"repos/{repository}/git/ref/heads/{target}", "--jq", ".object.sha"],
+            cwd=project_dir,
+        )
+        if current == head:
+            return
+        run(["gh", "pr", "close", pr, "--repo", repository], cwd=project_dir)
+        if current != base:
+            _report_stale_target_branch(
+                target_branch=target, lane_label=record["lane"], base=base, head=head, current=current,
+            )
+        raise
+
+
+def _wait_for_merge(project_dir, repository, pr):
+    deadline = time.monotonic() + 60
+    while True:
+        status = run(
+            ["gh", "pr", "view", pr, "--repo", repository, "--json", "state", "--jq", ".state"],
+            cwd=project_dir,
+        )
+        if status == "MERGED":
+            return
+        if status == "CLOSED" or time.monotonic() >= deadline:
+            raise RuntimeError(f"GitHub has not confirmed {pr} as merged (state {status})")
+        time.sleep(2)
+
+
+def merge(*, project_dir, state, timings=None):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
     record = json.loads((state / "update.json").read_text(encoding="utf-8"))
@@ -433,123 +540,74 @@ def merge(*, project_dir, state):
             current=current,
         )
 
-    pr = run(
-        [
-            "gh",
-            "pr",
-            "list",
-            "--repo",
-            repository,
-            "--head",
-            branch,
-            "--state",
-            "all",
-            "--json",
-            "url",
-            "--jq",
-            ".[0].url // empty",
-        ],
-        cwd=project_dir,
+    if branch == target:
+        raise RuntimeError("Candidate branch must differ from the target branch")
+    warnings = {}
+    if timings is not None:
+        verification = latest_verification(read_records(timings, complete=True))
+        if (
+            verification.get("candidate") != head or verification.get("pass") != "candidate"
+            or not verification.get("complete") or verification.get("incomplete")
+        ):
+            raise RuntimeError(f"Missing complete upgrade verification for {head}")
+        warnings = verification["warnings"]
+
+    body = state / "pull-request.md"
+    server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
+    run_id = os.environ.get("GITHUB_RUN_ID", "0")
+    run_url = f"{server_url}/{repository}/actions/runs/{run_id}"
+    body.write_text(
+        f"Update locked inputs in {lockfiles} (lane `{lane_label}`).\n\n"
+        f"Validation passed at `{head}` from base `{base}`. [Validation run]({run_url}).\n"
+        + warning_section(warnings),
+        encoding="utf-8",
     )
+
+    pulls = json.loads(run(
+        ["gh", "pr", "list", "--repo", repository, "--base", target, "--head", branch,
+         "--state", "all", "--json", "url,state,headRefOid,mergeCommit,isCrossRepository"],
+        cwd=project_dir,
+    ))
+    pulls = [item for item in pulls if not item.get("isCrossRepository")]
+    merged = next((
+        item["url"] for item in pulls
+        if current == head and item["state"] == "MERGED"
+        and head in (item.get("headRefOid"), (item.get("mergeCommit") or {}).get("oid"))
+    ), None)
+    pr = merged or next((
+        item["url"] for item in pulls
+        if item["state"] == "OPEN" and (current == base or item["headRefOid"] == head)
+    ), None)
+
     if current == base:
         push_cmd = ["git"]
         if not is_local_git_remote(project_dir, "origin"):
-            push_cmd += [
-                "-c",
-                "credential.helper=",
-                "-c",
-                "credential.helper=!gh auth git-credential",
-            ]
-        push_cmd += ["push", "origin", f"{head}:refs/heads/{branch}"]
-        subprocess.run(push_cmd, cwd=project_dir, check=True)
+            push_cmd += ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+        subprocess.run([*push_cmd, "push", "origin", f"{head}:refs/heads/{branch}"], cwd=project_dir, check=True)
+    elif not pr:
+        raise RuntimeError(f"No pull request confirms the verified candidate {head}")
 
+    try:
         if not pr:
-            body = state / "pull-request.md"
-            server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-            run_id = os.environ.get("GITHUB_RUN_ID", "0")
-            run_url = f"{server_url}/{repository}/actions/runs/{run_id}"
-            body.write_text(
-                f"Update locked inputs in {lockfiles} (lane `{lane_label}`).\n\n"
-                f"Validation passed at `{head}` from base `{base}`. [Validation run]({run_url}).\n",
-                encoding="utf-8",
-            )
             pr = run(
-                [
-                    "gh",
-                    "pr",
-                    "create",
-                    "--repo",
-                    repository,
-                    "--base",
-                    target,
-                    "--head",
-                    branch,
-                    "--title",
-                    commit_title,
-                    "--body-file",
-                    str(body),
-                ],
+                ["gh", "pr", "create", "--repo", repository, "--base", target, "--head", branch,
+                 "--title", commit_title, "--body-file", str(body)],
                 cwd=project_dir,
             )
-        try:
-            run(
-                [
-                    "gh",
-                    "api",
-                    "--method",
-                    "PATCH",
-                    f"repos/{repository}/git/refs/heads/{target}",
-                    "-f",
-                    f"sha={head}",
-                    "-F",
-                    "force=false",
-                ],
-                cwd=project_dir,
+        elif not merged:
+            run(["gh", "pr", "edit", pr, "--repo", repository, "--body-file", str(body)], cwd=project_dir)
+        if current == base:
+            _fast_forward(project_dir, repository, target, record, pr)
+        if not merged:
+            _wait_for_merge(project_dir, repository, pr)
+    finally:
+        if current == base:
+            deleted = subprocess.run(
+                ["gh", "api", "--method", "DELETE", f"repos/{repository}/git/refs/heads/{branch}"],
+                cwd=project_dir, stdout=subprocess.DEVNULL, check=False,
             )
-        except subprocess.CalledProcessError:
-            current = run(
-                ["gh", "api", f"repos/{repository}/git/ref/heads/{target}", "--jq", ".object.sha"],
-                cwd=project_dir,
-            )
-            if current != head:
-                subprocess.run(
-                    ["gh", "pr", "close", pr, "--repo", repository, "--delete-branch"],
-                    cwd=project_dir,
-                    check=True,
-                )
-                if current != base:
-                    _report_stale_target_branch(
-                        target_branch=target,
-                        lane_label=lane_label,
-                        base=base,
-                        head=head,
-                        current=current,
-                    )
-                raise
-
-    if pr:
-        deadline = time.monotonic() + 60
-        while True:
-            status = run(
-                ["gh", "pr", "view", pr, "--repo", repository, "--json", "state", "--jq", ".state"],
-                cwd=project_dir,
-            )
-            if status == "MERGED":
-                break
-            if time.monotonic() >= deadline:
-                raise RuntimeError(
-                    f"Target branch '{target}' advanced to {head}, "
-                    f"but GitHub has not confirmed {pr} as merged; branch retained"
-                )
-            time.sleep(2)
-
-    subprocess.run(
-        ["gh", "api", "--method", "DELETE", f"repos/{repository}/git/refs/heads/{branch}"],
-        cwd=project_dir,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        check=False,
-    )
+            if deleted.returncode:
+                print(f"::warning::Could not confirm deletion of branch {branch}", flush=True)
     print(f"Merged {pr} into '{target}' at verified revision {head}.", flush=True)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary_path).open("a", encoding="utf-8") as summary:

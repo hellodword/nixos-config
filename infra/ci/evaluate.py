@@ -403,6 +403,17 @@ def scope_attribute(scope, upgrade):
     return f"lib.ci.{'upgradeScopes' if upgrade else 'scopes'}.{scope}"
 
 
+def job_target(item):
+    target = {
+        "name": item["attr"],
+        "drv": item["drvPath"],
+        "outputs": list(item["outputs"].values()),
+    }
+    if raw := item.get("extraValue", {}).get("rawCheck"):
+        target["rawCheck"] = raw
+    return target
+
+
 def check_candidate(project_dir, head, overrides):
     actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=project_dir, text=True).strip()
     if overrides or actual != head or subprocess.run(
@@ -465,7 +476,12 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
                     "2",
                     "--max-memory-size",
                     "5120",
-                    *(["--apply", "drv: { warnings = drv.upgradeWarnings or null; }"] if upgrade else []),
+                    "--apply",
+                    "drv: { warnings = drv.upgradeWarnings or null; }" if upgrade else """
+                      drv: if drv ? rawCheck then {
+                        rawCheck = { drv = drv.rawCheck.drvPath; outputs = [ drv.rawCheck.outPath ]; };
+                      } else {}
+                    """,
                     *nix_lock_and_override_flags(overrides, for_eval_jobs=True),
                     "--flake",
                     f"{flake_ref}#{scope_attr}.jobs",
@@ -489,12 +505,7 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
                 raise RuntimeError(
                     f"Scope '{selected_scope}' exportJobs references unknown job '{export_name}'"
                 )
-            evaluated_export = results[export_name]
-            export_targets.append({
-                "name": export_name,
-                "drv": evaluated_export["drvPath"],
-                "outputs": list(evaluated_export["outputs"].values()),
-            })
+            export_targets.append(job_target(results[export_name]))
 
         private_builds = []
         if cache_config is not None:
@@ -534,23 +545,13 @@ def evaluate_manifest(*, project_dir, state, scope=None, override_inputs=None, u
                         f"Group '{group_name}' references unknown job '{target_name}'"
                     )
                 evaluated = results[target_name]
-                entry_item = {
-                    "name": target_name,
-                    "drv": evaluated["drvPath"],
-                    "outputs": list(evaluated["outputs"].values()),
-                    "vm": bool(group_vm),
-                }
+                entry_item = {**job_target(evaluated), "vm": bool(group_vm)}
                 if prepares_name is not None:
                     if prepares_name not in results:
                         raise RuntimeError(
                             f"Job '{target_name}' in group '{group_name}' prepares unknown job '{prepares_name}'"
                         )
-                    prepared_eval = results[prepares_name]
-                    entry_item["prepares"] = {
-                        "name": prepares_name,
-                        "drv": prepared_eval["drvPath"],
-                        "outputs": list(prepared_eval["outputs"].values()),
-                    }
+                    entry_item["prepares"] = job_target(results[prepares_name])
                 entries.append(entry_item)
             resolved_groups.append({
                 "name": group_name,

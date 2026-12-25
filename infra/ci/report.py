@@ -467,6 +467,7 @@ def verify_results(state, pass_name="candidate", *, include_vms=True, skip_group
     details = {}
     if "upgrade" in manifest and not incomplete:
         details["warnings"] = upgrade_warnings(state, manifest, events, required_targets, include_vms)
+        details["candidate"] = manifest["upgrade"]["head"]
         details["complete"] = include_vms
     record(
         state,
@@ -552,6 +553,17 @@ def merge_timings(state, sources, *, filename="timings.jsonl"):
     return len(new_events)
 
 
+def latest_verification(events):
+    return next((e for e in reversed(events) if e["kind"] in {"verification", "build-start"}), {})
+
+
+def warning_section(warnings):
+    if not warnings:
+        return ""
+    items = [f"- `{job}` — {message}" for job, messages in sorted(warnings.items()) for message in messages]
+    return "\n### Upgrade warnings\n\n" + "\n".join(items) + "\n"
+
+
 def render(state):
     state = Path(state)
     events = read_records(state / "timings.jsonl")
@@ -583,7 +595,7 @@ def render(state):
             lines.append(f"First Nix error at {first['time']}.")
         lines += ["", f"<pre>{text}</pre>"]
 
-    verification = next((e for e in reversed(events) if e["kind"] in {"verification", "build-start"}), {})
+    verification = latest_verification(events)
     manifest = load_manifest(state)
     if verification.get("complete") and "upgrade" in manifest:
         warnings = verification["warnings"]
@@ -593,8 +605,8 @@ def render(state):
             "", f"Candidate `{upgrade['head']}` · `{upgrade['lane']}`",
             f"All {verification['expected']} required targets and {len(upgrade['prechecks'])} prechecks passed. Upgrade warnings: **{count}**.",
         ]
-        for job, messages in sorted(warnings.items()):
-            lines.extend(f"- `{job}` — {message}" for message in messages)
+        if warnings:
+            lines.append(warning_section(warnings))
     phases = [event for event in events if event["kind"] == "phase"]
     if phases:
         lines += [

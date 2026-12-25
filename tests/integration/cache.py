@@ -375,7 +375,7 @@ def authenticated_recovery(
     netrc.unlink()
 
 
-def check_upgrade_cache(work, entry, secret, public, private_output):
+def check_upgrade_cache(work, entry, strict, secret, public, private_output):
     """A VM verdict must survive both a runner handoff and a signed cache hit."""
     candidate = {"head": "a" * 40, "lane": "fixture", "scope": "default"}
     manifest = {
@@ -461,7 +461,7 @@ def check_upgrade_cache(work, entry, secret, public, private_output):
         assert {e["tier"] for e in events if e.get("dryRun") and e["paths"] == 1} == {"public", "private"}
         report.verify_results(coordinator)
         summary = render(coordinator)
-        assert "Fixture warning" in summary and "Registry unreachable" in summary
+        assert "### Upgrade warnings" in summary and "Fixture warning" in summary and "Registry unreachable" in summary
         missing = read_records(coordinator / "timings.jsonl")
         (coordinator / "timings.jsonl").write_text("".join(
             json.dumps(e) + "\n" for e in missing
@@ -491,6 +491,27 @@ def check_upgrade_cache(work, entry, secret, public, private_output):
             events = read_records(state / "timings.jsonl")
             assert report.current_vm_results(manifest, events, "candidate")[0]["source"] == source
             assert "Fixture warning" in render(state)
+
+        strict_state = work / "strict-warning"
+        strict_state.mkdir()
+        strict["rawCheck"] = entry
+        (strict_state / "manifest.json").write_text(json.dumps({
+            "groups": [{"name": "suite", "vm": "nixos", "entries": [strict]}],
+        }))
+        run(["nix-store", "--delete", output])
+        try:
+            build.plan_vms(state=strict_state)
+        except subprocess.CalledProcessError:
+            assert valid_paths([output]) == {output}
+        else:
+            raise AssertionError("Strict planning accepted a cached VM warning")
+        try:
+            build.build_group(state=strict_state, group_name="suite")
+        except RuntimeError:
+            log, = (strict_state / "logs/candidate/suite").glob("*.log")
+            assert "Fixture warning" in log.read_text()
+        else:
+            raise AssertionError("Strict VM execution accepted an upgrade warning")
 
 
 def check_finish_checkpoint(state):
@@ -975,10 +996,20 @@ def _run_suite(args):
           vmDisk = pkgs.runCommand "${prefix}-vm-disk" { requiredSystemFeatures = [ "kvm" ]; } "printf disk > $out";
           vmLauncher = pkgs.runCommandLocal "${prefix}-vm-launcher" {} "ln -s ${vmDisk} $out";
           vmVerdict = pkgs.runCommand "${prefix}-vm-verdict" { requiredSystemFeatures = [ "kvm" "nixos-test" ]; } "printf pass > $out";
-          upgradeVm = pkgs.runCommand "${prefix}-upgrade-vm" {} ''
+          strictVm = import ./tests/upgrade.nix {
+            inherit pkgs;
+            job = "upgradeVm";
+            warnings.fixture = "Fixture warning";
+          } (mode: pkgs.runCommand "${prefix}-upgrade-vm" {} ''
             mkdir -p "$out"
-            echo '{"version":1,"mode":"upgrade","job":"upgradeVm","required":"passed","warnings":["Fixture warning"]}' > "$out/upgrade-result.json"
-          '';
+            ${pkgs.python3}/bin/python3 - "$out" <<'PY'
+            import runpy, sys
+            checks = runpy.run_path("${mode.module}")["checks"]
+            checks.expect(False, "fixture")
+            checks.write(sys.argv[1])
+            PY
+          '');
+          upgradeVm = strictVm.upgrade;
           mediumRegular = mkItem "medium-regular" (builtins.concatStringsSep "" (builtins.genList (_: "m") 1024));
           tinyRegular = mkItem "tiny-regular" "t";
           innerPayload = builtins.toFile "${prefix}-inner-payload" "restricted inner payload";
@@ -993,7 +1024,7 @@ def _run_suite(args):
             exit 17
           '';
         in builtins.mapAttrs (_: value: { path = value.outPath; drv = value.drvPath; })
-          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly bootstrap referencedLocal vmDisk vmLauncher vmVerdict upgradeVm mediumRegular tinyRegular source restricted bundle driver root failure; }
+          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly bootstrap referencedLocal vmDisk vmLauncher vmVerdict upgradeVm strictVm mediumRegular tinyRegular source restricted bundle driver root failure; }
           // {
             buildInput.path = buildInput;
             innerPayload.path = innerPayload;
@@ -1152,7 +1183,8 @@ def _run_suite(args):
             )
             check_publisher_startup(work / "startup", secret, public, upstream_public)
             check_upgrade_cache(
-                work, entry("upgradeVm", vm=True), upstream_secret, upstream_public, fixture["publicLocal"]["path"],
+                work, entry("upgradeVm", vm=True), entry("strictVm", vm=True),
+                upstream_secret, upstream_public, fixture["publicLocal"]["path"],
             )
 
             # Key 3: secondary shared OCI cache key (simulating core repo GHCR cache)
@@ -1882,6 +1914,8 @@ def _run_suite(args):
                 prepares_project = work / "prepares-project"
                 prepares_project.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(common_defs_nix, prepares_project / "common-defs.nix")
+                for filename in ("upgrade.nix", "upgrade.py"):
+                    shutil.copyfile(ROOT / "tests" / filename, prepares_project / filename)
                 init_ci_flake(
                     prepares_project,
                     f"""
@@ -1900,11 +1934,24 @@ def _run_suite(args):
                           uncachedDriver = pkgs.runCommand "${{prefix}}-uncached-driver" {{}} ''
                             printf '%s' "driver-refs:${{publicLocal}}:${{sharedOci}}:${{child}}:${{deltaBundle}}:${{restricted}}" > $out
                           '';
-                          uncachedVm = (pkgs.runCommand "${{prefix}}-uncached-vm-suite" {{}} ''
+                          uncachedVm = import ./upgrade.nix {{
+                            inherit pkgs;
+                            job = "uncached-vm";
+                            warnings.fixture = "Fixture warning";
+                          }} (mode: pkgs.runCommand "${{prefix}}-uncached-vm-suite" {{
+                            requiredSystemFeatures = [ "kvm" "nixos-test" ];
+                            passthru.driver = uncachedDriver;
+                          }} ''
                             grep -q "driver-refs:" ${{uncachedDriver}}
                             test -s ${{deltaBundle}}
-                            printf 'uncached-vm-pass' > $out
-                          '') // {{ driver = uncachedDriver; }};
+                            mkdir -p "$out"
+                            printf 'uncached-vm-pass' > "$out/verdict"
+                            ${{pkgs.python3}}/bin/python3 - "$out" <<'PY'
+                            import runpy, sys
+                            checks = runpy.run_path("${{mode.module}}")["checks"]
+                            checks.write(sys.argv[1])
+                            PY
+                          '');
                           untrustedDriver = pkgs.runCommand "${{prefix}}-untrusted-driver" {{}} ''
                             printf 'untrusted-driver-ready' > $out
                           '';
@@ -2002,7 +2049,13 @@ def _run_suite(args):
                     if e["name"] == "uncached-vm"
                 )
                 uncached_vm_drv = uncached_vm_entry["drv"]
-                uncached_vm_path = uncached_vm_entry["outputs"][0]
+                raw_vm = uncached_vm_entry["rawCheck"]
+                assert uncached_driver_entry["prepares"]["rawCheck"] == raw_vm
+                assert raw_vm["drv"] == evaluate.eval_flake_json(
+                    prepares_project, "lib.ci.scopes.default.jobs.uncached-vm.upgrade.drvPath",
+                )
+                uncached_vm_path = raw_vm["outputs"][0]
+                gate_output, = uncached_vm_entry["outputs"]
                 untrusted_driver_entry = next(
                     e
                     for g in prepares_manifest["groups"]
@@ -2196,6 +2249,7 @@ def _run_suite(args):
                     # Simulate fresh Stage 2 runner /nix/store with ZERO Stage 1 .drv files or local outputs!
                     stage2_evict_list = [
                         uncached_vm_drv,
+                        raw_vm["drv"],
                         uncached_driver_drv,
                         untrusted_vm_drv,
                         untrusted_driver_drv,
@@ -2283,6 +2337,8 @@ def _run_suite(args):
                         no_ssl=True,
                     )
                     assert uncached_vm_path in stage2_cfg["inventory"]["outputs"]
+                    assert Path(raw_vm["drv"]).name in stage2_cfg["inventory"]["derivations"]
+                    assert gate_output not in stage2_cfg["inventory"]["outputs"]
                     assert set(stage2_cfg["inventory"]["private"]["outputs"]) == {
                         delta_bundle_path, fixture["restricted"]["path"],
                     }
@@ -2312,8 +2368,24 @@ def _run_suite(args):
 
                     assert cache.closure_signed(delta_bundle_path)
                     assert not (stage2_state / "private-published-paths.json").exists()
-                    assert Path(uncached_vm_path).read_text() == "uncached-vm-pass"
+                    assert (Path(gate_output) / "verdict").read_text() == "uncached-vm-pass"
                     verify(target_uri, [uncached_vm_path], public)
+                    evict_synthetic_store_paths([gate_output, uncached_vm_path])
+                    assert not valid_paths([gate_output, uncached_vm_path])
+                    reuse_state = work / "strict-reuse"
+                    reuse_state.mkdir()
+                    (reuse_state / "manifest.json").write_text(json.dumps({
+                        "groups": [g for g in stage1_manifest["groups"] if g["name"] == "vm-uncached"],
+                    }))
+                    with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
+                        assert not build.resolve_prepared_entries([uncached_driver_entry])[0]
+                        assert build.plan_vms(state=reuse_state)["cachedGroups"] == ["vm-uncached"]
+                        evict_synthetic_store_paths([gate_output, uncached_vm_path])
+                        build.build_group(state=reuse_state, group_name="vm-uncached")
+                    reused = [e for e in read_records(reuse_state / "timings.jsonl") if e["kind"] == "target"]
+                    assert [e["source"] for e in reused] == ["cache restored", "cache restored"]
+                    report.verify_results(reuse_state)
+                    assert (Path(gate_output) / "verdict").read_text() == "uncached-vm-pass"
                     assert_absent_from_cache(
                         target_uri,
                         [delta_bundle_path, fixture["restricted"]["path"], export_oci_path],
@@ -2717,6 +2789,7 @@ def _run_suite(args):
                 "same-name Ed25519 key rotation and signed bootstrap archive recovery",
                 "private closure publication, per-tier dry runs and scoped restoration",
                 "fragment name validation, publisher startup, VM planning and retry timings",
+                "shared signed VM results and strict warning gates during planning and execution",
                 "restricted bundle exclusion and runtime reference truncation",
                 "incremental selective publication after substitution",
                 "clean store multi-cache restore and zero duplicate upload on rerun",

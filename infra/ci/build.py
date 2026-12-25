@@ -78,6 +78,11 @@ def probe_available_outputs(target_outputs):
     return already_valid | fetchable, time.monotonic() - check_start
 
 
+def execution(entry):
+    """Strict checks expose the substitutable test behind their local policy gate."""
+    return entry.get("rawCheck", entry)
+
+
 def resolve_prepared_entries(entries):
     """Partition entries into active build entries and bypassed entries whose prepared targets are cached."""
     prepared_candidates = [entry for entry in entries if entry.get("prepares")]
@@ -85,13 +90,13 @@ def resolve_prepared_entries(entries):
         return list(entries), {}, 0.0
 
     target_outputs = [
-        path for entry in prepared_candidates for path in entry["prepares"]["outputs"]
+        path for entry in prepared_candidates for path in execution(entry["prepares"])["outputs"]
     ]
     available, elapsed = probe_available_outputs(target_outputs)
     cached_drvs = {
         entry["prepares"]["drv"]
         for entry in prepared_candidates
-        if set(entry["prepares"]["outputs"]) <= available
+        if set(execution(entry["prepares"])["outputs"]) <= available
     }
 
     active = []
@@ -153,7 +158,7 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
         out
         for group in vm_groups
         for entry in group.get("entries", [])
-        for out in (entry.get("outputs") or [])
+        for out in (execution(entry).get("outputs") or [])
     ]
     available, dry_elapsed = probe_available_outputs(all_vm_outputs)
     already_valid = valid_paths(all_vm_outputs)
@@ -169,11 +174,11 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
         group_outputs = [
             out
             for entry in entries
-            for out in (entry.get("outputs") or [])
+            for out in (execution(entry).get("outputs") or [])
         ]
         can_substitute = (
             bool(entries)
-            and all(bool(entry.get("outputs")) for entry in entries)
+            and all(bool(execution(entry).get("outputs")) for entry in entries)
             and set(group_outputs) <= available
         )
         restore_seconds = dry_elapsed
@@ -212,8 +217,16 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
                 record(state, {**context, "kind": "evidence-error", "error": str(error)})
                 if upgrade:
                     raise
+            gates = [entry["drv"] + "^*" for entry in entries if entry.get("rawCheck")]
+            if gates:
+                # Only local policy checks can run here, after every VM output is realized.
+                subprocess.run(
+                    ["nix", "build", "--no-link", "--print-build-logs", "--builders", "",
+                     "--option", "system-features", "", *gates],
+                    check=True,
+                )
             for entry in entries:
-                local = upgrade and not set(entry["outputs"]).intersection(pending_group_outputs)
+                local = set(execution(entry)["outputs"]).isdisjoint(pending_group_outputs)
                 record_target(
                     state,
                     {
@@ -315,7 +328,7 @@ def collect_vm_evidence(entries, state, context):
         if not entry.get("vm"):
             continue
         destination = state / "vm" / context["pass"] / entry["name"] / context["attempt"]
-        for output in entry["outputs"]:
+        for output in execution(entry)["outputs"]:
             source = Path(output)
             if source.is_dir():
                 shutil.copytree(source, destination / source.name, symlinks=True, dirs_exist_ok=True)
@@ -383,7 +396,7 @@ def run_build(
     record(state, {**context, "kind": "build-start", "started": started, "log": str(log_path)})
 
     active_entries, bypassed_entries, _ = resolve_prepared_entries(entries)
-    paths = [path for entry in active_entries for path in entry["outputs"]]
+    paths = [path for entry in active_entries for path in execution(entry)["outputs"]]
     present_before = valid_paths(paths)
     active, activities, build_groups = {}, [], set()
     command = ["nix", "build", "--no-link", "--print-build-logs", "--keep-going"]
@@ -510,7 +523,7 @@ def run_build(
                             print(f"VM evidence collection failed: {error}", flush=True)
 
     end = time.monotonic()
-    realized = valid_paths(paths)
+    realized = valid_paths([path for entry in active_entries for path in entry["outputs"]])
     batch = {
         **context,
         "kind": "build",
@@ -558,9 +571,10 @@ def run_build(
             record_target(state, result, upgrade, previous)
             continue
 
-        outputs_set = set(entry["outputs"])
-        all_realized = outputs_set <= realized
-        built = [a for a in activities if a["type"] == BUILD and a["path"] == entry["drv"]]
+        raw = execution(entry)
+        outputs_set = set(raw["outputs"])
+        all_realized = set(entry["outputs"]) <= realized
+        built = [a for a in activities if a["type"] == BUILD and a["path"] == raw["drv"]]
         restored = [a for a in activities if a["type"] == SUBSTITUTE and a["path"] in outputs_set]
 
         if all_realized:
@@ -575,7 +589,7 @@ def run_build(
             else:
                 source = "failed"
         else:
-            if built or restored or not any_dependency_built:
+            if built or restored or not any_dependency_built or outputs_set <= present_before:
                 source = "failed"
             else:
                 # Prerequisite dependency failed before this derivation started building.
