@@ -1,5 +1,6 @@
 """Backup selection, cost accounting and public recovery status."""
 from datetime import datetime, timezone
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -64,6 +65,26 @@ class SelectionTest(unittest.TestCase):
 
 
 class HealthTest(unittest.TestCase):
+    def test_invalid_schedules_do_not_hide_other_repositories(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            window = {"start": "09:00", "end": "11:00", "maintenance": True}
+            targets = {}
+            for name, zone, start in (("zone", "Invalid/Zone", "09:00"),
+                                      ("time", "UTC", "27:00"), ("ready", "UTC", "09:00")):
+                directory = root / ("site-backup-" + name)
+                directory.mkdir()
+                policy = directory / "policy.json"
+                backup.atomic_json(policy, {"schedule": {"timeZone": zone, "windows": [window | {"start": start}]}})
+                backup.atomic_json(directory / "backup-success.json", {"time": 100})
+                targets[name] = {"policyFile": str(policy)}
+            report = health.status(root, targets, 101)
+            self.assertEqual((report["fresh"], report["total"]), (1, 3))
+            for name in ("zone", "time"):
+                self.assertEqual(report["repositories"][name]["backup"]["state"], "failed")
+                self.assertIn("scheduleError", report["repositories"][name])
+            self.assertEqual(report["repositories"]["ready"]["backup"]["state"], "fresh")
+
     def test_target_health_preserves_history_across_policy_changes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -112,6 +133,168 @@ class HealthTest(unittest.TestCase):
             self.assertEqual(published["notifications"]["check"], delivered)
             (directory / "backup-success.json").write_text("interrupted write")
             self.assertEqual(report()["repositories"]["primary"]["backup"]["state"], "unknown")
+
+
+class CoordinatorTest(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.state = self.root / "site-backup-primary"
+        self.state.mkdir()
+        self.policy = self.root / "policy.json"
+        self.runtime = self.root / "run.json"
+        self.now = int(datetime(2020, 3, 16, 10, tzinfo=timezone.utc).timestamp())
+        backup.atomic_json(self.policy, {
+            "host": "fixture", "automatic": {"heavySpacingSeconds": 86400},
+            "schedule": {"timeZone": "UTC", "windows": [
+                {"start": "09:00", "end": "11:00", "maintenance": True}]},
+        })
+        backup.atomic_json(self.state / "backup-success.json", {"time": self.now - 60})
+
+    def report(self):
+        targets = {"primary": {"policyFile": str(self.policy)}}
+        return health.status(self.root, targets, self.now)["repositories"]["primary"]
+
+    def start(self, operation="backup", **fields):
+        record = backup.new_attempt(operation) | {"started": self.now, "result": "running"} | fields
+        backup.record_start(self.state, record)
+        return record
+
+    def test_failure_remains_visible_through_interrupted_retries(self):
+        failed = self.start() | {"result": "failure", "finished": self.now}
+        backup.record_result(self.state, failed)
+        retry = self.start()
+        self.assertEqual(self.report()["backup"]["state"], "failed")
+        backup.atomic_json(self.runtime, retry)
+        with patch.dict(os.environ, SERVICE_RESULT="timeout"):
+            notify.finalize(self.state, self.runtime)
+        self.assertEqual(self.report()["backup"]["state"], "failed")
+        self.start(bootId="earlier-boot")
+        after_boot = self.report()
+        self.assertEqual(after_boot["current"]["result"], "interrupted")
+        self.assertEqual(after_boot["attempts"]["backup"]["result"], "interrupted")
+        self.assertEqual(after_boot["backup"]["state"], "failed")
+        self.assertEqual(after_boot["automatic"]["backup"]["nextEligibleAt"], self.now)
+        success = self.start() | {"result": "success", "finished": self.now}
+        backup.atomic_json(self.state / "backup-success.json", {"time": self.now})
+        backup.record_result(self.state, success)
+        self.assertEqual(self.report()["backup"]["state"], "fresh")
+
+    def test_delayed_finalizer_cannot_replace_a_newer_attempt_in_the_same_second(self):
+        old = self.start()
+        backup.atomic_json(self.runtime, old)
+        active = self.start()
+        notify.finalize(self.state, self.runtime)
+        self.assertEqual(backup.attempt(self.state, "backup"), active)
+        self.assertFalse((self.state / "backup-pending.json").exists())
+        success = active | {"result": "success", "finished": self.now}
+        backup.record_result(self.state, success)
+        backup.atomic_json(self.state / "current.json", success)
+        backup.atomic_json(self.runtime, old)
+        notify.finalize(self.state, self.runtime)
+        report = self.report()
+        self.assertEqual(report["current"], success)
+        self.assertEqual(report["results"]["backup"], success)
+        self.assertEqual(report["notifications"]["backup"]["id"], active["id"])
+        self.assertEqual(report["backup"]["state"], "fresh")
+
+    def test_new_attempt_between_finalizer_read_and_current_write(self):
+        old = self.start()
+        backup.atomic_json(self.runtime, old)
+        active = backup.new_attempt("backup") | {"result": "running"}
+
+        def publish(path, record):
+            if path == self.state / "current.json":
+                backup.record_start(self.state, active)
+            backup.atomic_json(path, record)
+
+        with patch.object(notify, "atomic_json", side_effect=publish):
+            notify.finalize(self.state, self.runtime)
+        self.assertEqual(self.report()["current"], active)
+        self.assertEqual(backup.attempt(self.state, "backup"), active)
+
+    def test_failed_backup_supersedes_same_window_success_for_pruning(self):
+        backup.atomic_json(self.state / "backup-success.json",
+                           {"time": self.now - 60, "window": "2020-03-16:09:00:11:00"})
+        failed = self.start() | {"result": "failure", "resticExitCode": 3, "finished": self.now}
+        backup.record_result(self.state, failed)
+        args = SimpleNamespace(operation="automatic", policy=self.policy, state=self.state, run_state=None)
+        with patch.object(backup.time, "time", return_value=self.now), \
+                patch.object(backup, "on_ac_power", return_value=True), \
+                patch.object(backup, "run_operation") as run:
+            self.assertEqual(backup.execute(args), "retry interval")
+            run.assert_not_called()
+
+    def test_spacing_ignores_previous_boot_and_skipped_work(self):
+        self.start("check", bootId="earlier-boot")
+        maintenance = self.start("maintenance")
+        backup.record_result(self.state, maintenance | {"result": "skipped", "finished": self.now})
+        decisions = self.report()["automatic"]
+        self.assertEqual(decisions["check"]["nextEligibleAt"], self.now)
+        self.assertEqual(decisions["restore-test"]["nextEligibleAt"], self.now)
+        self.start("check")
+        self.assertEqual(self.report()["automatic"]["restore-test"]["nextEligibleAt"], self.now + 86400)
+
+    def overlapping_windows(self):
+        policy = backup.read_record(self.policy)
+        policy["retention"] = ["--keep-last", "1"]
+        policy["automatic"]["backupAttemptsPerWindow"] = 1
+        policy["schedule"]["windows"].insert(0, {"start": "08:00", "end": "12:00", "maintenance": False})
+        backup.atomic_json(self.policy, policy)
+
+    def test_resuming_an_overlapping_window_preserves_its_attempt_limit(self):
+        self.overlapping_windows()
+        for window in ("08:00:12:00", "09:00:11:00"):
+            record = self.start(host="fixture", window="2020-03-16:" + window)
+            backup.record_result(self.state, record | {"result": "failure", "finished": self.now})
+        self.now += 65 * 60
+        decision = self.report()["automatic"]["backup"]
+        self.assertEqual(decision["reason"], "backup attempt limit for this window")
+
+    def test_overlapping_targets_have_independent_heavy_work(self):
+        self.overlapping_windows()
+        other = self.root / "site-backup-other"
+        other.mkdir()
+        for directory in (self.state, other):
+            backup.atomic_json(directory / "backup-success.json",
+                               {"time": self.now - 60, "window": "2020-03-16:09:00:11:00"})
+        self.start("check")
+        for operation in ("check", "restore-test"):
+            backup.record_result(other, backup.new_attempt(operation) | {
+                "started": self.now - 2 * 86400, "finished": self.now - 2 * 86400, "result": "success",
+            })
+        args = SimpleNamespace(operation="automatic", policy=self.policy, state=self.state,
+                               restic="restic", run_state=None)
+        with patch.object(backup.time, "time", return_value=self.now), \
+                patch.object(backup, "on_ac_power", return_value=True), \
+                patch.object(backup, "restic") as restic:
+            backup.execute(args)
+            restic.assert_not_called()
+            args.state = other
+            backup.execute(args)
+        self.assertEqual([call.args[1][0] for call in restic.call_args_list], ["forget", "check"])
+        self.assertIn("--prune", restic.call_args_list[0].args[1])
+        self.assertEqual(backup.attempt(other, "maintenance")["result"], "success")
+
+    def test_busy_repository_skips_but_coordinator_setup_failure_is_unhealthy(self):
+        command = [sys.executable, backup.__file__, "automatic", "--source", str(self.root),
+                   "--state", str(self.state), "--policy", str(self.policy), "--run-state", str(self.runtime)]
+        lock = self.state / "lock"
+        with lock.open("a") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            subprocess.run(command, check=True, capture_output=True, timeout=10)
+        skipped = backup.read_record(self.runtime)
+        self.assertEqual((skipped["result"], skipped["bootId"]), ("skipped", backup.boot_id()))
+        self.assertEqual(self.report()["backup"]["state"], "fresh")
+        lock.unlink()
+        lock.symlink_to(self.root)
+        result = subprocess.run(command, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 1)
+        report = self.report()
+        self.assertEqual(report["results"]["backup"]["phase"], "setup")
+        self.assertEqual(report["backup"]["state"], "failed")
+        self.assertTrue(report["notifications"]["backup"]["pending"])
 
 
 class DeliveryTest(unittest.TestCase):
@@ -224,52 +407,92 @@ class RunnerReliabilityTest(unittest.TestCase):
                 self.assertEqual(failed["result"], "failure")
                 self.assertEqual(failed["resticExitCode"], expected_code)
 
-    def test_recover_locks_unlocks_stale_boot_and_recycled_pid_while_preserving_live_restic(self):
+    def test_vanished_required_content_blocks_backup_and_prune(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            state = root / "state"
+            state.mkdir()
+            keys = source / "keys"
+            keys.mkdir(parents=True)
+            (keys / "config").write_text("excluded")
+            (source / "canary").write_text("recoverable")
+            policy = {"host": "fixture", "roots": [
+                {"path": "keys", "required": True, "includePaths": ["*.key"]},
+                {"path": "canary", "required": True},
+            ], "retention": ["--keep-last", "1"]}
+            args = SimpleNamespace(source=source, state=state, restic="restic", run_state=None)
+            previous = {"snapshot": "good", "time": 1}
+            backup.atomic_json(state / "backup-success.json", previous)
+
+            def vanish(_binary, arguments, *_args, **_kwargs):
+                self.assertEqual(arguments[0], "backup")
+                (keys / "host.key").unlink()
+                raise backup.ResticError(3, "partial backup", {"snapshot_id": "partial"},
+                                         ["open keys/host.key: no such file or directory"])
+
+            for operation in ("backup", "maintenance"):
+                (keys / "host.key").write_text("important")
+                with self.subTest(operation=operation), patch.object(backup, "restic", side_effect=vanish) as command:
+                    with self.assertRaises(backup.ResticError):
+                        backup.run_operation(args, policy, {}, operation)
+                    command.assert_called_once()
+                    self.assertEqual(backup.read_record(state / "backup-success.json"), previous)
+                    result = backup.read_record(state / f"{operation}-result.json")
+                    self.assertEqual((result["result"], result["resticExitCode"]), ("failure", 3))
+
+    def test_recovery_requires_a_stable_set_of_dead_local_owners_under_flock(self):
         with tempfile.TemporaryDirectory() as temporary:
             state = Path(temporary)
-            lock_id = "a" * 64
             host = backup.socket.gethostname()
             live_pid = os.getpid()
             btime = 2_000_000_000
             pre_boot_iso = datetime.fromtimestamp(btime - 120, tz=timezone.utc).isoformat().replace("+00:00", ".123456789Z")
             post_boot_iso = datetime.fromtimestamp(btime + 120, tz=timezone.utc).isoformat().replace("+00:00", ".123456789Z")
+            local = {"hostname": host, "pid": live_pid, "time": post_boot_iso}
+            old = local | {"time": pre_boot_iso}
+            locks = {"a" * 64: old, "b" * 64: local}
+            inspected = set()
             unlocked = []
 
-            def make_inspector(lock_payload):
-                def fake_command(_binary, arguments, _state, **_kwargs):
-                    if arguments[-2:] == ["list", "locks"]:
-                        return (lock_id + "\n").encode()
-                    if arguments[-3:] == ["cat", "lock", lock_id]:
-                        return json.dumps(lock_payload).encode()
-                    if arguments == ["unlock"]:
-                        unlocked.append(True)
-                        return None
-                    raise AssertionError(arguments)
-                return fake_command
+            def fake_command(_binary, arguments, _state, **_kwargs):
+                with (state / "lock").open("a") as other, self.assertRaises(BlockingIOError):
+                    fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if arguments[-2:] == ["list", "locks"]:
+                    return "\n".join(locks).encode()
+                if arguments[-3:-1] == ["cat", "lock"]:
+                    inspected.add(arguments[-1])
+                    return json.dumps(locks[arguments[-1]]).encode()
+                self.assertEqual(arguments, ["unlock", "--remove-all"])
+                self.assertEqual(inspected, set(locks))
+                unlocked.append(True)
 
-            # Lock created before current boot unlocks even if PID currently exists.
-            with patch.object(backup, "boot_time", return_value=btime), \
-                    patch.object(backup, "process_comm", return_value="restic"), \
-                    patch.object(backup, "restic_command", side_effect=make_inspector(
-                        {"hostname": host, "pid": live_pid, "time": pre_boot_iso})):
-                backup.recover_locks("restic", state)
-            self.assertEqual(len(unlocked), 1)
-
-            # Lock created after boot whose PID now belongs to a non-restic process unlocks.
-            with patch.object(backup, "boot_time", return_value=btime), \
-                    patch.object(backup, "process_comm", return_value="python3"), \
-                    patch.object(backup, "restic_command", side_effect=make_inspector(
-                        {"hostname": host, "pid": live_pid, "time": post_boot_iso})):
-                backup.recover_locks("restic", state)
-            self.assertEqual(len(unlocked), 2)
-
-            # Live local restic lock after boot is preserved.
-            with patch.object(backup, "boot_time", return_value=btime), \
-                    patch.object(backup, "process_comm", return_value="restic"), \
-                    patch.object(backup, "restic_command", side_effect=make_inspector(
-                        {"hostname": host, "pid": live_pid, "time": post_boot_iso})), \
-                    self.assertRaisesRegex(RuntimeError, "live process"):
-                backup.recover_locks("restic", state)
+            with (state / "lock").open("a") as coordinator, \
+                    patch.object(backup, "boot_time", return_value=btime), \
+                    patch.object(backup, "process_comm", return_value="restic") as comm, \
+                    patch.object(backup, "restic_command", side_effect=fake_command):
+                with (state / "lock").open("a") as holder, self.assertRaises(BlockingIOError):
+                    fcntl.flock(holder, fcntl.LOCK_EX)
+                    backup.recover_locks("restic", state, coordinator)
+                for owner in (local, old | {"hostname": "foreign"}, old | {"pid": 0}, {}):
+                    locks["b" * 64] = owner
+                    with self.subTest(owner=owner), self.assertRaises(RuntimeError):
+                        backup.recover_locks("restic", state, coordinator)
+                locks.clear()
+                backup.recover_locks("restic", state, coordinator)
+                self.assertFalse(unlocked)
+                locks["a" * 64] = old
+                with patch.object(backup, "restic_command", side_effect=[
+                    b"a" * 64, json.dumps(old).encode(), b"a" * 64 + b"\n" + b"b" * 64,
+                ]), self.assertRaisesRegex(RuntimeError, "changed"):
+                    backup.recover_locks("restic", state, coordinator)
+                inspected.clear()
+                backup.recover_locks("restic", state, coordinator)
+                comm.return_value = "python3"
+                locks["b" * 64] = local
+                inspected.clear()
+                backup.recover_locks("restic", state, coordinator)
+                self.assertEqual(len(unlocked), 2)
 
 
 class NotificationConfigTest(unittest.TestCase):

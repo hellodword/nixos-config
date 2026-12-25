@@ -7,6 +7,7 @@ Symlinks are saved as links, never traversed. Selection fails on unreadable
 paths, required missing roots and mount boundaries.
 """
 import argparse
+from contextlib import ExitStack
 from datetime import datetime
 import fcntl
 import fnmatch
@@ -26,8 +27,11 @@ import time
 import uuid
 
 
-from state import OPERATIONS, atomic_json, read_record, success_path, attempt, record_result, safe_error
-from schedule import automatic_decision, window_at, recent
+from state import (
+    OPERATIONS, atomic_json, attempt, boot_id, read_record, record_result,
+    record_start, safe_error, success_path,
+)
+from schedule import automatic_decision, recent, window_at, window_complete
 STOP_AT = None
 
 
@@ -243,21 +247,30 @@ def lock_created_before_boot(lock, btime):
     return created < btime
 
 
-def recover_locks(binary, state):
+def recover_locks(binary, state, coordinator):
     """Only an explicitly single-host repository may remove proven dead local locks."""
+    if not os.path.samefile(coordinator.fileno(), state / "lock"):
+        raise RuntimeError("invalid repository coordinator lock")
+    fcntl.flock(coordinator, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
     def inspect(arguments):
         return restic_command(binary, ["--no-lock", "--quiet", *arguments], state,
                               capture=True, log_name="lock-recovery.log")
 
-    ids = inspect(["list", "locks"]).decode().splitlines()
+    def lock_ids():
+        return set(inspect(["list", "locks"]).decode().splitlines())
+
+    ids = lock_ids()
+    if not ids:
+        return
     if any(not re.fullmatch(r"[0-9a-f]{64}", identity) for identity in ids):
         raise RuntimeError("cannot inspect repository locks")
     hostname = socket.gethostname()
     btime = boot_time()
     for identity in ids:
         lock = json.loads(inspect(["cat", "lock", identity]))
-        pid = lock.get("pid")
-        if lock.get("hostname") != hostname or type(pid) is not int or pid <= 0:
+        pid = lock.get("pid") if isinstance(lock, dict) else None
+        if type(pid) is not int or not 0 < pid < 2**31 or lock.get("hostname") != hostname:
             raise RuntimeError("repository lock owner cannot be verified locally")
         try:
             os.kill(pid, 0)
@@ -271,19 +284,20 @@ def recover_locks(binary, state):
         if comm is None or (comm and comm not in ("restic", ".restic-wrapped")):
             continue
         raise RuntimeError("repository lock may belong to a live process")
-    # Never --remove-all. The local flock remains held through inspection,
-    # ordinary Restic stale-lock removal and the single retry.
-    restic_command(binary, ["unlock"], state, log_name="lock-recovery.log")
+    if lock_ids() != ids:
+        raise RuntimeError("repository locks changed during inspection")
+    # Restic's stale-lock probe sends SIGHUP to potentially recycled PIDs.
+    restic_command(binary, ["unlock", "--remove-all"], state, log_name="lock-recovery.log")
 
 
-def restic(binary, arguments, state, *, cwd=None, recover_stale_locks=False):
+def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
     try:
         return restic_command(binary, arguments, state, cwd=cwd)
     except ResticError as error:
-        if error.code != 11 or not recover_stale_locks:
+        if error.code != 11 or recovery_lock is None:
             raise
         try:
-            recover_locks(binary, state)
+            recover_locks(binary, state, recovery_lock)
         except Interrupted:
             raise
         except (OSError, ValueError, RuntimeError) as recovery:
@@ -295,9 +309,10 @@ def transient_vanished_only(source, policy, paths, errors):
     if not errors or any("no such file or directory" not in message.lower() for message in errors):
         return False
     source = source.resolve(strict=True)
-    for rule in policy["roots"]:
-        if rule.get("required", False) and not source.joinpath(*relative(rule["path"]).parts).exists():
-            return False
+    try:
+        select(source, policy)
+    except (OSError, ValueError):
+        return False
     for rel in paths:
         candidate = source.joinpath(*PurePosixPath(rel).parts)
         try:
@@ -317,7 +332,7 @@ def transient_vanished_only(source, policy, paths, errors):
     return True
 
 
-def backup(args, policy, metadata, common):
+def backup(args, policy, metadata, common, command):
     plan = select(args.source, policy)
     partial_warning = False
     with tempfile.NamedTemporaryFile(dir=args.state) as files:
@@ -327,12 +342,9 @@ def backup(args, policy, metadata, common):
         # Stable host/tag grouping lets Restic select an existing parent
         # when the exact file list changes.
         try:
-            summary = restic(
-                args.restic,
+            summary = command(
                 ["backup", "--json", "--host", policy["host"], *common, "--group-by", "host,tags", "--files-from-raw", files.name],
-                args.state,
                 cwd=args.source,
-                recover_stale_locks=policy.get("recoverStaleLocks", False),
             )
         except ResticError as error:
             if (
@@ -374,11 +386,14 @@ def on_ac_power():
     return subprocess.run(["systemd-ac-power"], timeout=5, check=False).returncode == 0
 
 
-def run_operation(args, policy, metadata, operation, *, reuse_backup=False):
+def new_attempt(operation):
+    return {"id": uuid.uuid4().hex, "operation": operation, "bootId": boot_id(),
+            "started": int(time.time()), "startedMonotonicNs": time.monotonic_ns()}
+
+
+def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coordinator=None):
     check_interrupted()
-    record = metadata | {"id": uuid.uuid4().hex, "operation": operation,
-              "bootId": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
-              "result": "running", "started": int(time.time()), "phase": operation}
+    record = metadata | new_attempt(operation) | {"result": "running", "phase": operation}
 
     def phase(name):
         check_interrupted()
@@ -387,26 +402,21 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False):
         if args.run_state:
             atomic_json(args.run_state, record)
 
-    phase(operation)
-    if operation == "backup" and "window" in metadata:
-        counted = read_record(args.state / "backup-window.json")
-        count = counted.get("count", 0) if counted.get("window") == metadata["window"] else 0
-        atomic_json(args.state / "backup-window.json", metadata | {"count": count + 1})
-    if operation in OPERATIONS:
-        atomic_json(args.state / f"{operation}-attempt.json", record)
+    def command(arguments, *, cwd=None):
+        return restic(args.restic, arguments, args.state, cwd=cwd,
+                      recovery_lock=coordinator if policy.get("recoverStaleLocks") else None)
 
-    def command(arguments):
-        return restic(args.restic, arguments, args.state,
-                      recover_stale_locks=policy.get("recoverStaleLocks", False))
-
-    common = ["--tag", "site:" + policy["host"]]
-    check_flags = ["--with-cache"] if policy.get("checkWithCache", False) else []
     try:
-        if operation == "backup":
+        record_start(args.state, record)
+        if args.run_state:
+            atomic_json(args.run_state, record)
+        common = ["--tag", "site:" + policy["host"]]
+        check_flags = ["--with-cache"] if policy.get("checkWithCache", False) else []
+        if operation == "backup" or (operation == "maintenance" and not reuse_backup):
             phase("selection-and-backup")
-            if backup(args, policy, metadata, common):
+            if backup(args, policy, metadata, common, command):
                 record["partialReadWarning"] = True
-        elif operation == "check":
+        if operation == "check":
             parts = policy.get("checkPartitions", 12)
             old = read_record(success_path(args.state, operation))
             part = old.get("nextPartition", 1) if old.get("partitions") == parts else 1
@@ -426,10 +436,6 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False):
             atomic_json(success_path(args.state, operation), metadata | {"time": int(time.time())})
         elif operation in ("retention-plan", "maintenance"):
             if operation == "maintenance":
-                if not reuse_backup:
-                    phase("selection-and-backup")
-                    if backup(args, policy, metadata, common):
-                        record["partialReadWarning"] = True
                 if reuse_backup:
                     offset = policy.get("schedule", {}).get("offsetMinutes", 0)
                     window = window_at(policy["schedule"], time.time(), offset)
@@ -467,50 +473,69 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False):
 
 def execute(args):
     check_interrupted()
-    policy = json.loads(args.policy.read_text())
-    offset = policy.get("schedule", {}).get("offsetMinutes", 0)
     if args.operation == "plan":
+        policy = json.loads(args.policy.read_text())
         print(json.dumps(select(args.source, policy), ensure_ascii=True, indent=2))
         return
-    args.state.mkdir(parents=True, exist_ok=True, mode=0o700)
-    lock = os.open(args.state / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(lock, "w") as stream:
+    automatic = args.operation == "automatic"
+    setup = new_attempt("backup" if automatic else args.operation) | {"phase": "setup", "result": "starting"}
+    with ExitStack() as stack:
         try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return "repository busy"
-        metadata = {"host": policy["host"]}
-        schedule = policy.get("schedule")
-        window = window_at(schedule, time.time(), offset) if schedule else None
-        if window:
-            metadata["window"] = window["id"]
-        if args.operation != "automatic":
-            if not args.force and recent(args.state, args.operation, policy, time.time()):
+            if args.run_state:
+                atomic_json(args.run_state, setup)
+            args.state.mkdir(parents=True, exist_ok=True, mode=0o700)
+            lock = os.open(args.state / "lock", os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            stream = stack.enter_context(os.fdopen(lock, "w"))
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return "repository busy"
+            policy = json.loads(args.policy.read_text())
+            metadata = {"host": policy["host"]}
+            schedule = policy.get("schedule", {})
+            offset = schedule.get("offsetMinutes", 0)
+            now = time.time()
+            window = window_at(schedule, now, offset) if schedule else None
+            if window:
+                metadata["window"] = window["id"]
+            if automatic:
+                if not policy.get("automatic", {}).get("enable", True):
+                    return "automatic execution disabled"
+                if window is None:
+                    return "outside backup window"
+                previous = read_record(success_path(args.state, "backup"))
+                needs_backup = not window_complete(args.state, previous, window)
+                if needs_backup:
+                    decision = automatic_decision(args.state, "backup", policy, now, offset)
+                    if decision["nextEligibleAt"] is None or decision["nextEligibleAt"] > now:
+                        return decision["reason"]
+            elif not args.force and recent(args.state, args.operation, policy, now):
                 return "recent successful run"
-            run_operation(args, policy, metadata, args.operation)
+        except Exception as error:
+            setup.update(result="failure", finished=int(time.time()), error=safe_error(error))
+            if setup["operation"] in OPERATIONS:
+                record_result(args.state, setup)
+            if args.run_state:
+                atomic_json(args.run_state, setup)
+            raise
+        if not automatic:
+            run_operation(args, policy, metadata, args.operation, coordinator=stream)
             return
-        if not policy.get("automatic", {}).get("enable", True):
-            return "automatic execution disabled"
-        if window is None:
-            return "outside backup window"
-        previous = read_record(success_path(args.state, "backup"))
         completed = False
-        if previous.get("window") != window["id"]:
-            decision = automatic_decision(args.state, "backup", policy, time.time(), offset)
-            if decision["nextEligibleAt"] is None or decision["nextEligibleAt"] > time.time():
-                return decision["reason"]
-            run_operation(args, policy, metadata, "backup")
+        if needs_backup:
+            run_operation(args, policy, metadata, "backup", coordinator=stream)
             completed = True
         order = sorted(OPERATIONS[1:], key=lambda op: attempt(args.state, op).get("started", 0))
         for operation in order:
             check_interrupted()
-            current = window_at(schedule, time.time(), offset)
+            now = time.time()
+            current = window_at(schedule, now, offset)
             if not current or current["id"] != window["id"] or not current["maintenance"] or not on_ac_power():
                 break
-            decision = automatic_decision(args.state, operation, policy, time.time(), offset)
-            if decision["nextEligibleAt"] is None or decision["nextEligibleAt"] > time.time():
+            decision = automatic_decision(args.state, operation, policy, now, offset)
+            if decision["nextEligibleAt"] is None or decision["nextEligibleAt"] > now:
                 continue
-            run_operation(args, policy, metadata, operation, reuse_backup=True)
+            run_operation(args, policy, metadata, operation, reuse_backup=True, coordinator=stream)
             completed = True
         if not completed:
             return "window work already completed or awaiting maintenance conditions"
@@ -534,15 +559,10 @@ def main():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
     try:
-        if args.run_state:
-            atomic_json(
-                args.run_state,
-                {"result": "starting", "operation": args.operation, "started": int(time.time())},
-            )
         outcome = execute(args)
         if outcome:
             record = {"operation": args.operation, "result": "skipped", "reason": outcome,
-                      "finished": int(time.time())}
+                      "bootId": boot_id(), "finished": int(time.time())}
             if args.run_state:
                 atomic_json(args.run_state, record)
             record_result(args.state, record)

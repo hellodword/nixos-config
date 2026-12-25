@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import time
 
-from state import OPERATIONS, atomic_json, attempt, read_record
+from state import OPERATIONS, atomic_json, attempt, failed_since, read_attempt, read_record
 from schedule import automatic_decision
 
 
@@ -46,17 +46,20 @@ def status(root, targets, now):
                     item.update(partition=part, partitions=total)
                 else:
                     item = {"ageSeconds": None, "state": "unknown"}
-            last = (attempt(directory, name) or results.get(name, {})) if definition is not None else {}
-            if last.get("result") == "failure" and (age is None or last.get("finished", 0) >= timestamp):
+            if definition is not None and failed_since(directory, name, timestamp if age is not None else None):
                 item["state"] = "failed"
             operations["canaryRestore" if operation == "restore" else operation] = item
         if definition and definition.get("schedule"):
-            operations["automatic"] = {
-                operation: automatic_decision(directory, operation, definition, now,
-                                              definition["schedule"].get("offsetMinutes", 0))
-                | ({"requires": ["AC power", "successful backup in this window"]} if operation != "backup" else {})
-                for operation in OPERATIONS
-            }
+            try:
+                offset = definition["schedule"].get("offsetMinutes", 0)
+                operations["automatic"] = {
+                    operation: automatic_decision(directory, operation, definition, now, offset)
+                    | ({"requires": ["AC power", "successful backup in this window"]} if operation != "backup" else {})
+                    for operation in OPERATIONS
+                }
+            except (AttributeError, KeyError, OSError, OverflowError, TypeError, ValueError):
+                operations["backup"]["state"] = "failed"
+                operations["scheduleError"] = "Invalid automatic backup schedule or time zone"
             operations["attempts"] = {op: record for op in OPERATIONS
                                       if (record := attempt(directory, op))}
         deliveries = {}
@@ -69,10 +72,8 @@ def status(root, targets, now):
                 deliveries[operation] = recorded
         if deliveries:
             operations["notifications"] = deliveries
-        current = read_record(directory / "current.json")
+        current = read_attempt(directory / "current.json")
         if current:
-            if current.get("result") == "running" and current.get("bootId") != Path("/proc/sys/kernel/random/boot_id").read_text().strip():
-                current = current | {"result": "interrupted"}
             operations["current"] = current
         operations["results"] = results
         result[target] = operations

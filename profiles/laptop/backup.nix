@@ -29,7 +29,7 @@ in
       }
       {
         path = "etc/ssh";
-        required = true;
+        required = config.services.openssh.enable;
         includePaths = [
           "ssh_host_*_key"
           "ssh_host_*_key.pub"
@@ -60,7 +60,6 @@ in
       }
       {
         path = "${home}/.ssh";
-        required = true;
         excludeNames = [ "config" ];
       }
       (optional "${home}/.config/Bitwarden/data.json")

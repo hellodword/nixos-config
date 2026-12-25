@@ -128,6 +128,7 @@ class RepositoryTest(unittest.TestCase):
                           "minimumIntervalSeconds": {"check": 7 * 86400, "restore-test": 7 * 86400, "maintenance": 30 * 86400},
                           "schedule": {"timeZone": "Asia/Shanghai", "windows": [
                               {"start": "10:10", "end": "12:00", "maintenance": False},
+                              {"start": "20:00", "end": "23:30", "maintenance": False},
                               {"start": "21:10", "end": "23:00", "maintenance": True}]}}
             policy = root / "policy.json"
             policy.write_text(json.dumps(definition))
@@ -160,6 +161,11 @@ class RepositoryTest(unittest.TestCase):
                 self.assertEqual(at("2027-03-15T03:45:00+00:00"), "backup attempt limit for this window")
                 at("2027-03-15T03:46:00+00:00", "backup")
                 morning = backup.read_record(state / "backup-success.json")
+                at("2027-03-15T12:30:00+00:00")
+                self.assertNotEqual(backup.read_record(state / "backup-success.json")["window"], morning["window"])
+                report = health.status(root, {"limited": {"policyFile": str(policy)}}, clock[0])
+                eligible = report["repositories"]["limited"]["automatic"]["backup"]["nextEligibleAt"]
+                self.assertEqual(eligible, datetime.fromisoformat("2027-03-15T13:10:00+00:00").timestamp())
                 # At night backup succeeds. Make the check fail after that success.
                 original = backup.run_operation
                 def unavailable_check(*args, **kwargs):
@@ -172,7 +178,8 @@ class RepositoryTest(unittest.TestCase):
                     return original(*args, **kwargs)
                 with patch.object(backup, "run_operation", side_effect=unavailable_check), self.assertRaises(RuntimeError):
                     at("2027-03-15T13:30:00+00:00")
-                self.assertNotEqual(backup.read_record(state / "backup-success.json")["window"], morning["window"])
+                evening = backup.read_record(state / "backup-success.json")
+                self.assertEqual(evening["window"], "2027-03-15:21:10:23:00")
                 failed = backup.read_record(state / "check-attempt.json")
                 at("2027-03-15T13:40:00+00:00")
                 self.assertEqual(backup.read_record(state / "check-attempt.json"), failed)
@@ -183,11 +190,12 @@ class RepositoryTest(unittest.TestCase):
                 at("2027-03-15T13:47:00+00:00", "restore-test", force=True)
                 manual = backup.read_record(state / "restore-test-attempt.json")
                 failed = backup.read_record(state / "check-attempt.json")
-                evening = backup.read_record(state / "backup-success.json")
                 (source / "added.txt").write_text("included in the next backup")
                 definition["roots"].append({"path": "added.txt", "required": True})
                 policy.write_text(json.dumps(definition))
                 at("2027-03-15T13:48:00+00:00")
+                self.assertEqual(backup.read_record(state / "backup-success.json"), evening)
+                at("2027-03-15T15:10:00+00:00")
                 self.assertEqual(backup.read_record(state / "backup-success.json"), evening)
                 at("2027-03-16T03:00:00+00:00")
                 self.assertGreater(backup.read_record(state / "backup-success.json")["time"], failed["finished"])
