@@ -375,7 +375,7 @@ def authenticated_recovery(
     netrc.unlink()
 
 
-def check_upgrade_cache(work, entry, secret, public):
+def check_upgrade_cache(work, entry, secret, public, private_output):
     """A VM verdict must survive both a runner handoff and a signed cache hit."""
     candidate = {"head": "a" * 40, "lane": "fixture", "scope": "default"}
     manifest = {
@@ -422,30 +422,57 @@ def check_upgrade_cache(work, entry, secret, public):
             endpoint.bind(("127.0.0.1", 0))
             registry = f"127.0.0.1:{endpoint.getsockname()[1]}"
             target = f"http://127.0.0.2:37515/{registry}/fixture/cache"
+            private_uri = f"http://127.0.0.2:37515/{registry}/fixture/private"
             offline = manifest | {"cache": {
                 "mode": "incremental", "registry": registry, "repository": "fixture/cache",
-                "targetUri": target, "readSubstituters": [uri, target],
+                "targetUri": target, "readSubstituters": [uri, target, private_uri],
                 "publicKey": public, "trustedPublicKeys": [public],
+                "private": {
+                    "registry": registry, "repository": "fixture/private",
+                    "targetUri": private_uri, "publicKey": public,
+                },
             }}
-            (coordinator / "manifest.json").write_text(json.dumps(offline))
+            mixed = offline["cache"] | {"targetUri": uri, "readSubstituters": [uri, private_uri]}
+            (coordinator / "manifest.json").write_text(json.dumps(manifest | {"cache": mixed}))
             (coordinator / "oranc.netrc").write_text("machine 127.0.0.2 login fixture password fixture\n")
             cache.probe_target(coordinator)
             assert cache.configure_client(coordinator, publish=True) == [uri]
-            with (
-                patch.dict(os.environ, {"ORANC_USERNAME": "fixture", "ORANC_PASSWORD": "fixture"}),
-                publishing(
-                    coordinator, {"outputs": [output], "derivations": [], "excluded": []},
+            assert not cache.target_unreachable(coordinator, manifest | {"cache": mixed})
+            (coordinator / "manifest.json").write_text(json.dumps(offline))
+            cache.probe_target(coordinator)
+            assert cache.configure_client(coordinator, publish=True) == [uri]
+            with patch.dict(os.environ, {
+                "ORANC_USERNAME": "fixture", "ORANC_PASSWORD": "fixture",
+                "ORANC_SIGNING_KEY": secret.read_text().strip(),
+            }):
+                cache.initialize_targets(coordinator)
+                with publishing(
+                    coordinator, {
+                        "outputs": [output], "derivations": [], "excluded": [private_output],
+                        "private": {"outputs": [private_output], "derivations": [], "excluded": []},
+                    },
                     secret=secret, registry=registry, repository="fixture/cache",
                     public_key=public, trusted_public_keys=[public],
-                ),
-            ):
-                checkpoint(coordinator, "publish-dependencies", finish=True)
+                ):
+                    checkpoint(coordinator, "publish-dependencies", finish=True)
         assert not (coordinator / "published-paths.json").exists()
-        assert any(e.get("dryRun") and e["paths"] == 1 for e in read_records(coordinator / "timings.jsonl"))
+        assert not (coordinator / "private-published-paths.json").exists()
+        events = read_records(coordinator / "timings.jsonl")
+        assert {e["tier"] for e in events if e.get("dryRun") and e["paths"] == 1} == {"public", "private"}
         report.verify_results(coordinator)
         summary = render(coordinator)
         assert "Fixture warning" in summary and "Registry unreachable" in summary
         missing = read_records(coordinator / "timings.jsonl")
+        (coordinator / "timings.jsonl").write_text("".join(
+            json.dumps(e) + "\n" for e in missing
+            if not (e["kind"] == "cache-checkpoint" and e.get("tier") == "private")
+        ))
+        try:
+            report.verify_results(coordinator)
+        except RuntimeError as error:
+            assert "Missing cache publication checkpoint" in str(error) and "private" in str(error)
+        else:
+            raise AssertionError("A public checkpoint acknowledged a private dry run")
         next(e for e in missing if e["kind"] == "target").pop("upgradeResult")
         (coordinator / "timings.jsonl").write_text("".join(json.dumps(e) + "\n" for e in missing))
         try:
@@ -509,6 +536,192 @@ def check_finish_checkpoint(state):
         assert "exited before completing publication" in str(error)
     else:
         raise AssertionError("accepted a checkpoint without its response")
+
+
+def check_cache_config(work):
+    settings = json.loads(run([
+        "nix", "eval", "--store", "dummy://", "--impure", "--json", "--expr", """
+        let
+          inherit (import ./infra/nix/cache.nix) mkCacheConfig;
+          inherit (import ./infra/nix/ci.nix {}) mkProject;
+          target = { repository = "fixture/public"; publicKey = "public"; };
+          privateTarget = { repository = "fixture/private"; publicKey = "private"; };
+          single = mkCacheConfig { inherit target; };
+          dual = mkCacheConfig { inherit target privateTarget; };
+          project = mkProject {
+            flake = ./.;
+            lockFile = null;
+            inputs = {};
+            update = {};
+            cacheConfig = dual;
+            scopes = {
+              default = { build = {}; cachePolicy = {}; };
+              custom = {
+                build = {};
+                cachePolicy = {};
+                cacheConfig = builtins.removeAttrs single [ "privateTarget" ];
+                privateCacheIdentity = privateTarget;
+              };
+              public = { build = {}; cachePolicy = {}; cacheConfig = single; };
+            };
+          };
+        in {
+          inherit single dual;
+          caches = builtins.mapAttrs (_: s: s.cache) project.metadata.scopes;
+        }
+        """,
+    ], cwd=ROOT))
+    dual, single = settings["dual"], settings["single"]
+    assert single["privateTarget"] is None and not settings["caches"]["public"].get("private")
+    assert dual["privateTarget"] == {
+        "registry": "ghcr.io", "repository": "fixture/private", "publicKey": "private",
+    }
+    assert dual["public"]["settings"]["substituters"] == single["public"]["settings"]["substituters"]
+    assert all(uri.startswith("https://") for uri in dual["public"]["settings"]["substituters"])
+    for scope, host in (("ci", "127.0.0.2"), ("local", "172.17.0.1")):
+        uri = f"http://{host}:37515/ghcr.io/fixture/private"
+        assert single[scope]["privateUri"] is None
+        assert dual[scope]["privateUri"] == uri and dual[scope]["uri"] == single[scope]["uri"]
+        assert uri in dual[scope]["uris"] and uri in dual[scope]["settings"]["substituters"]
+        assert "private" in dual[scope]["settings"]["trusted-public-keys"]
+    assert settings["caches"]["default"] == settings["caches"]["custom"]
+    assert settings["caches"]["default"]["private"] == {**dual["privateTarget"], "targetUri": dual["ci"]["privateUri"]}
+
+    config_home = work / "config"
+    for name in ("", ".", "..", "../escape", "sub/fragment", "a b", "a\tb", "a\nb", "a\x1fb", "a\x7fb"):
+        result = subprocess.run(
+            ["bash", str(ROOT / "infra/scripts/nix-cache.sh"), "install", "--fragment-name", name,
+             "--config-file", str(ROOT / "nix/cache-config.nix")],
+            env=os.environ | {"XDG_CONFIG_HOME": str(config_home)}, capture_output=True,
+        )
+        assert result.returncode == 2 and not result.stdout and b"--fragment-name" in result.stderr
+        assert not config_home.exists()
+
+
+def check_publisher_startup(state, secret, public, other_public):
+    state.mkdir()
+    target = {"registry": "ghcr.io", "repository": "fixture/public", "publicKey": public}
+    private = target | {"repository": "fixture/private", "publicKey": other_public}
+    (state / "manifest.json").write_text(json.dumps({"cache": target | {"private": private}}))
+    empty = {"outputs": [], "derivations": [], "excluded": []}
+    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
+        try:
+            cache.initialize_targets(state, skip_initialize=True)
+        except RuntimeError as error:
+            assert "private cache public key" in str(error)
+        else:
+            raise AssertionError("Accepted a mismatched private signing key")
+        try:
+            cache.start_publisher(
+                state, empty | {"private": empty}, public_key=public, trusted_public_keys=[public],
+                registry=target["registry"], repository=target["repository"],
+            )
+        except RuntimeError as error:
+            assert "ORANC_SIGNING_KEY" in str(error)
+        else:
+            cache.stop_publisher(state)
+            raise AssertionError("Started a publisher with a mismatched private key")
+    assert json.loads((state / "cache/status.json").read_text())["result"] == "failure"
+    assert not (state / "cache/post-build-hook").exists()
+
+
+def check_runner(state, bootstrap, secret, public):
+    """Run the host and container shell commands against temporary mounts and the real Nix store."""
+    archive = state / "archive"
+    archive.mkdir(parents=True)
+    (state / "cache").mkdir()
+    (state / "bin").mkdir()
+    for tool in ("nix", "python3", "jq", "cat", "find", "rm", "chown"):
+        (state / "bin" / tool).symlink_to(shutil.which(tool))
+    (state / "tools").write_text(str(state))
+    (state / "oranc-root").write_text(bootstrap["path"])
+    (state / "manifest.json").write_text(json.dumps({"cache": {"mode": "incremental"}}))
+    (state / "nix.conf").write_text(f"require-sigs = true\ntrusted-public-keys = {public}\n")
+    docker = state / "bin/docker"
+    docker.write_text(r'''#!/usr/bin/env bash
+set -euo pipefail
+case "$1" in
+  run) if [[ "$*" == *--detach* ]]; then exit 0; fi ;;
+  rm) echo remove >> "$NIX_CI_STATE/events"; exit 0 ;;
+  exec) ;;
+  *) exit 2 ;;
+esac
+for arg in "$@"; do
+  case "$arg" in
+    PUBLISH_CACHE=*|HOST_UID=*|HOST_GID=*) export "$arg" ;;
+  esac
+done
+nix() {
+  if [[ "$1" == build ]]; then
+    command nix build --no-link --print-out-paths "$BOOTSTRAP_DRV^*"
+  else
+    command nix "$@"
+  fi
+}
+nix-ci() {
+  case "$1 $2" in
+    "cache start")
+      echo start >> "$NIX_CI_STATE/events"
+      if [[ -n ${FAIL_START:-} ]]; then exit 42; fi
+      echo '{"result":"running"}' > "$NIX_CI_STATE/cache/status.json" ;;
+    "cache checkpoint")
+      echo finish >> "$NIX_CI_STATE/events"
+      echo '{"result":"success"}' > "$NIX_CI_STATE/cache/status.json" ;;
+    run-groups*) echo build >> "$NIX_CI_STATE/events" ;;
+    plan-vms*)
+      echo plan >> "$NIX_CI_STATE/events"
+      echo '{"uncachedGroups":[]}' > "$NIX_CI_STATE/vm-plan.json" ;;
+    "cache configure-client") ;;
+    *) exit 2 ;;
+  esac
+}
+export -f nix nix-ci
+script="$(cat)"
+if [[ $script == *'server --listen'* ]]; then exit 0; fi
+sed -e "s|/ci/|$NIX_CI_STATE/|g" -e "s|/oranc-cache|$NIX_CI_ORANC_CACHE|g" \
+    -e "s|/infra/ci|$NIX_CI_INFRA_DIR/ci|g" <<<"$script" | bash -euo pipefail
+''')
+    docker.chmod(0o755)
+    env = os.environ | {
+        "PATH": f"{state}/bin:{os.environ['PATH']}", "GITHUB_OUTPUT": str(state / "output"),
+        "NIX_IMAGE": "fixture", "NIX_CI_STATE": str(state), "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
+        "NIX_CI_CONTAINER": "builder", "NIX_CI_PUBLISHER": "publisher", "NIX_CI_STORE_VOLUME": "store",
+        "NIX_CI_PROJECT_DIR": str(ROOT), "NIX_CI_ORANC_CACHE": str(archive), "ORANC_CACHE_MAX_BYTES": "1048576",
+        "NIX_CI_FLAKE_REF": "fixture", "NIX_CI_SYSTEM": "x86_64-linux", "BOOTSTRAP_DRV": bootstrap["drv"],
+        "NIX_USER_CONF_FILES": str(state / "nix.conf"), "NIX_CONFIG": "substituters =",
+        "ORANC_USERNAME": "fixture", "ORANC_PASSWORD": "fixture", "ORANC_SIGNING_KEY": "", "GITHUB_REF": "",
+    }
+    runner = ["bash", str(ROOT / "infra/ci/runner.sh")]
+    signed = env | {"ORANC_SIGNING_KEY": secret.read_text().strip()}
+    runtime = [*runner, "start-runtime", "--read-only"]
+    run(runtime, env=env)
+    run([*runner, "export-oranc"], env=env)
+    assert not list(archive.iterdir())
+    run(["nix", "copy", "--to", archive.as_uri(), bootstrap["path"]])
+    run(["nix-store", "--delete", bootstrap["path"]])
+    run(runtime, env=env)
+    assert not list(archive.iterdir()) and Path(bootstrap["path"]).exists()
+    run([*runner, "export-oranc"], env=signed)
+    assert "ready=true" in (state / "output").read_text()
+    verify(archive.as_uri(), [bootstrap["path"]], public)
+    run(["nix-store", "--delete", bootstrap["path"]])
+    run(runtime, env=env)
+    with patch.dict(os.environ, env):
+        assert cache.closure_signed(bootstrap["path"])
+    run([*runner, "export-oranc"], env=env)
+    assert (state / "output").read_text().count("ready=true") == 2
+
+    stage = [*runner, "run-stage1"]
+    events = state / "events"
+    assert subprocess.run(stage, env=signed | {"FAIL_START": "1"}).returncode == 42
+    assert events.read_text().splitlines() == ["start"]
+    events.unlink()
+    run(stage, env=signed)
+    assert events.read_text().splitlines() == ["start", "build", "plan", "finish", "remove"]
+    events.unlink()
+    run(stage, env=signed)
+    assert events.read_text().splitlines() == ["build", "plan"]
+    assert json.loads((state / "cache/status.json").read_text())["result"] == "success"
 
 
 def check_build_diagnostics(state):
@@ -643,6 +856,7 @@ def _run_suite(args):
     # Verify report.verify_results rejects missing/empty manifests and tracks duplicate-name distinct-drv entries.
     with tempfile.TemporaryDirectory(prefix="report-verify-contract-") as report_tmp:
         rroot = Path(report_tmp)
+        check_cache_config(rroot)
         check_finish_checkpoint(rroot / "finish")
         check_build_diagnostics(rroot / "diagnostics")
         empty_state = rroot / "missing-manifest"
@@ -757,6 +971,7 @@ def _run_suite(args):
           '';
           endPhaseItem = mkItem "end-phase" "end-of-phase publication payload";
           localOnly = pkgs.runCommandLocal "${prefix}-local-only" {} "printf 'standalone local wrapper' > $out";
+          bootstrap = mkItem "bootstrap" "runtime ${localOnly}";
           vmDisk = pkgs.runCommand "${prefix}-vm-disk" { requiredSystemFeatures = [ "kvm" ]; } "printf disk > $out";
           vmLauncher = pkgs.runCommandLocal "${prefix}-vm-launcher" {} "ln -s ${vmDisk} $out";
           vmVerdict = pkgs.runCommand "${prefix}-vm-verdict" { requiredSystemFeatures = [ "kvm" "nixos-test" ]; } "printf pass > $out";
@@ -778,7 +993,7 @@ def _run_suite(args):
             exit 17
           '';
         in builtins.mapAttrs (_: value: { path = value.outPath; drv = value.drvPath; })
-          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly referencedLocal vmDisk vmLauncher vmVerdict upgradeVm mediumRegular tinyRegular source restricted bundle driver root failure; }
+          { inherit child large largePeer late recovered endPhaseItem publicLocal sharedOci forgedSigned runtimeInput localOnly bootstrap referencedLocal vmDisk vmLauncher vmVerdict upgradeVm mediumRegular tinyRegular source restricted bundle driver root failure; }
           // {
             buildInput.path = buildInput;
             innerPayload.path = innerPayload;
@@ -922,6 +1137,7 @@ def _run_suite(args):
             secret.write_bytes(run(["nix", "key", "generate-secret", "--key-name", "synthetic-target-1"]))
             secret.chmod(0o600)
             public = run(["nix", "key", "convert-secret-to-public"], input=secret.read_bytes()).decode().strip()
+            check_runner(work / "runner", fixture["bootstrap"], secret, public)
 
             # Key 2: public file:// cache key
             upstream_secret = work / "upstream.secret"
@@ -934,7 +1150,10 @@ def _run_suite(args):
                 .decode()
                 .strip()
             )
-            check_upgrade_cache(work, entry("upgradeVm", vm=True), upstream_secret, upstream_public)
+            check_publisher_startup(work / "startup", secret, public, upstream_public)
+            check_upgrade_cache(
+                work, entry("upgradeVm", vm=True), upstream_secret, upstream_public, fixture["publicLocal"]["path"],
+            )
 
             # Key 3: secondary shared OCI cache key (simulating core repo GHCR cache)
             shared_secret = work / "shared.secret"
@@ -974,15 +1193,15 @@ def _run_suite(args):
                 fixture["forgedSigned"]["path"],
             ])
             run(["nix-store", "--delete", fixture["publicLocal"]["path"], fixture["forgedSigned"]["path"]])
-            run([
-                "nix",
-                "copy",
-                "--from",
-                bootstrap_cache.as_uri(),
-                "--no-check-sigs",
-                fixture["publicLocal"]["path"],
-                fixture["forgedSigned"]["path"],
-            ])
+            config = f"trusted-public-keys = {upstream_public}\nrequire-sigs = true\nsubstituters =\n"
+            with patch.dict(os.environ, {"NIX_CONFIG": config}):
+                restore = ["nix", "copy", "--from", bootstrap_cache.as_uri()]
+                run([*restore, fixture["publicLocal"]["path"]])
+                assert cache.closure_signed(fixture["publicLocal"]["path"])
+                rejected = subprocess.run([*restore, fixture["forgedSigned"]["path"]], capture_output=True)
+                assert rejected.returncode != 0 and not valid_paths([fixture["forgedSigned"]["path"]])
+                run(["nix", "build", "--no-link", fixture["forgedSigned"]["drv"] + "^*"])
+                assert not cache.closure_signed(fixture["forgedSigned"]["path"])
             restored_info = cache.path_info([fixture["publicLocal"]["path"], fixture["forgedSigned"]["path"]])
             assert cache.classify_path_info_signature(
                 fixture["publicLocal"]["path"],
@@ -994,6 +1213,14 @@ def _run_suite(args):
                 restored_info[fixture["forgedSigned"]["path"]],
                 cache.parse_trusted_public_keys([upstream_public]),
             ) == ("UNTRUSTED", None)
+            same_name = upstream_public.split(":")[0] + ":" + public.split(":")[1]
+            for keys in ([upstream_public, same_name], [same_name, upstream_public]):
+                parsed = cache.parse_trusted_public_keys([*keys, *keys])
+                assert len(parsed["synthetic-public-1"]) == 2
+                path = fixture["publicLocal"]["path"]
+                assert cache.classify_path_info_signature(path, restored_info[path], parsed) == (
+                    "VALID", "synthetic-public-1",
+                )
             run(["nix-store", "--delete", fixture["publicLocal"]["path"]])
 
             # Sign forgedSigned in local /nix/store with BOTH a forged key impersonating
@@ -1255,6 +1482,12 @@ def _run_suite(args):
                     run_build(dependencies, state=state, phase="dependencies")
                     report.verify_results(state, "candidate")
                     assert "synthetic builder stderr" not in render(state)
+                    driver_attempts = [
+                        e for e in read_records(state / "timings.jsonl")
+                        if e["kind"] == "target" and e["name"] == "driver"
+                    ]
+                    assert driver_attempts[0]["source"] == "executed" and driver_attempts[1]["source"] == "local reuse"
+                    assert driver_attempts[0]["buildSeconds"] == driver_attempts[1]["buildSeconds"] > 0
 
                     candidate_vm = [
                         event
@@ -1464,7 +1697,14 @@ def _run_suite(args):
                 expected_bytes = {path: Path(path).read_bytes() for path in restore_paths}
                 run(["nix-store", "--delete", *restore_paths])
 
-                def mk_test_cache_config_expr(*, cache_lib_path="./infra/nix/cache.nix", addr_attr="listenAddress"):
+                def mk_test_cache_config_expr(*, cache_lib_path="./infra/nix/cache.nix", addr_attr="listenAddress", private=False):
+                    private_target = f"""
+                      privateTarget = {{
+                        registry = "127.0.0.1:{registry_port}";
+                        repository = "synthetic/private";
+                        publicKey = {json.dumps(public)};
+                      }};
+                    """ if private else ""
                     return f"""
                     (import {cache_lib_path}).mkCacheConfig {{
                       target = {{
@@ -1472,6 +1712,7 @@ def _run_suite(args):
                         repository = "synthetic/cache-test";
                         publicKey = {json.dumps(public)};
                       }};
+                      {private_target}
                       extraRepositories = [
                         {{
                           registry = "127.0.0.1:{registry_port}";
@@ -1671,11 +1912,13 @@ def _run_suite(args):
                             test "$(cat ${{untrustedDriver}})" = 'untrusted-driver-ready'
                             printf 'untrusted-vm-pass' > $out
                           '') // {{ driver = untrustedDriver; }};
+                          privateRuntime = pkgs.writeText "${{prefix}}-private-runtime" "bundle runtime";
+                          privateArtifact = mkItem "private-artifact" "private bundle";
                           exportArtifact = pkgs.runCommand "${{prefix}}-export-oci" {{}} ''
-                            printf '%s' "unsigned-oci-bundle-payload:${{restricted}}:${{sharedOci}}:${{child}}" > $out
+                            printf '%s' "unsigned-oci-bundle-payload:${{restricted}}:${{sharedOci}}:${{child}}:${{privateRuntime}}" > $out
                           '';
                           exportCli = mkItem "export-cli" "redistributable-publish-cli:${{child}}";
-                          cacheConfig = {mk_test_cache_config_expr(addr_attr="ciListenAddress")};
+                          cacheConfig = {mk_test_cache_config_expr(addr_attr="ciListenAddress", private=True)};
                         in {{
                           lib.ci = ciLib.mkProject {{
                             flake = self;
@@ -1683,7 +1926,7 @@ def _run_suite(args):
                             scopes.default = {{
                               buildName = "dependencies";
                               build = {{
-                                inherit child;
+                                inherit child privateArtifact;
                                 export-oci = exportArtifact;
                                 export-cli = exportCli;
                               }};
@@ -1694,9 +1937,9 @@ def _run_suite(args):
                                 {{ name = "vm-uncached"; checks.uncached-vm = uncachedVm; }}
                               ];
                               cachePolicy = {{
-                                excludedPaths = [ (toString source) (toString restricted) ];
+                                excludedPaths = [ (toString source) (toString restricted) (toString privateArtifact) ];
                                 excludedDerivations = [ restricted.drvPath ];
-                                bundles = [ bundle.drvPath deltaBundle.drvPath exportArtifact.drvPath ];
+                                bundles = [ bundle.drvPath deltaBundle.drvPath exportArtifact.drvPath privateArtifact.drvPath ];
                                 privateBuilds = [
                                   {{
                                     name = "restricted";
@@ -1723,6 +1966,17 @@ def _run_suite(args):
                 assert not (prepares_project / ".git").exists()
                 assert prepares_manifest["flakeRef"].startswith("path:")
                 assert prepares_manifest["scope"] == "default"
+                private_uri = f"http://127.0.0.1:{proxy_port}/127.0.0.1:{registry_port}/synthetic/private"
+                assert prepares_manifest["cache"]["private"] == {
+                    "registry": publisher_settings["registry"], "repository": "synthetic/private",
+                    "publicKey": public, "targetUri": private_uri,
+                }
+                assert cache.configure_client(prepares_state) == read_substituters
+                run([
+                    "oranc", "push", "--registry", publisher_settings["registry"],
+                    "--repository", "synthetic/private", "--no-ssl", "initialize", "--priority", "41",
+                ])
+                assert cache.configure_client(prepares_state, publish=True) == [*read_substituters, private_uri]
                 assert prepares_manifest["exportJobs"] == ["export-oci", "export-cli"]
                 export_targets_by_name = {
                     item["name"]: item for item in prepares_manifest["exportTargets"]
@@ -1863,6 +2117,7 @@ def _run_suite(args):
                     fixture["source"]["path"],
                 } <= set(stage1_cfg["inventory"]["excluded"])
                 stage1_inv = {
+                    "private": stage1_cfg["inventory"]["private"],
                     "outputs": [
                         p for p in stage1_cfg["inventory"]["outputs"] if f"-{work.name}-" in p
                     ],
@@ -1880,10 +2135,14 @@ def _run_suite(args):
                         secret=secret,
                         **stage1_pub_settings,
                     ):
-                        build.run_all_groups(state=stage1_state, publish=True, mode="non-vm")
+                        build.run_all_groups(state=stage1_state, mode="non-vm")
 
-                    # Both cached-vm's driver AND untrusted-vm's driver were bypassed by `--dry-run` initially:
-                    assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
+                        assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
+                        plan_out = work / "plan-github-output"
+                        plan_json = work / "vm-plan.json"
+                        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}):
+                            vm_plan = build.plan_vms(state=stage1_state, output_json=plan_json)
+                        checkpoint(stage1_state, "publish-dependencies", finish=True)
                     assert valid_paths([uncached_driver_path, export_oci_path, export_cli_path]) == {
                         uncached_driver_path,
                         export_oci_path,
@@ -1894,17 +2153,29 @@ def _run_suite(args):
                     assert valid_paths([uncached_vm_path, untrusted_vm_path]) == set()
 
                     # Redistributable export-cli and child are in target_uri; excluded bundles/restricted are NOT!
-                    verify(target_uri, [export_cli_path, fixture["child"]["path"]], public)
+                    verify(target_uri, [export_cli_path, fixture["child"]["path"], untrusted_driver_path], public)
+                    assert untrusted_driver_path in json.loads((stage1_state / "published-paths.json").read_text())
+                    private_runtime, = [
+                        p for p in cache.path_info([export_oci_path])[export_oci_path]["references"]
+                        if p.endswith("-private-runtime")
+                    ]
+                    private_only = {
+                        export_oci_path, delta_bundle_path, fixture["restricted"]["path"],
+                        fixture["bundle"]["path"], private_runtime, str((stage1_state / "jobs/privateArtifact").resolve()),
+                    }
+                    private_published = set(json.loads((stage1_state / "private-published-paths.json").read_text()))
+                    assert private_published == private_only | {fixture["child"]["path"]}, private_published
+                    verify(private_uri, sorted(private_published), public)
+                    assert_absent_from_cache(private_uri, [
+                        fixture[name]["path"] for name in ("publicLocal", "sharedOci", "source")
+                    ], public)
+                    assert "publish-dependencies (private)" in render(stage1_state)
                     assert_absent_from_cache(
                         target_uri,
-                        [export_oci_path, delta_bundle_path, fixture["restricted"]["path"]],
+                        [*private_only, fixture["source"]["path"]],
                         public,
                     )
 
-                    plan_out = work / "plan-github-output"
-                    plan_json = work / "vm-plan.json"
-                    with patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}):
-                        vm_plan = build.plan_vms(state=stage1_state, output_json=plan_json)
                     assert vm_plan == {
                         "uncachedGroups": ["vm-untrusted", "vm-uncached"],
                         "cachedGroups": ["vm-cached"],
@@ -2012,11 +2283,15 @@ def _run_suite(args):
                         no_ssl=True,
                     )
                     assert uncached_vm_path in stage2_cfg["inventory"]["outputs"]
+                    assert set(stage2_cfg["inventory"]["private"]["outputs"]) == {
+                        delta_bundle_path, fixture["restricted"]["path"],
+                    }
                     assert {
                         delta_bundle_path,
                         fixture["restricted"]["path"],
                     } <= set(stage2_cfg["inventory"]["excluded"])
                     stage2_inv = {
+                        "private": stage2_cfg["inventory"]["private"],
                         "outputs": [
                             p for p in stage2_cfg["inventory"]["outputs"] if f"-{work.name}-" in p
                         ],
@@ -2028,15 +2303,15 @@ def _run_suite(args):
                         "excluded": stage2_cfg["inventory"]["excluded"],
                     }
                     stage2_pub_settings = {k: v for k, v in stage2_cfg.items() if k != "inventory"}
-                    with publishing(
-                        stage2_state,
-                        stage2_inv,
-                        secret=secret,
-                        **stage2_pub_settings,
+                    with (
+                        patch.dict(os.environ, {"NIX_CONFIG": client_nix_config + f"extra-substituters = {private_uri}\n"}),
+                        publishing(stage2_state, stage2_inv, secret=secret, **stage2_pub_settings),
                     ):
                         build.build_group(state=stage2_state, group_name="vm-uncached")
                         checkpoint(stage2_state, "publish-vm-uncached", finish=True)
 
+                    assert cache.closure_signed(delta_bundle_path)
+                    assert not (stage2_state / "private-published-paths.json").exists()
                     assert Path(uncached_vm_path).read_text() == "uncached-vm-pass"
                     verify(target_uri, [uncached_vm_path], public)
                     assert_absent_from_cache(
@@ -2439,7 +2714,9 @@ def _run_suite(args):
                 "infra.lib.cache mkCacheConfig and mkPolicy evaluation",
                 "local path-info Ed25519 signature provenance (file:// + shared OCI + target OCI)",
                 "forged key-name and rotated-out signing key rejected and re-uploaded",
-                "file:// bootstrap cache preserves upstream signatures",
+                "same-name Ed25519 key rotation and signed bootstrap archive recovery",
+                "private closure publication, per-tier dry runs and scoped restoration",
+                "fragment name validation, publisher startup, VM planning and retry timings",
                 "restricted bundle exclusion and runtime reference truncation",
                 "incremental selective publication after substitution",
                 "clean store multi-cache restore and zero duplicate upload on rerun",

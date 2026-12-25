@@ -350,6 +350,7 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
 
     warnings = {}
     pending_uploads = set()
+    tiers = {"public", "private"} if (manifest.get("cache") or {}).get("private") else {"public"}
     pending = dict(upgrade["prechecks"])
     evaluations = [e for e in events if e["kind"] == "phase" and e["phase"] == "evaluate"]
     if len(evaluations) != 1 or evaluations[0]["returncode"] != 0 or evaluations[0].get("prechecks") != pending:
@@ -368,20 +369,24 @@ def upgrade_warnings(state, manifest, events, targets, include_vms):
         ):
             raise RuntimeError("Cache publication failed")
         if event["kind"] == "cache-upload" and event.get("dryRun"):
-            if event.get("candidate") != upgrade["head"]:
+            tier = event.get("tier", "public")
+            if tier not in tiers or event.get("candidate") != upgrade["head"]:
                 raise RuntimeError("Cache batch does not match the candidate")
-            pending_uploads.add(event["phase"])
+            pending_uploads.add((event["phase"], tier))
         if event["kind"] == "cache-checkpoint" and "dryRunCandidate" in event:
-            if event["dryRunCandidate"] != upgrade["head"] or event["phase"] not in {
+            tier = event.get("tier", "public")
+            if tier not in tiers or event["dryRunCandidate"] != upgrade["head"] or event["phase"] not in {
                 "publish-dependencies", *(f"publish-{group}" for group in uncached),
             }:
                 raise RuntimeError("Registry probe does not match the candidate")
-            pending_uploads.discard(event["phase"])
-            warnings[event["phase"]] = ["Registry unreachable. Signed cache publication skipped"]
+            pending_uploads.discard((event["phase"], tier))
+            label = event["phase"] if len(tiers) == 1 else f"{event['phase']} ({tier})"
+            warnings[label] = ["Registry unreachable. Signed cache publication skipped"]
     if pending:
         raise RuntimeError(f"Missing upgrade prechecks: {', '.join(sorted(pending))}")
     if include_vms and pending_uploads:
-        raise RuntimeError(f"Missing cache publication checkpoint: {', '.join(sorted(pending_uploads))}")
+        missing = ", ".join(f"{phase} ({tier})" for phase, tier in sorted(pending_uploads))
+        raise RuntimeError(f"Missing cache publication checkpoint: {missing}")
     for attempt, items in expected.items():
         phase = items[0]["phase"]
         stage = "vm" if phase in vm_groups and phase not in cached else "build"
@@ -631,8 +636,12 @@ def render(state):
             "| Phase | Candidates | Excluded | Upstream hits | Target hits | Uploaded | NAR GiB | Uploads | Checkpoint wait | Result |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
-        for phase in dict.fromkeys(event.get("phase", "publication") for event in cache_events):
-            selected = [e for e in cache_events if e.get("phase", "publication") == phase]
+        by_phase = defaultdict(list)
+        for event in cache_events:
+            by_phase[event.get("phase", "publication"), event.get("tier", "public")].append(event)
+        for (phase, tier), selected in by_phase.items():
+            if (manifest.get("cache") or {}).get("private") or tier == "private":
+                phase = f"{phase} ({tier})"
             publications = [e for e in selected if e["kind"] == "publication"]
             uploads = [e for e in selected if e["kind"] == "cache-upload"]
             checkpoints = [e for e in selected if e["kind"] == "cache-checkpoint"]

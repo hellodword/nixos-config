@@ -136,7 +136,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime, evaluate manifest, and configure caches
         env:
@@ -151,6 +151,8 @@ jobs:
         id: oranc-export
         if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.oranc-restore.outputs.cache-hit != 'true'
         continue-on-error: true
+        env:
+          ORANC_SIGNING_KEY: ${{ secrets.signing-key }}
         run: bash "${{ steps.infra.outputs.runner }}" export-oranc
 
       - name: Save oranc bootstrap cache
@@ -159,7 +161,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Run pre-check hook
         if: inputs.pre-check != ''
@@ -168,7 +170,7 @@ jobs:
           HOOK_COMMAND: ${{ inputs.pre-check }}
         run: bash "${{ steps.infra.outputs.runner }}" exec-hook
 
-      - name: Build Stage 1 non-VM groups, publish cache, and plan VMs
+      - name: Build Stage 1 non-VM groups, plan VMs, and publish cache
         id: stage1
         env:
           ORANC_USERNAME: ${{ github.actor }}
@@ -244,7 +246,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime and configure caches
         env:
@@ -342,7 +344,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime, configure read caches, and prepare exported jobs
         if: inputs.release != '' || inputs.export-job != ''

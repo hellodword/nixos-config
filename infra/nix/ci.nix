@@ -565,6 +565,7 @@ let
         "exportJobs"
         "cacheConfig"
         "cacheIdentity"
+        "privateCacheIdentity"
         "cachePolicy"
       ];
 
@@ -633,16 +634,49 @@ let
               sCacheConfig.target or null
             else
               null;
+          privateIdentity = scopeSpec.privateCacheIdentity or sCacheConfig.privateTarget or null;
+          private =
+            let
+              label = "scopes.${scopeName}.privateCacheIdentity";
+              registry = expectNonEmptyString "${label}.registry" (privateIdentity.registry or "ghcr.io");
+              repository = expectNonEmptyString "${label}.repository" (privateIdentity.repository or null);
+              publicKey = expectNonEmptyString "${label}.publicKey" (privateIdentity.publicKey or null);
+              proxy = builtins.match "(http://[^/]+)/.*" publicCache.targetUri;
+            in
+            if registry == publicCache.registry && repository == publicCache.repository then
+              fail "scopes.${scopeName} must use distinct public and private cache repositories"
+            else
+              {
+                inherit registry repository publicKey;
+                targetUri =
+                  if
+                    privateIdentity == (sCacheConfig.privateTarget or null)
+                    && (sCacheConfig.ci.privateUri or null) != null
+                  then
+                    sCacheConfig.ci.privateUri
+                  else if proxy != null then
+                    "${builtins.head proxy}/${registry}/${repository}"
+                  else
+                    fail "${label} requires a CI proxy URI";
+              };
+          publicCache = {
+            registry = sIdentity.registry or "ghcr.io";
+            inherit (sIdentity) repository publicKey;
+            targetUri = sCacheConfig.ci.uri;
+            readSubstituters = sCacheConfig.ci.settings.substituters;
+            trustedPublicKeys = sCacheConfig.ci.settings.trusted-public-keys;
+          };
           cache =
             if sCacheConfig == null || (scopeSpec.cachePolicy or null) == null || sIdentity == null then
               null
+            else if privateIdentity == null then
+              publicCache
             else
-              {
-                registry = sIdentity.registry or "ghcr.io";
-                inherit (sIdentity) repository publicKey;
-                targetUri = sCacheConfig.ci.uri;
-                readSubstituters = sCacheConfig.ci.settings.substituters;
-                trustedPublicKeys = sCacheConfig.ci.settings.trusted-public-keys;
+              publicCache
+              // {
+                inherit private;
+                readSubstituters = uniqueStrings (publicCache.readSubstituters ++ [ private.targetUri ]);
+                trustedPublicKeys = uniqueStrings (publicCache.trustedPublicKeys ++ [ private.publicKey ]);
               };
           meta =
             builtins.deepSeq

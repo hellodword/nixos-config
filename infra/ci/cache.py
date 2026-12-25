@@ -70,9 +70,12 @@ def parse_trusted_public_keys(keys):
             continue
         name, raw_b64 = entry.split(":", 1)
         try:
-            parsed[name] = Ed25519PublicKey.from_public_bytes(base64.b64decode(raw_b64))
-        except Exception as error:
+            key = Ed25519PublicKey.from_public_bytes(base64.b64decode(raw_b64, validate=True))
+        except ValueError as error:
             raise ValueError(f"Invalid Ed25519 trusted-public-key '{entry}': {error}") from error
+        candidates = parsed.setdefault(name, [])
+        if key not in candidates:
+            candidates.append(key)
     return parsed
 
 
@@ -120,14 +123,16 @@ def classify_path_info_signature(store_path, info, trusted_keys):
         if not isinstance(sig, str) or ":" not in sig:
             continue
         signer_name, sig_b64 = sig.split(":", 1)
-        public_key = trusted_keys.get(signer_name)
-        if public_key is None:
-            continue
         try:
-            public_key.verify(base64.b64decode(sig_b64), fingerprint)
-            return ("VALID", signer_name)
-        except (InvalidSignature, ValueError):
+            signature = base64.b64decode(sig_b64, validate=True)
+        except ValueError:
             continue
+        for public_key in trusted_keys.get(signer_name, ()):
+            try:
+                public_key.verify(signature, fingerprint)
+                return ("VALID", signer_name)
+            except (InvalidSignature, ValueError):
+                continue
     return ("UNTRUSTED", None)
 
 
@@ -158,6 +163,14 @@ def derivation_system_features(node):
         return set(features.split() if isinstance(features, str) else features)
     env = node.get("env") or {}
     return set((env.get("requiredSystemFeatures") or "").split())
+
+
+def derivation_outputs(node):
+    return {
+        "/nix/store/" + value["path"]
+        for value in node["outputs"].values()
+        if value.get("path")
+    }
 
 
 def prepare_inventory(manifest, *, group_name=None):
@@ -192,6 +205,18 @@ def prepare_inventory(manifest, *, group_name=None):
         else {}
     )
     excluded = {store_root(path) for path in excluded_paths}
+    restricted = {Path(drv).name for drv in excluded_drvs}
+    private_drvs = set()
+    private_outputs = set()
+    for item in cache_cfg.get("privateBuilds") or []:
+        drv = Path(item["drv"]).name
+        restricted.add(drv)
+        excluded.update(item["outputs"])
+        if group_name is None or drv in graph:
+            private_drvs.add(drv)
+            private_outputs.update(item["outputs"])
+    for drv in restricted & graph.keys():
+        excluded.update(derivation_outputs(graph[drv]))
     if bundles_list:
         if group_name is None:
             active_bundles = list(bundles_list)
@@ -204,24 +229,25 @@ def prepare_inventory(manifest, *, group_name=None):
             bundles = json.loads(
                 output(["nix", "derivation", "show", "--recursive", *active_bundles])
             )["derivations"]
-            restricted = {Path(drv).name for drv in excluded_drvs}
 
             @cache
             def embeds_restricted(drv):
                 node = bundles[drv]
                 return (
                     drv in restricted
+                    or not derivation_outputs(node).isdisjoint(excluded)
                     or any("/nix/store/" + path in excluded for path in node["inputs"]["srcs"])
                     or any(embeds_restricted(parent) for parent in node["inputs"]["drvs"])
                 )
 
-            excluded.update(
-                "/nix/store/" + value["path"]
-                for drv, node in bundles.items()
-                if embeds_restricted(drv)
-                for value in node["outputs"].values()
-                if value.get("path")
-            )
+            embedded = {drv for drv in bundles if embeds_restricted(drv)}
+            for drv in embedded:
+                excluded.update(derivation_outputs(bundles[drv]))
+            for bundle in active_bundles:
+                drv = Path(bundle).name
+                if drv in embedded and (group_name is None or drv in graph):
+                    private_drvs.add(drv)
+                    private_outputs.update(derivation_outputs(bundles[drv]))
     root_drvs = {Path(drv).name for drv in roots}
     substitutable_drvs = []
     outputs = set()
@@ -230,19 +256,22 @@ def prepare_inventory(manifest, *, group_name=None):
             continue
         if drv not in root_drvs and "kvm" in derivation_system_features(node):
             continue
-        drv_outputs = {
-            "/nix/store/" + value["path"]
-            for value in node["outputs"].values()
-            if value.get("path")
-        }
+        drv_outputs = derivation_outputs(node)
         if drv_outputs:
             substitutable_drvs.append(drv)
             outputs.update(drv_outputs)
-    return {
+    inventory = {
         "derivations": sorted(substitutable_drvs),
         "outputs": sorted(outputs),
         "excluded": sorted(excluded),
     }
+    if cache_cfg.get("private"):
+        inventory["private"] = {
+            "derivations": sorted(private_drvs),
+            "outputs": sorted(private_outputs),
+            "excluded": [],
+        }
+    return inventory
 
 
 def path_info(paths):
@@ -256,62 +285,135 @@ def path_info(paths):
     )
 
 
-def probe_identity(manifest):
-    cfg = manifest["cache"]
+def closure_signed(root):
+    """Require a trusted signature even on locally built and content-addressed paths."""
+    keys = parse_trusted_public_keys(output(["nix", "config", "show", "trusted-public-keys"]).split())
+    closure = json.loads(output(["nix", "path-info", "--recursive", "--json", "--json-format", "1", root]))
+    return root in closure and all(
+        classify_path_info_signature(path, info, keys)[0] == "VALID" for path, info in closure.items()
+    )
+
+
+def cache_targets(cfg):
+    targets = {"public": cfg}
+    if cfg.get("private") is not None:
+        private = cfg["private"]
+
+        def destination(target):
+            registry = target.get("registry", "ghcr.io").lower().removesuffix(":443")
+            return registry, target["repository"].lower()
+
+        if destination(private) == destination(cfg):
+            raise RuntimeError("Public and private caches must use distinct repositories")
+        targets["private"] = private
+    return targets
+
+
+def probe_identity(manifest, cfg):
     return [manifest["upgrade"]["head"], cfg["registry"], cfg["repository"], cfg["targetUri"], cfg["publicKey"]]
 
 
+def probe_marker(state, tier):
+    return state / "cache" / ("unreachable.json" if tier == "public" else "private-unreachable.json")
+
+
 def probe_target(state):
-    """Probe the direct upload endpoint once per upgrade runner, before initialization."""
+    """Probe each direct upload endpoint before initializing an upgrade runner."""
     manifest = load_manifest(state)
     cfg = manifest["cache"]
-    marker = state / "cache/unreachable.json"
-    marker.unlink(missing_ok=True)
+    targets = cache_targets(cfg)
+    for tier in targets:
+        probe_marker(state, tier).unlink(missing_ok=True)
     if (
         "upgrade" not in manifest or cfg["mode"] != "incremental"
         or urllib.request.getproxies().keys() & {"http", "https", "all"}
     ):
         return
+    for tier, target in targets.items():
+        if target["targetUri"] in cfg["readSubstituters"] and registry_unreachable(target):
+            atomic_json(probe_marker(state, tier), probe_identity(manifest, target))
+
+
+def registry_unreachable(cfg):
     registry = cfg["registry"]
     endpoint = urllib.parse.urlsplit("//" + registry)
     target = cfg["targetUri"]
     if (
-        target not in cfg["readSubstituters"]
-        or target != f"http://127.0.0.2:37515/{registry}/{cfg['repository']}"
+        target != f"http://127.0.0.2:37515/{registry}/{cfg['repository']}"
         or not endpoint.hostname or endpoint.port == 0 or endpoint.username is not None
         or endpoint.path or endpoint.query or endpoint.fragment
     ):
-        return
+        return False
     try:
         with socket.create_connection((endpoint.hostname, endpoint.port or 443), timeout=5, all_errors=True):
-            return
+            return False
     except ExceptionGroup as failures:
         if not all(
             isinstance(e, OSError) and e.errno in {errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH}
             for e in failures.exceptions
         ):
             raise
-    atomic_json(marker, probe_identity(manifest))
+    return True
 
 
-def target_unreachable(state, manifest):
-    marker = state / "cache/unreachable.json"
+def target_unreachable(state, manifest, tier="public"):
+    marker = probe_marker(state, tier)
     if "upgrade" not in manifest or not marker.exists():
         return False
-    if json.loads(marker.read_text()) != probe_identity(manifest):
+    target = cache_targets(manifest["cache"])[tier]
+    if json.loads(marker.read_text()) != probe_identity(manifest, target):
         raise RuntimeError("Registry probe does not match the upgrade candidate")
     return True
 
 
+def initialize_targets(state, *, skip_initialize=False):
+    manifest = load_manifest(state)
+    targets = cache_targets(manifest["cache"])
+    actual = output(["nix", "key", "convert-secret-to-public"], input=os.environ["ORANC_SIGNING_KEY"])
+    for tier, target in targets.items():
+        if actual != target["publicKey"]:
+            raise RuntimeError(f"ORANC_SIGNING_KEY does not match the {tier} cache public key")
+    if skip_initialize:
+        return
+    for tier, target in targets.items():
+        subprocess.run(
+            [
+                resolve_oranc_executable(state), "push",
+                "--registry", target.get("registry", "ghcr.io"),
+                "--repository", target["repository"], "--parallel", "1",
+                *(["--dry-run"] if target_unreachable(state, manifest, tier) else []),
+                "initialize", "--priority", "41",
+            ],
+            check=True,
+            timeout=60,
+        )
+
+
 class Publisher:
-    def __init__(self, state, configuration):
+    def __init__(self, state, configuration, *, tier="public"):
         self.state = Path(state)
-        self.configuration = configuration
+        self.tier = tier
         manifest = load_manifest(self.state)
+        targets = cache_targets(manifest.get("cache") or {})
+        cfg = targets[tier]
+        self.target_uri = cfg.get("targetUri")
+        self.shared_key = len(targets) > 1
+        bootstrap = self.state / "oranc-root"
+        self.bootstrap = set()
+        if bootstrap.exists() and not self.shared_key:
+            self.bootstrap.update(output(["nix-store", "-qR", bootstrap.read_text().strip()]).splitlines())
+        if tier == "private":
+            configuration = {
+                **configuration,
+                "inventory": configuration["inventory"]["private"],
+                "registry": cfg["registry"],
+                "repository": cfg["repository"],
+                "public_key": cfg["publicKey"],
+            }
+        self.configuration = configuration
         self.upgrade = manifest.get("upgrade")
-        self.dry_run = target_unreachable(self.state, manifest)
+        self.dry_run = target_unreachable(self.state, manifest, tier)
         if self.dry_run:
-            cfg = manifest["cache"]
             if (
                 configuration["registry"] != cfg["registry"] or configuration["repository"] != cfg["repository"]
                 or configuration["public_key"] != cfg["publicKey"] or configuration.get("no_ssl")
@@ -331,16 +433,15 @@ class Publisher:
         if actual != configuration["public_key"]:
             raise RuntimeError("ORANC_SIGNING_KEY does not match the declared cache public key")
         self.public_key = actual
-        self.target_key_name = actual.split(":", 1)[0]
         if self.dry_run:
             key = base64.b64decode(self.signing_key.split(":", 1)[1], validate=True)
             if Ed25519PrivateKey.from_private_bytes(key[:32]).public_key().public_bytes_raw() != key[32:]:
                 raise RuntimeError("Invalid cache signing key")
 
-        trusted_list = list(configuration.get("trusted_public_keys") or [])
-        if self.public_key not in trusted_list:
-            trusted_list.append(self.public_key)
-        self.trusted_keys = parse_trusted_public_keys(trusted_list)
+        self.target_keys = parse_trusted_public_keys([self.public_key])
+        self.upstream_keys = parse_trusted_public_keys(
+            key for key in configuration.get("trusted_public_keys") or [] if key.strip() != self.public_key
+        )
 
         self.seen = set()
         self.pending = {}
@@ -349,6 +450,9 @@ class Publisher:
         self.phase = self.background_phase
         self.retry_failures = 0
         self.next_background_upload = 0.0
+
+    def record(self, event, filename="timings.jsonl"):
+        record(self.state, {"tier": self.tier, "phase": self.phase, **event}, filename)
 
     def discover(self, paths):
         """Traverse runtime references up to excluded boundaries and classify local Ed25519 signatures."""
@@ -369,10 +473,8 @@ class Publisher:
 
         excluded = set(infos) & self.excluded
         candidates = {p: i for p, i in infos.items() if p not in excluded}
-        record(
-            self.state,
+        self.record(
             {
-                "phase": self.phase,
                 "stage": "selection",
                 "paths": sorted(candidates),
                 "excluded": sorted(excluded),
@@ -385,25 +487,30 @@ class Publisher:
         newly_pending = {}
 
         for store_path, info in sorted(candidates.items()):
-            sig_state, signer_name = classify_path_info_signature(
-                store_path, info, self.trusted_keys
-            )
+            sig_state, _ = classify_path_info_signature(store_path, info, self.upstream_keys)
             if self.dry_run and sig_state == "MALFORMED":
                 raise RuntimeError(f"Invalid store path metadata: {store_path}")
             if sig_state == "VALID":
-                if signer_name == self.target_key_name:
-                    target_hits.add(store_path)
-                else:
-                    upstream_hits.add(store_path)
+                upstream_hits.add(store_path)
+            elif classify_path_info_signature(store_path, info, self.target_keys)[0] == "VALID":
+                target_hits.add(store_path)
             else:
                 newly_pending[store_path] = info
 
+        # Both repositories and the bootstrap archive can carry the same signature.
+        ambiguous = target_hits if self.shared_key else target_hits & self.bootstrap
+        if ambiguous and self.target_uri:
+            missing = ambiguous if self.dry_run else set(output([
+                "nix-store", "--store", self.target_uri, "--check-validity", "--print-invalid", *sorted(ambiguous),
+            ]).splitlines())
+            for path in missing:
+                target_hits.remove(path)
+                newly_pending[path] = candidates[path]
+
         self.pending.update(newly_pending)
-        record(
-            self.state,
+        self.record(
             {
                 "kind": "publication",
-                "phase": self.phase,
                 "candidates": len(infos),
                 "excluded": len(excluded),
                 "upstreamHits": len(upstream_hits),
@@ -412,10 +519,8 @@ class Publisher:
                 "narBytes": sum(info["narSize"] for info in newly_pending.values()),
             },
         )
-        record(
-            self.state,
+        self.record(
             {
-                "phase": self.phase,
                 "stage": "upload",
                 "upstreamHits": sorted(upstream_hits),
                 "targetHits": sorted(target_hits),
@@ -423,18 +528,6 @@ class Publisher:
             },
             "publication-paths.jsonl",
         )
-
-    def collect_queue(self):
-        queue_dir = self.state / "cache" / "queue"
-        if not queue_dir.exists():
-            return
-        paths = set()
-        for event_file in sorted(queue_dir.glob("*.json")):
-            event = json.loads(event_file.read_text())
-            if Path(event["drv"]).name in self.derivations:
-                paths.update(set(event["outputs"]) & self.outputs)
-            event_file.unlink()
-        self.discover(paths)
 
     def reconcile(self):
         self.discover(valid_paths(sorted(self.outputs - self.seen)))
@@ -493,11 +586,9 @@ class Publisher:
                     timeout=timeout,
                 )
             except subprocess.TimeoutExpired as error:
-                record(
-                    self.state,
+                self.record(
                     {
                         "kind": "cache-upload",
-                        "phase": self.phase,
                         "paths": len(batch),
                         "narBytes": nar_bytes,
                         "seconds": time.monotonic() - started,
@@ -514,11 +605,9 @@ class Publisher:
                     30.0, 2.0 ** self.retry_failures
                 )
                 return
-            record(
-                self.state,
+            self.record(
                 {
                     "kind": "cache-upload",
-                    "phase": self.phase,
                     "paths": len(batch),
                     "narBytes": nar_bytes,
                     "seconds": time.monotonic() - started,
@@ -540,7 +629,21 @@ class Publisher:
                 del self.pending[path]
             if not self.dry_run:
                 self.published.update(batch)
-                atomic_json(self.state / "published-paths.json", sorted(self.published))
+                receipt = "private-published-paths.json" if self.tier == "private" else "published-paths.json"
+                atomic_json(self.state / receipt, sorted(self.published))
+
+
+def collect_queue(directory, publishers):
+    paths = {tier: set() for tier in publishers}
+    for event_file in sorted((directory / "queue").glob("*.json")):
+        event = json.loads(event_file.read_text())
+        for tier, publisher in publishers.items():
+            if Path(event["drv"]).name in publisher.derivations:
+                paths[tier].update(publisher.outputs.intersection(event["outputs"]))
+        event_file.unlink()
+    for tier, outputs in paths.items():
+        if outputs:
+            publishers[tier].discover(outputs)
 
 
 def enqueue(state):
@@ -638,11 +741,13 @@ def start_publisher(
         )
     atomic_json(directory / "pid.json", process.pid)
     while not status_file.exists():
-        if process.poll() is not None:
+        if process.poll() is not None and not status_file.exists():
+            hook.unlink(missing_ok=True)
             raise RuntimeError(f"Cache publisher exited during startup; see {state / 'publisher.log'}")
         time.sleep(0.1)
     status = json.loads(status_file.read_text())
     if status["result"] != "running":
+        hook.unlink(missing_ok=True)
         raise RuntimeError(status.get("error", "Cache publisher did not start"))
 
 
@@ -650,6 +755,7 @@ def serve(state):
     state = Path(state).resolve()
     directory = state / "cache"
     publisher = None
+    tier = "public"
 
     def terminate(signum, _frame):
         raise SystemExit(128 + signum)
@@ -659,29 +765,36 @@ def serve(state):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         active_request = final_response = None
         try:
-            publisher = Publisher(state, json.loads((directory / "configuration.json").read_text()))
+            configuration = json.loads((directory / "configuration.json").read_text())
+            publishers = {}
+            for tier in cache_targets(load_manifest(state).get("cache") or {}):
+                publishers[tier] = Publisher(state, configuration, tier=tier)
+            for tier, publisher in publishers.items():
+                publisher.reconcile()
             atomic_json(directory / "status.json", {"result": "running"})
-            publisher.reconcile()
             next_poll = 0.0
             while True:
                 requests = sorted((directory / "requests").glob("*.json"))
                 if requests:
                     active_request = requests[0]
                     request = json.loads(active_request.read_text())
-                    if publisher.dry_run and request["phase"] != publisher.background_phase:
-                        raise RuntimeError("Cache checkpoint does not match the publication phase")
-                    publisher.phase = request["phase"]
-                    publisher.retry_failures = 0
-                    publisher.next_background_upload = 0.0
-                    publisher.collect_queue()
-                    publisher.reconcile()
-                    publisher.upload(drain=True)
+                    for tier, publisher in publishers.items():
+                        if publisher.dry_run and request["phase"] != publisher.background_phase:
+                            raise RuntimeError("Cache checkpoint does not match the publication phase")
+                        publisher.phase = request["phase"]
+                        publisher.retry_failures = 0
+                        publisher.next_background_upload = 0.0
+                    collect_queue(directory, publishers)
+                    for tier, publisher in publishers.items():
+                        publisher.reconcile()
+                        publisher.upload(drain=True)
                     response = directory / "responses" / active_request.name
                     active_request.unlink()
-                    reply = {"result": "success"}
+                    reply = {"result": "success", "tiers": list(publishers)}
                     if request["finish"]:
-                        if publisher.dry_run:
-                            reply["dryRunCandidate"] = publisher.upgrade["head"]
+                        reply["dryRuns"] = {
+                            name: p.upgrade["head"] for name, p in publishers.items() if p.dry_run
+                        }
                         atomic_json(directory / "status.json", {"result": "success"})
                         final_response = response
                     # The caller may stop the publisher as soon as the response is visible.
@@ -689,14 +802,16 @@ def serve(state):
                     active_request = None
                     if request["finish"]:
                         return
-                    publisher.phase = publisher.background_phase
+                    for publisher in publishers.values():
+                        publisher.phase = publisher.background_phase
                     next_poll = time.monotonic() + 1.0
                 else:
                     now = time.monotonic()
                     if now >= next_poll:
-                        publisher.collect_queue()
-                        if publisher.pending and now >= publisher.next_background_upload:
-                            publisher.upload(drain=False)
+                        collect_queue(directory, publishers)
+                        for tier, publisher in publishers.items():
+                            if publisher.pending and now >= publisher.next_background_upload:
+                                publisher.upload(drain=False)
                         next_poll = time.monotonic() + 1.0
                     time.sleep(0.1)
         except BaseException as error:
@@ -706,8 +821,8 @@ def serve(state):
                 return
             phase = publisher.phase if publisher else "publisher-start"
             message = f"{type(error).__name__}: {error}"
-            record(state, {"kind": "cache-error", "phase": phase, "error": message})
-            failure = {"result": "failure", "error": message}
+            record(state, {"kind": "cache-error", "phase": phase, "tier": tier, "error": message})
+            failure = {"result": "failure", "error": message, "tiers": [tier]}
             try:
                 atomic_json(directory / "status.json", failure)
             finally:
@@ -724,39 +839,38 @@ def checkpoint(state, phase, *, finish=False):
     request_id = uuid.uuid4().hex + ".json"
     started = time.monotonic()
     returncode = 1
-    details = {}
+    reply = {}
     try:
         atomic_json(directory / "requests" / request_id, {"phase": phase, "finish": finish})
         response = directory / "responses" / request_id
         while not response.exists():
             status = json.loads((directory / "status.json").read_text())
             if status["result"] == "failure":
+                reply = status
                 raise RuntimeError(f"Cache publisher failed: {status['error']}; see publisher.log")
             if not publisher_running(state) and not response.exists():
                 status = json.loads((directory / "status.json").read_text())
                 if status["result"] == "failure":
+                    reply = status
                     raise RuntimeError(f"Cache publisher failed: {status['error']}; see publisher.log")
                 raise RuntimeError("Cache publisher exited before completing publication; see publisher.log")
             time.sleep(0.1)
         reply = json.loads(response.read_text())
         if reply["result"] == "failure":
             raise RuntimeError(f"Cache publisher failed: {reply['error']}; see publisher.log")
-        if "dryRunCandidate" in reply:
-            details["dryRunCandidate"] = reply["dryRunCandidate"]
         returncode = 0
         if finish:
             (directory / "post-build-hook").unlink(missing_ok=True)
     finally:
-        record(
-            state,
-            {
-                "kind": "cache-checkpoint",
-                "phase": phase,
-                **details,
-                "seconds": time.monotonic() - started,
-                "returncode": returncode,
-            },
-        )
+        elapsed = time.monotonic() - started
+        for tier in reply.get("tiers", ["public"]):
+            event = {
+                "kind": "cache-checkpoint", "phase": phase, "tier": tier,
+                "seconds": elapsed, "returncode": returncode,
+            }
+            if tier in reply.get("dryRuns", {}):
+                event["dryRunCandidate"] = reply["dryRuns"][tier]
+            record(state, event)
 
 
 def stop_publisher(state):
@@ -816,8 +930,10 @@ def configure_client(state, *, publish=False):
 
     subs = list(cache_cfg.get("readSubstituters") or [])
     keys = list(cache_cfg.get("trustedPublicKeys") or [])
-    target_uri = (cache_cfg.get("targetUri") or "").rstrip("/")
-    offline = publish and target_unreachable(state, manifest)
+    targets = {
+        (cfg.get("targetUri") or "").rstrip("/"): publish and target_unreachable(state, manifest, tier)
+        for tier, cfg in cache_targets(cache_cfg).items()
+    }
     parsed_netrc = netrc.netrc(str(netrc_path)) if netrc_path.exists() else None
 
     active_subs = []
@@ -844,7 +960,7 @@ def configure_client(state, *, publish=False):
                     auth_header = {"Authorization": f"Basic {encoded}"}
 
         req = urllib.request.Request(cleaned + "/nix-cache-info", headers=auth_header)
-        if offline and cleaned == target_uri:
+        if targets.get(cleaned):
             if not auth_header:
                 raise RuntimeError("Missing credentials for the target cache")
             continue
@@ -857,7 +973,7 @@ def configure_client(state, *, publish=False):
         except HTTPError as error:
             if (
                 not publish
-                and cleaned == target_uri
+                and cleaned in targets
                 and (
                     error.code in (401, 403, 404)
                     or (error.code == 500 and _ghcr_package_missing(cleaned, auth_header))

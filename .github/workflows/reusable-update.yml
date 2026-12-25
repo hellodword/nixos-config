@@ -160,7 +160,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime, evaluate manifest, and configure caches
         if: steps.init.outputs.changed == 'true'
@@ -175,6 +175,8 @@ jobs:
         id: oranc-export
         if: steps.init.outputs.changed == 'true' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && steps.oranc-restore.outputs.cache-hit != 'true'
         continue-on-error: true
+        env:
+          ORANC_SIGNING_KEY: ${{ secrets.signing-key }}
         run: bash "${{ steps.infra.outputs.runner }}" export-oranc
 
       - name: Save oranc bootstrap cache
@@ -183,7 +185,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Run pre-check hook
         if: steps.init.outputs.changed == 'true' && inputs.pre-check != ''
@@ -192,7 +194,7 @@ jobs:
           HOOK_COMMAND: ${{ inputs.pre-check }}
         run: bash "${{ steps.infra.outputs.runner }}" exec-hook
 
-      - name: Build Stage 1 non-VM groups, publish cache, and plan VMs
+      - name: Build Stage 1 non-VM groups, plan VMs, and publish cache
         id: stage1
         if: steps.init.outputs.changed == 'true'
         env:
@@ -263,6 +265,21 @@ jobs:
             apply \
             --expected-head "$EXPECTED_COMMIT_SHA"
 
+      - name: Check candidate fast-forward before VM execution
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          target="refs/remotes/origin/$DEFAULT_BRANCH"
+          auth="$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 -w0)"
+          GIT_AUTH_HEADER="AUTHORIZATION: basic $auth" \
+            git --config-env="http.${GITHUB_SERVER_URL}/.extraheader=GIT_AUTH_HEADER" \
+            fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:$target"
+          if ! git merge-base --is-ancestor "$target" HEAD; then
+            echo "::error::The update candidate can no longer fast-forward origin/$DEFAULT_BRANCH."
+            exit 1
+          fi
+
       - name: Initialize Stage 2 VM runner state
         id: init
         env:
@@ -280,7 +297,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime and configure caches
         env:
@@ -391,7 +408,7 @@ jobs:
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/nix-ci-oranc-cache
-          key: ${{ steps.host.outputs.oranc-key }}
+          key: signed-v2-${{ steps.host.outputs.oranc-key }}
 
       - name: Start CI runtime, configure read caches, and prepare exported jobs
         if: inputs.preflight != '' || inputs.release != '' || inputs.export-job != ''

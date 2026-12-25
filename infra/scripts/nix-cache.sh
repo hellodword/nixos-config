@@ -66,8 +66,8 @@ while (($# > 0)); do
       ;;
     --fragment-name)
       fragment_name=${2:-}
-      if [[ -z $fragment_name ]]; then
-        usage >&2
+      if [[ -z $fragment_name || $fragment_name == . || $fragment_name == .. || $fragment_name == *[/[:space:][:cntrl:]]* ]]; then
+        printf '%s\n' '--fragment-name requires a plain filename without whitespace or control characters.' >&2
         exit 2
       fi
       shift 2

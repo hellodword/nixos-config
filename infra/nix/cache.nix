@@ -35,6 +35,7 @@ let
   mkCacheConfig =
     {
       target ? null,
+      privateTarget ? null,
       extraRepositories ? [ ],
       listenAddress ? "172.17.0.1",
       ciListenAddress ? "127.0.0.2",
@@ -44,13 +45,23 @@ let
     }:
     let
       normalizedTarget = if target == null then null else normalizeRepo target;
+      normalizedPrivateTarget = if privateTarget == null then null else normalizeRepo privateTarget;
       normalizedExtras = map normalizeRepo extraRepositories;
-      allRepos = normalizedExtras ++ (if normalizedTarget != null then [ normalizedTarget ] else [ ]);
+      allRepos =
+        normalizedExtras
+        ++ builtins.filter (repo: repo != null) [
+          normalizedTarget
+          normalizedPrivateTarget
+        ];
 
       allTrustedKeys = dedupe (publicDefaults.trusted-public-keys ++ map (repo: repo.publicKey) allRepos);
 
       publicSettings = {
-        substituters = dedupe publicDefaults.substituters;
+        substituters = dedupe (
+          builtins.filter (
+            uri: privateTarget == null || builtins.match "https://.+" uri != null
+          ) publicDefaults.substituters
+        );
         trusted-public-keys = allTrustedKeys;
         require-sigs = true;
       };
@@ -72,8 +83,8 @@ let
           uri =
             if normalizedTarget != null then
               uriFor normalizedTarget
-            else if uris != [ ] then
-              builtins.head uris
+            else if normalizedExtras != [ ] then
+              uriFor (builtins.head normalizedExtras)
             else
               null;
           substituters = dedupe (publicDefaults.substituters ++ uris);
@@ -86,6 +97,7 @@ let
           };
         in
         {
+          privateUri = if normalizedPrivateTarget == null then null else uriFor normalizedPrivateTarget;
           inherit
             listen
             uri
@@ -100,6 +112,7 @@ let
     in
     {
       target = normalizedTarget;
+      privateTarget = normalizedPrivateTarget;
       extraRepositories = normalizedExtras;
       public = {
         settings = publicSettings;

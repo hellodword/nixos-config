@@ -156,7 +156,7 @@ cmd_init() {
 experimental-features = nix-command flakes
 sandbox = false
 accept-flake-config = false
-system-features = nixos-test benchmark big-parallel kvm
+system-features = nixos-test benchmark big-parallel
 max-jobs = 1
 cores = 0
 fallback = true
@@ -362,55 +362,53 @@ cmd_prepare_host() {
     esac
   done
 
-  local container_pid oranc_root metadata_json
+  local container_pid oranc_root scope_json
   local -a extra_docker_args=()
   resolve_workspace_env "$NIX_CI_PROJECT_DIR"
   date -u +%FT%TZ > "$NIX_CI_STATE/started"
   docker volume create "$NIX_CI_STORE_VOLUME" >/dev/null
 
-  if [[ "$need_kvm" == true ]]; then
-    if [[ -f "$NIX_CI_STATE/manifest.json" ]]; then
-      if ! jq -e 'any(.groups[]?; .kvm == true or .vm != null)' "$NIX_CI_STATE/manifest.json" >/dev/null; then
-        need_kvm=false
-      fi
-    else
-      metadata_json="$(
-        bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm \
-          --volume "$NIX_CI_STORE_VOLUME:/nix" \
-          --volume "$NIX_CI_PROJECT_DIR:/workspace:ro" \
-          --volume "$NIX_CI_STATE:/ci:ro" \
-          -- nix eval --no-update-lock-file --json "${NIX_CI_FLAKE_REF}#lib.ci.metadata"
-      )"
-      if jq -e --arg req_scope "${INPUT_SCOPE:-}" '
-        (.scopes[if $req_scope != "" then $req_scope else .defaultScope end]) as $s
-        | $s != null and (($s.vmGroups | length) == 0) and ($s.driverKvm != true)
-      ' <<<"$metadata_json" >/dev/null; then
-        need_kvm=false
-      fi
-    fi
+  df -h / /mnt || df -h /
+  sudo rm -rf -- \
+    /usr/local/lib/android \
+    /usr/share/dotnet \
+    /opt/ghc \
+    /usr/local/.ghcup \
+    /usr/share/swift \
+    /usr/local/share/boost
+  if [[ ! -f "$NIX_CI_STATE/swap" ]]; then
+    sudo fallocate -l 8G "$NIX_CI_STATE/swap"
+    sudo chmod 600 "$NIX_CI_STATE/swap"
+    sudo mkswap "$NIX_CI_STATE/swap"
+    sudo swapon "$NIX_CI_STATE/swap"
   fi
+  free -h
 
+  if [[ -f "$NIX_CI_STATE/manifest.json" ]]; then
+    scope_json="$(jq '{cache, driverKvm: any(.groups[]?; .kvm == true or .vm != null)}' "$NIX_CI_STATE/manifest.json")"
+  else
+    scope_json="$(
+      bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm \
+        --volume "$NIX_CI_STORE_VOLUME:/nix" \
+        --volume "$NIX_CI_PROJECT_DIR:/workspace:ro" \
+        --volume "$NIX_CI_STATE:/ci:ro" \
+        -- nix eval --no-update-lock-file --json "${NIX_CI_FLAKE_REF}#lib.ci.metadata" |
+        jq -ce --arg scope "${INPUT_SCOPE:-}" '.scopes[if $scope == "" then .defaultScope else $scope end]'
+    )"
+  fi
+  if ! jq -e '.driverKvm or (.vmGroups | length > 0)' <<<"$scope_json" >/dev/null; then
+    need_kvm=false
+  fi
   if [[ "$need_kvm" == true ]]; then
-    df -h / /mnt || df -h /
-    sudo rm -rf -- \
-      /usr/local/lib/android \
-      /usr/share/dotnet \
-      /opt/ghc \
-      /usr/local/.ghcup \
-      /usr/share/swift \
-      /usr/local/share/boost
-    if [[ ! -f "$NIX_CI_STATE/swap" ]]; then
-      sudo fallocate -l 8G "$NIX_CI_STATE/swap"
-      sudo chmod 600 "$NIX_CI_STATE/swap"
-      sudo mkswap "$NIX_CI_STATE/swap"
-      sudo swapon "$NIX_CI_STATE/swap"
-    fi
-    free -h
     sudo modprobe kvm
     test -c /dev/kvm
     sudo chmod 666 /dev/kvm
     extra_docker_args+=(--device /dev/kvm)
+    printf 'extra-system-features = kvm\n' >> "$NIX_CI_STATE/nix-base.conf"
   fi
+  cp "$NIX_CI_STATE/nix-base.conf" "$NIX_CI_STATE/nix.conf"
+  jq -r '"extra-trusted-public-keys = " + ((.cache.trustedPublicKeys // []) | join(" "))' \
+    <<<"$scope_json" >> "$NIX_CI_STATE/nix.conf"
 
   bash "$NIX_CI_INFRA_DIR/ci/container.sh" --detach --name "$NIX_CI_CONTAINER" \
     "${extra_docker_args[@]}" \
@@ -441,7 +439,8 @@ cmd_bootstrap_oranc() {
     docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 expected_oranc="$(cat /ci/oranc-root)"
 if compgen -G '/oranc-cache/*.narinfo' > /dev/null; then
-  if ! nix copy --from file:///oranc-cache --no-check-sigs "$expected_oranc"; then
+  if ! NIX_USER_CONF_FILES=/ci/nix.conf nix copy --from file:///oranc-cache --option require-sigs true "$expected_oranc"; then
+    find /oranc-cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
     echo '::warning::Unable to import the oranc cache; continuing with normal Nix build.'
   fi
 fi
@@ -453,7 +452,7 @@ BASH
 }
 
 cmd_export_oranc() {
-  local closure_bytes host_uid host_gid archive_bytes
+  local closure_bytes host_uid host_gid archive_bytes signing_key
   read -r _ closure_bytes < "$NIX_CI_STATE/oranc-size"
   if (( closure_bytes > ORANC_CACHE_MAX_BYTES )); then
     echo 'skip-reason=Runtime closure exceeds the size limit' >> "$GITHUB_OUTPUT"
@@ -461,14 +460,36 @@ cmd_export_oranc() {
   fi
   host_uid="$(id -u)"
   host_gid="$(id -g)"
-  docker exec -i \
-    --env HOST_UID="$host_uid" \
-    --env HOST_GID="$host_gid" \
-    "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-rm -rf /oranc-cache/*
-nix copy --to "file:///oranc-cache?compression=none" "$(cat /ci/oranc-root)"
+  signing_key="$(effective_signing_key)"
+  ORANC_SIGNING_KEY="$signing_key" \
+    bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i --network none \
+      --volume "$NIX_CI_STORE_VOLUME:/nix" \
+      --volume "$NIX_CI_STATE:/ci:ro" \
+      --volume "$NIX_CI_INFRA_DIR:/infra:ro" \
+      --volume "$NIX_CI_ORANC_CACHE:/oranc-cache" \
+      --env ORANC_SIGNING_KEY \
+      --env HOST_UID="$host_uid" \
+      --env HOST_GID="$host_gid" \
+      -- bash -euo pipefail <<'BASH'
+export PATH="$(cat /ci/tools)/bin"
+oranc_root="$(cat /ci/oranc-root)"
+find /oranc-cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+if [[ -n "$ORANC_SIGNING_KEY" ]]; then
+  printf '%s' "$ORANC_SIGNING_KEY" | nix store sign --recursive --key-file /dev/stdin "$oranc_root"
+  unset ORANC_SIGNING_KEY
+fi
+cd /infra/ci
+signed="$(python3 -sEB -c 'import cache, sys; print(cache.closure_signed(sys.argv[1]))' "$oranc_root")"
+if [[ "$signed" != True ]]; then
+  exit 0
+fi
+nix copy --to "file:///oranc-cache?compression=none" "$oranc_root"
 chown -R "$HOST_UID:$HOST_GID" /oranc-cache
 BASH
+  if ! compgen -G "$NIX_CI_ORANC_CACHE/*.narinfo" >/dev/null; then
+    echo 'skip-reason=Runtime closure lacks trusted signatures' >> "$GITHUB_OUTPUT"
+    return 0
+  fi
   archive_bytes="$(du -sb "$NIX_CI_ORANC_CACHE" | cut -f1)"
   echo "archive-bytes=$archive_bytes" >> "$GITHUB_OUTPUT"
   if (( archive_bytes > ORANC_CACHE_MAX_BYTES )); then
@@ -561,7 +582,7 @@ cmd_setup_cache() {
     SKIP_INITIALIZE="$skip_initialize" \
       bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i \
         --volume "$NIX_CI_STORE_VOLUME:/nix:ro" \
-        --volume "$NIX_CI_PROJECT_DIR:/workspace:ro" \
+        --volume "$NIX_CI_INFRA_DIR:/infra:ro" \
         --volume "$NIX_CI_STATE:/ci:ro" \
         --env ORANC_USERNAME \
         --env ORANC_PASSWORD \
@@ -569,22 +590,15 @@ cmd_setup_cache() {
         --env SKIP_INITIALIZE \
         -- bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
-export PYTHONNOUSERSITE=1
-expected="$(jq -r '.cache.publicKey' /ci/manifest.json)"
-actual="$(printf '%s' "$ORANC_SIGNING_KEY" | nix key convert-secret-to-public)"
-if [[ "$actual" != "$expected" ]]; then
-  echo 'NIX_CACHE_SIGNING_KEY does not match the declared cache public key.' >&2
-  exit 1
-fi
-if [[ "$SKIP_INITIALIZE" != true ]]; then
-  repository="$(jq -r '.cache.repository' /ci/manifest.json)"
-  registry="$(jq -r '.cache.registry // "ghcr.io"' /ci/manifest.json)"
-  flags=()
-  if [[ -f /ci/cache/unreachable.json ]] && jq -e '.upgrade != null' /ci/manifest.json >/dev/null; then
-    flags+=(--dry-run)
-  fi
-  timeout 60 "$(cat /ci/oranc)" push --registry "$registry" --repository "$repository" --parallel 1 "${flags[@]}" initialize --priority 41
-fi
+cd /infra/ci
+python3 -sEB - <<'PY'
+import os
+from pathlib import Path
+
+import cache
+
+cache.initialize_targets(Path("/ci"), skip_initialize=os.environ["SKIP_INITIALIZE"] == "true")
+PY
 BASH
   fi
 
@@ -640,10 +654,13 @@ cmd_start_runtime() {
 start_publisher_if_enabled() {
   local group_name="${1:-}"
   local signing_key cache_mode
+  publish_flag=false
   signing_key="$(effective_signing_key)"
   cache_mode="$(jq -r '.cache.mode // "none"' "$NIX_CI_STATE/manifest.json")"
   if [[ -z "$signing_key" || "$cache_mode" != "incremental" ]]; then
-    printf 'false'
+    return 0
+  fi
+  if [[ -f "$NIX_CI_STATE/cache/status.json" ]] && jq -e '.result == "success"' "$NIX_CI_STATE/cache/status.json" >/dev/null; then
     return 0
   fi
 
@@ -670,34 +687,28 @@ if [[ -n "${GROUP_NAME:-}" ]]; then
 fi
 nix-ci cache start --state /ci "${extra_args[@]}"
 BASH
-  printf 'true'
+  publish_flag=true
 }
 
 cmd_run_stage1() {
   local publish_flag vm_groups has_vms
-  publish_flag="$(start_publisher_if_enabled)"
+  start_publisher_if_enabled
 
   docker exec -i \
     --env PUBLISH_CACHE="$publish_flag" \
     "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
-extra_args=(--mode non-vm --github-actions)
-if [[ "$PUBLISH_CACHE" == true ]]; then
-  extra_args+=(--publish)
+nix-ci run-groups --state /ci --mode non-vm --github-actions
+nix-ci plan-vms --state /ci --output-json /ci/vm-plan.json
+if [[ "$PUBLISH_CACHE" == true ]] && ! jq -e '.result == "success"' /ci/cache/status.json >/dev/null; then
+  nix-ci cache checkpoint --state /ci --phase publish-dependencies --finish
 fi
-nix-ci run-groups --state /ci "${extra_args[@]}"
 BASH
 
   if [[ "$publish_flag" == true ]]; then
     docker rm -f "$NIX_CI_PUBLISHER" >/dev/null 2>&1 || true
   fi
-
-  docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-export PATH="$(cat /ci/tools)/bin"
-export PYTHONNOUSERSITE=1
-nix-ci plan-vms --state /ci --output-json /ci/vm-plan.json
-BASH
 
   vm_groups="$(jq -c '.uncachedGroups' "$NIX_CI_STATE/vm-plan.json")"
   has_vms="$(jq -r 'if (.uncachedGroups | length) > 0 then "true" else "false" end' "$NIX_CI_STATE/vm-plan.json")"
@@ -744,7 +755,7 @@ export PYTHONNOUSERSITE=1
 nix-ci instantiate --state /ci --project-dir /workspace --group "$GROUP_NAME"
 BASH
 
-  publish_flag="$(start_publisher_if_enabled "$GROUP_NAME")"
+  start_publisher_if_enabled "$GROUP_NAME"
 
   docker exec -i \
     --env GROUP_NAME="$GROUP_NAME" \
@@ -937,6 +948,7 @@ cmd_teardown() {
     evaluation.jsonl \
     publication-paths.jsonl \
     published-paths.json \
+    private-published-paths.json \
     publisher.log \
     resources.jsonl \
     monitor.log \

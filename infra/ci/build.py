@@ -105,8 +105,22 @@ def resolve_prepared_entries(entries):
     return active, bypassed, elapsed
 
 
-def record_target(state, target, upgrade):
+def previous_targets(state, context):
+    """Carry measured work across attempts of the same group and candidate."""
+    return {
+        (event["drv"], tuple(sorted(event["outputs"]))): event
+        for event in read_records(state / "timings.jsonl")
+        if event["kind"] == "target"
+        and all(event.get(key) == context.get(key) for key in ("pass", "phase", "candidate"))
+    }
+
+
+def record_target(state, target, upgrade, previous):
     """Check reused VM outputs and mixed-check results before reporting success."""
+    prior = previous.get((target["drv"], tuple(sorted(target["outputs"]))), {})
+    for key in ("buildSeconds", "restoreSeconds"):
+        if prior.get(key) is not None:
+            target[key] = prior[key] + (target[key] or 0)
     if upgrade and target["success"]:
         name = target["name"]
         allowed = upgrade["warnings"].get(name)
@@ -186,6 +200,7 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
             context = {"pass": pass_name, "phase": group_name, "attempt": uuid.uuid4().hex}
             if upgrade:
                 context.update(candidate=upgrade["head"], stage="build")
+            previous = previous_targets(state, context)
             record(state, {**context, "kind": "build-start", "started": started, "log": ""})
             try:
                 collect_vm_evidence(
@@ -212,6 +227,7 @@ def plan_vms(*, state, pass_name="candidate", output_json=None):
                         "restoreSeconds": restore_seconds,
                     },
                     upgrade,
+                    previous,
                 )
             record(
                 state,
@@ -359,6 +375,7 @@ def run_build(
     context = {"pass": pass_name, "phase": phase, "attempt": uuid.uuid4().hex}
     if upgrade:
         context.update(candidate=upgrade["head"], stage="vm" if any(e.get("vm") for e in entries) else "build")
+    previous = previous_targets(state, context)
     log_path = Path("logs") / pass_name / phase / (context["attempt"] + ".log")
     console_log = state / log_path
     console_log.parent.mkdir(parents=True, exist_ok=True)
@@ -538,7 +555,7 @@ def run_build(
                 "buildSeconds": None,
                 "restoreSeconds": bypassed_entries[entry_key],
             }
-            record(state, result)
+            record_target(state, result, upgrade, previous)
             continue
 
         outputs_set = set(entry["outputs"])
@@ -578,7 +595,7 @@ def run_build(
             "restoreSeconds": sum(a.get("stop", end) - a["start"] for a in restored) if restored else None,
         }
         try:
-            record_target(state, result, upgrade)
+            record_target(state, result, upgrade, previous)
         except RuntimeError:
             if returncode:
                 record(state, batch)

@@ -190,6 +190,11 @@ def format_explain(metadata, *, project_dir=None):
                 f"      Cache target: {cache.get('registry', 'ghcr.io')}/{cache['repository']} "
                 f"({cache['publicKey']})"
             )
+            if private := cache.get("private"):
+                lines.append(
+                    f"      Private cache target: {private['registry']}/{private['repository']} "
+                    f"({private['publicKey']})"
+                )
             subs = cache.get("readSubstituters") or []
             lines.append(f"      Substituters: {', '.join(subs) if subs else 'none'}")
         else:
