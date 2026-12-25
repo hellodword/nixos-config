@@ -17,27 +17,27 @@
 
 **只有本仓库的三个更新通道显式传入 `upgrade: true`。** `remote` 使用 `remote` 作用域，两个 laptop 通道都使用 `laptop` 作用域。手动和定时更新执行同一套判定。本地 `checks.*`、`nix-ci verify`、`Verify and cache` 和独立规则源检查保持严格。可复用工作流的 `upgrade` 默认为 `false`。
 
-每个通道默认要求全部目标通过，只有明确声明的行为差异可以告警。两个 laptop 通道都必须构建真实的 `laptop2` 系统、Home Manager 和开发环境。独立在线检查发现规则源下载失败或客户端不兼容可告警，候选实际使用的规则快照仍须编译和验证。两个作用域都要求 `vps` 通过，`remote` 还须通过 `vm-vps`。
+每个通道默认要求全部目标通过，只有明确声明的行为差异可以告警。两个 laptop 通道都必须构建真实的 `laptop2` 系统、Home Manager 和开发环境。独立在线检查发现规则源下载失败或客户端不兼容可告警，候选实际使用的规则快照仍须编译和验证。`laptop` 与 `remote` 分别锁定各自的 `nixpkgs` 与 `nixpkgs-remote` 输入，因此两个作用域（含 `laptop-base` 更新通道）都要求跨版本协议检查 `vps` 通过，确保客户端与服务端包集独立推进时始终保持协议兼容；`remote` 还须通过 `vm-vps`。第三方预编译缓存源（如兄弟仓库独立锁定的上游二进制缓存输入）按缓存命中需求保持各自独立的 `nixpkgs` 锁定。
 
-格式与一般静态检查、部分界面表现、缓存复用效率、耗时统计和诊断展示可告警。同一服务出现告警后，访问控制、数据恢复等必过行为仍须独立验证。未声明的失败、夹具失效、整体超时或缺少必过证据都会阻止合并。具体边界见[检查入口](validation.md#检查入口)和 [VM 场景](validation.md#vm-场景的分工)。
+格式与一般静态检查、部分界面表现、缓存复用效率、耗时统计和诊断展示可告警。同一服务出现告警后，访问控制、数据恢复等必过行为仍须独立验证。未声明的失败、未显式放行的 `unittest` 跳过、夹具失效、整体超时或缺少必过证据都会阻止合并。具体边界见[检查入口](validation.md#检查入口)和 [VM 场景](validation.md#vm-场景的分工)。
 
 ### 独立更新通道与快进合并规则
 
-更新通道声明输入归属、验证作用域和锁文件范围。`ignoreOnlyInputs` 中的输入随同通道其他输入的实质变更一并合入。跟随输入随目标推进，手动输入由维护者单独更新。
+更新通道声明输入归属、验证作用域和锁文件范围；根 `flake.lock` 与 `./infra/flake.lock` 的共享直接输入在求值阶段强制校验修订与 `narHash` 一致，多目标锁文件更新中途失败时完整回滚工作树。下游仓库更新 `core`（`?dir=infra`）输入时对比新旧 `infra/` 子树内容（含 `infra/flake.lock`），若 `infra/` 子树无变化则直接跳过无效锁提交，并将每日定时更新顺延至本仓晚间流水线完成之后（`01:17 UTC` / `01:47 UTC`）。`ignoreOnlyInputs` 中的输入随同通道其他输入的实质变更一并合入。跟随输入随目标推进，手动输入由维护者单独更新。
 
 `nix-ci update prepare` 只在通道允许的锁文件内出现实质变更时生成候选提交和 `update/candidate.bundle`。例如 `laptop-addons` 只有 GeoIP、Geosite 快照变化时直接结束。全部必过项和可选 `preflight` 通过后，`nix-ci update merge` 核对远端 `refs/heads/master`。
 
-- 远端仍在候选基线 `base` 时，推送 `automation/flake-update-<lane>-*` 临时分支，创建附带验证链接的 PR，以 `force=false` 原子快进默认分支并清理临时分支。
+- 远端仍在候选基线 `base` 时，推送 `automation/flake-update-<lane>-*` 临时分支，创建（或复用仍处于 `OPEN` 状态的同分支 PR，拒绝复用已 `CLOSED` 的历史 PR）附带验证链接与本次触发软告警（`warnings`）摘要的 PR，以 `force=false` 原子快进默认分支并清理临时分支。
 - 远端已在候选 `head` 时，幂等确认合并并清理残留分支。
-- 远端已前进到其他提交时，拒绝过期候选，清理已创建的临时 PR 和分支并以非零状态退出。重新运行对应通道即可从新基线准备候选。
+- 远端已前进到其他提交或任务中途失败时，拒绝过期候选（Stage 2 启动 KVM 组前亦预先校验候选仍可快进目标分支），清理已创建的临时 PR 和 `automation/*` 远端分支并以非零状态退出。重新运行对应通道即可从新基线准备候选。
 
 ## 三阶段分布式流水线与容器隔离
 
 ### 单租户信任边界与容器配额
 
-两条工作流只处理默认分支的推送、定时任务和维护者手动触发的运行，不执行外部 PR 提交的代码。构建和发布容器共用宿主 Docker 守护进程，适用于可信工作区。旁路容器限制发布资源和写凭据的传递范围。
+工作流刻意采用仅 `master` 单租户运行模型，只处理默认分支的推送、定时任务和维护者手动触发的运行，不设置 `pull_request` 触发器（不信任 GitHub Actions `pull_request` 上下文对缓存、令牌与宿主机资源的隔离边界）。构建和发布容器共用宿主 Docker 守护进程，适用于单租户可信工作区。旁路容器限制发布资源和写凭据的传递范围。
 
-各阶段使用独立的 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 状态目录、Docker 卷和容器。需要 KVM 时清理冗余 SDK、挂载 8 GiB swap 和 `/dev/kvm`。Runner 持续采样资源，`teardown` 汇总诊断、卸载 swap 并销毁容器和 `/nix` 卷。
+各阶段使用独立的 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 状态目录、Docker 卷和容器。Runner 统一清理冗余大体积 SDK 并挂载 8 GiB swap，具备 `/dev/kvm` 时直通给容器。Runner 持续采样资源，`teardown` 汇总诊断、卸载 swap 并销毁容器和 `/nix` 卷。
 
 构建容器以只读方式挂载工作树 `/workspace` 和 Git 配置，另挂载 `/nix`、`/ci`、`/build` 和 `/oranc-cache`。文件描述符限制为 `nofile=65536:1048576`。`NIX_USER_CONF_FILES=/ci/nix.conf` 配置单用户 Nix，使用 `sandbox = false`、`max-jobs = 1`、`require-sigs = true`。`NIX_CONFIG` 提供 GitHub 输入访问令牌。本地 `oranc` 代理监听 `127.0.0.2:37515`，读取缓存所需的 `/ci/oranc.netrc` 权限为 `0600`，结束时删除。
 
@@ -51,9 +51,9 @@
 | Stage 2 `vm` | 每个未命中组使用独立 KVM Runner，矩阵设置 `fail-fast: false`。更新时先校验并检出候选 bundle，再用 `nix-ci instantiate --group <group>` 实例化本组并核对清单中的 `.drv`。按需恢复或构建依赖，以 `maxJobs = 1` 执行本组，上传计时片段和诊断 |
 | Stage 3 `finalize` | 更新时先校验并检出候选。`nix-ci report merge-timings` 合并记录，`nix-ci report verify` 核验必过目标，`nix-ci report summary` 生成摘要。验收通过后按配置执行合并前检查、合并和合并后发布或导出 |
 
-阶段间传递 `infra/`、`infra-rev`、`manifest.json`、`evaluation.jsonl` 和 `timings.jsonl`。更新时还传递 `update/` 下的候选记录和 bundle。传输制品不含 NAR。`oranc` 的启动缓存单独使用 Actions Cache，默认分支未命中且归档不超过 512 MiB 时回写。
+阶段间传递 `infra/`、`infra-rev`、`manifest.json`、`evaluation.jsonl` 和 `timings.jsonl`。更新时还传递 `update/` 下的候选记录和 bundle。传输制品不含 NAR。`oranc` 的启动缓存单独使用 `signed-v2-*` Actions Cache：默认分支未命中且归档不超过 512 MiB 时，先以 `ORANC_SIGNING_KEY` 完成签名再回写归档，恢复阶段全程保持 Nix 签名校验。Stage 1 旁路缓存发布器持续运行至 `plan-vms`（含回退补建的 `.driver`）结束后再完成排空与停止，重试目标的耗时按累计真实构建时间归因。
 
-更新工作流用 `nix-ci evaluate --upgrade` 读取 `lib.ci.upgradeScopes`。声明告警的检查从同一份源码生成独立 derivation，成功后在输出根目录写入 `upgrade-result.json`，零告警也要有结果。其余目标复用严格检查。执行器将结果记入 `timings.jsonl`，按初始求值、候选、阶段和每组最新一次构建核对作业名、`.drv`、输出路径及允许的告警。两个作用域都须有缓存和更新流程的前置检查结果，laptop 还须有在线规则检查结果。
+声明告警的检查统一采用单一底层执行 derivation（`rawCheck`），在输出目录写入 `upgrade-result.json`；严格 `checks.*` 以零构建开销的本地 `runCommandLocal` 门禁校验 `warnings == []`，使 `update.yml`、`ci.yml` 与本地构建 100% 共享同一套执行产物与二进制缓存。更新工作流用 `nix-ci evaluate --upgrade` 读取 `lib.ci.upgradeScopes`，执行器将结果记入 `timings.jsonl`，按初始求值、候选、阶段和每组最新一次构建核对作业名、`.drv`、输出路径及允许的告警。两个作用域都须有缓存和更新流程的前置检查结果，laptop 还须有在线规则检查结果。
 
 VM 组只有在全部输出已可用时才能移出矩阵。远端命中须实际恢复并通过 Nix 签名和内容校验。升级时，本地或并发复用的 VM 和声明告警的检查还会运行 `nix-store --verify-path`。恢复后照常读取验收结果。缓存无法恢复时可转入构建，结果缺失、损坏、来源不明或与清单冲突时验收失败。
 
@@ -83,5 +83,5 @@ Nix 随后给出的具体原因写入 `timings.jsonl` 中 `build` 记录的可�
 
 1. 在公开仓库 **Settings → Actions → General** 允许 GitHub 官方 Actions，并勾选允许工作流创建与批准 PR。
 2. 按 [构建缓存签名密钥](cache.md#签名密钥管理) 生成密钥对，将公钥写入 `infra/nix/cache-identity.json`，私钥写入仓库 Actions Secret `NIX_CACHE_SIGNING_KEY`。
-3. 推送或手动在 `master` 运行一次 **Verify and cache**。首次发布会自动创建 GHCR 缓存 package、写入 `nix-cache-info`，并默认启用 `Inherit access from source repository`（源仓库自动具备管理与写入权限）。
-4. 若新建缓存 package 默认可见性为私有，打开 GitHub **Packages → 缓存 package → Package settings** 将可见性设为 **Public**，供外部客户端匿名读取。
+3. 推送或手动在 `master` 运行一次 **Verify and cache**。首次发布会自动创建公开缓存 package（`*-cache`）与私有受限缓存 package（`*-cache-private`）、写入 `nix-cache-info`，并默认启用 `Inherit access from source repository`（源仓库自动具备管理与写入权限）。
+4. 打开 GitHub **Packages → Package settings** 核对可见性：将公开缓存 `*-cache` 设为 **Public**（供外部客户端匿名读取），并确认私有缓存 `*-cache-private` 保持 **Private**（仅凭具备 `read:packages` 权限的令牌或同仓库 Actions 访问）。

@@ -48,9 +48,9 @@ systemctl status site-dns site-dns-race-cn site-dns-race-global sing-box site-ne
 
 `network-policy check` 和 `apply` 都在 `/run/site-network-policy/.lock` 之外生成并校验候选策略。临时 systemd 服务使用 `DynamicUser=yes`、独立网络命名空间和只读输入，运行 dnsdist 与 sing-box 的原生校验。缺少 provider 文件时使用仅供 schema 校验的节点。`site.network.policyReadOnlyPaths` 中的绝对路径同时只读挂载到校验服务和 `sing-box.service`。
 
-`check` 打印片段顺序、规则和出口。`apply` 取得同一把锁，原子切换 `/run/site-network-policy/current`，按各服务配置的哈希与运行状态决定重启范围。仅节点内容变化时，健康且配置相同的 DNS 进程继续运行。校验失败保留生效代次，校验日志写入仅 root 可读的 `last-prepare.log`。激活失败时，控制进程尝试恢复上一代策略和服务，错误详情保存在同目录的 `last-error.log` 和 `last-error.json`。
+`check` 打印片段顺序、规则和出口。`apply` 在锁外完成候选校验后取得 `.lock`，先核对校验期间生效代次未被并发更新覆盖（若发生变化则重新基于最新状态校验），再原子切换 `/run/site-network-policy/current`，按各服务配置的哈希与运行状态决定启动和重启范围（含自动拉起处于 `inactive` 的已启用 DNS 单元并等待就绪，仅节点内容变化且已处于健康运行态的 DNS 进程继续保持不中断）。校验失败保留生效代次，校验日志写入仅 root 可读的 `last-prepare.log`。激活失败时，控制进程尝试恢复上一代策略和服务，错误详情保存在同目录的 `last-error.log` 和 `last-error.json`。
 
-`network-lockdown disconnect` 和 `network-lockdown connect` 分别调用 `network-policy lockdown disconnect` 和 `network-policy lockdown connect`，将 `/run/site-network-policy/intent.json` 的 `connected` 字段设为 `false` 或 `true`。本次开机默认请求连接。命令成功返回 `0`，运行失败返回 `1`，参数错误返回 `2`。手动操作、策略激活和链路观察器共用 `.lock` 串行协调隧道与代理状态。观察器在锁内发布 `/run/site-network-underlay/underlay.json`，释放锁后调用 `network-policy reconcile-runtime`，由它在同一把锁内读取最新状态。
+`network-lockdown disconnect` 和 `network-lockdown connect` 分别调用 `network-policy lockdown disconnect` 和 `network-policy lockdown connect`，将 `/run/site-network-policy/intent.json` 的 `connected` 字段设为 `false` 或 `true`。本次开机默认请求连接。命令成功返回 `0`，运行失败返回 `1`，参数错误返回 `2`。手动操作、策略激活和链路观察器共用 `.lock` 串行协调隧道与代理状态。观察器在锁内发布 `/run/site-network-underlay/underlay.json`，释放锁后调用 `network-policy reconcile-runtime`（若瞬态对账失败则记录日志并按 1 秒周期重试，不使观察守护进程崩溃退出），由它在同一把锁内读取最新状态。
 
 `site-network-underlay.service` 使用 `underlay.py` 监听 `ip monitor link address route`。它先筛出链路可用且具有对应地址族有效 `scope global` 地址的物理网卡，排除 tentative、deprecated 和 dadfailed 地址，再从主路由表选默认路由。同一地址族按 metric、接口名排序，双栈时优先选 IPv4。探测出错保留上次结果，1 秒后重试，无需等待新链路事件。成功探测且没有可用路由时发布 JSON `null`。
 
@@ -259,9 +259,10 @@ VPS 生成的移动 sing-box 订阅引用 `remote` 规则集，Shadowrocket 配�
 
 ## 私网开发访问与公网入站
 
-laptop profile 启用 `site.network.localAccess.enable`，统一作用于宿主服务与 Docker 发布端口：
+laptop profile 启用 `site.network.localAccess.enable`，统一作用于宿主服务与 Docker 发布端口，体现个人移动工作站的信任与使用边界：
 
-- **RFC1918 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、Tailnet 与普通 Docker bridge**：允许双向原生通信及访问宿主监听的 TCP/UDP 服务（含局域网 mDNS/KDE Connect 发现与 `10800` 显式代理）；IPv6 私网不套用宽松放行。
+- **RFC1918 IPv4（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）、Tailnet 与受管非隔离 Docker bridge（`@docker_bridges`，含 `docker0`、`br-site-direct` 及普通 Compose 网桥）**：允许双向原生通信及访问宿主监听的 TCP/UDP 服务（含局域网 mDNS/KDE Connect 发现、`10800` 显式代理、`19990` 本地通知入口及任意临时开发端口）；局域网与 Tailnet 设备共用上述入口属于维护者显式接受的个人网络边界，IPv6 私网不套用宽松放行。
+- **多级私网路由可达性（`pref 92`）**：`site-local-routes` 以幂等 `protocol 99` 策略路由将发往 RFC1918、IPv4 组播与受限广播的流量在优先级 `92` 交由主路由表 `main` 选路，刻意不加 `suppress_prefixlength 0`，使笔记本位于二级子路由下时仍能经当前物理网关正常访问上级主路由、光猫等跨网段内网管理地址。
 - **公网来源**：仅放行 `networking.firewall.allowedTCPPorts` / `allowedUDPPorts`（及对应接口规则）显式声明的宿主端口；Docker `-p 8443:443` 按宿主端口 `8443` 判定。
 
 ## 明文 DNS 接管与加密竞速

@@ -30,7 +30,7 @@ site-notify send --channel bark --channel wecom --title '结果' '中文正文'
 
 `bark`、`site-notify` 和备份通知使用 `/run/site-notifications/send.sock`，由 root 和 `site-notifications` 组访问。
 
-网络入口默认监听 `0.0.0.0:19990`，可通过 `site.notifications.listenAddress` 和 `site.notifications.port` 调整。HTTP 免认证，能连接该入口的客户端即可发送，包括本机进程；网络访问范围遵循[私网访问策略](network.md#私网开发访问与公网入站)。
+网络入口默认监听 `0.0.0.0:19990`，可通过 `site.notifications.listenAddress` 和 `site.notifications.port` 调整。HTTP 免认证为个人工作站有意设计，便于局域网设备、Tailnet 节点及本机开发容器无额外密钥直接推送提醒；凭据与投递目标完全固定在服务端 SOPS 配置内，网络可达范围遵循[私网访问策略](network.md#私网开发访问与公网入站)。
 
 两个入口均以 `POST /notify/local` 接收受限通知 JSON（允许字段为 `body`、`title`、`tag`/`tags`、`type`、`format`、`template`，拒绝动态传入目标 URL 或附件）。局域网客户端使用宿主的实际地址，例如：
 

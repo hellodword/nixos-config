@@ -230,9 +230,9 @@ ssh "$ssh_host" 'systemctl reboot'
 
 ### 节点可选模块（`nodes.<节点>.modules`）
 
-- **`modules/vps/http-origin.nix`（Cloudflare TCP 80 回源）**：在 `secrets.<节点>-http-origin-prefix` 声明 `/随机UUID`（匹配 `^/[A-Za-z0-9_-]+$`），`prepare.py` 将其纳入节点 `release` 计算并通过 Colmena 下发，服务经 `LoadCredential` 读取。Nginx 在 TCP 80 仅将匹配该秘密前缀的路径（保留子路径、查询参数、WebSocket 与 `CF-Connecting-IP`）反代至本机 `127.0.0.1:8080`，其余路径返回 `404`；防火墙仅放行锁定的 Cloudflare IPv4/IPv6 地址段访问 TCP 80（同时丢弃来自 Cloudflare 地址段的 TCP/UDP 443）。
+- **`modules/vps/http-origin.nix`（Cloudflare TCP 80 回源）**：在 `secrets.<节点>-http-origin-prefix` 声明 `/随机UUID`（匹配 `^/[A-Za-z0-9_-]+$`），`prepare.py` 将其纳入节点 `release` 计算并通过 Colmena 下发，服务经 `LoadCredential` 读取。Nginx 在 TCP 80 仅将匹配该秘密前缀的路径（保留子路径、查询参数、WebSocket 与 `CF-Connecting-IP`）反代至本机回环 `127.0.0.1:8080`（应用或容器源站统一绑定本机 `127.0.0.1` 回环并经宿主反代对外提供服务），其余路径返回 `404`；防火墙仅放行锁定的 Cloudflare IPv4/IPv6 地址段访问 TCP 80（同时丢弃来自 Cloudflare 地址段的 TCP/UDP 443）。
 - **`modules/vps/docker.nix`（容器运行环境）**：启用 Docker、`local` 轮转日志驱动与每周自动 `autoPrune`，放行 `docker0` 与 `br-*` 转发并兼容节点间代理转发。
-- **同端口 HTTPS 站点（`nodes.<节点>.web`）**：如 `web: {app.example.com: 'http://127.0.0.1:8080'}`，HAProxy 在 TCP 443 按 SNI 将网页流量经 PROXY v2 转交本机 loopback Nginx 终止 TLS，与代理 SNI 共存。
+- **同端口 HTTPS 站点（`nodes.<节点>.web`）**：如 `web: {app.example.com: 'http://127.0.0.1:8080'}`，HAProxy 在双栈 TCP 443（`0.0.0.0:443` 及启用 IPv6 时的 `[::]:443`）按 SNI 将网页流量经 PROXY v2 转交本机 loopback Nginx 终止 TLS，与代理 SNI 共存。
 
 ### 入口、出口与转发拓扑
 
@@ -287,4 +287,4 @@ ssh "$ssh_host" 'systemctl reboot'
 ## 服务端 DNS 与泛域名证书更新
 
 - **DNS**：VPS 宿主系统服务使用 `systemd-resolved` 严格 DoT（`resolvectl status` 查看）；代理目标的域名解析由承载 VPS 的 `sing-box` 经对应逻辑出口并发查询 [vps-dns.json](../data/network/vps-dns.json)（或 `exits.*.dns`）。
-- **证书更新**：证书 Worker 在 Cloudflare Edge 从 Porkbun 拉取泛域名证书，各节点 `site-vps-certificate` 持各自的 Bearer token（常量时间比对）拉取并校验链、SAN、私钥匹配与有效期（首次无已装证书时允许安装未过期的短期有效证书，后续续期要求剩余不少于 7 天），原子切换后通过 `onSuccess` 触发 `site-vps-certificate-reload.service` 同步重启代理与 Web 服务，随后清除变更标记；Porkbun API 密钥仅保存在证书 Worker 的 secret binding 中。
+- **证书更新**：证书 Worker 在 Cloudflare Edge 从 Porkbun 拉取泛域名证书，各节点 `site-vps-certificate` 持各自的 Bearer token（常量时间比对）拉取并校验链、SAN、私钥匹配与有效期（首次无完整已装证书包时允许安装未过期的短期有效证书，后续续期要求剩余不少于 7 天；若当前软链目标下的 `tls.crt` 或 `tls.key` 缺失亦自动重建修复），在原子切换 `current` 软链前先落盘 `changed` 标记，随后通过 `onSuccess` 触发 `site-vps-certificate-reload.service` 对 `site-vps-proxy` 与 `nginx` 执行 `reset-failed` 并重启或拉起已停止/失败的服务，全部就绪后再清除 `changed` 标记；Porkbun API 密钥仅保存在证书 Worker 的 secret binding 中。

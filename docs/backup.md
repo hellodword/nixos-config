@@ -72,7 +72,7 @@ sudo journalctl -u site-backup-b2-backup -u site-backup-b2-check --since today
 | `restore-test` | 晚间窗口接交流电时，默认每 7 天恢复最新快照的 canary 文件并比对 SHA-256 |
 | `maintenance` | 晚间窗口接交流电时，默认每 30 天执行（手动入口先做新备份）`forget --prune` 及回收后的完整性 `check` |
 
-窗口计算使用各目标声明的 `schedule.timeZone`（默认 `Asia/Shanghai`），与主机显示时区无关。每目标由单一自动 timer 每 15 分钟在窗口内评估本地记录：先补齐当前窗口备份，再按最久未尝试顺序挑选到期重任务（`check`、`restore-test`、`maintenance`）。维护保留策略按 `--host <主机名> --tag site:<主机名> --group-by host,tags` 保留 `7 daily / 5 weekly / 12 monthly / 75 yearly` 快照（仓库内无标签历史快照独立保留；可用 `retention-plan` 预览）。
+窗口计算使用各目标声明的 `schedule.timeZone`（默认 `Asia/Shanghai`），与主机显示时区无关（单目标时区或窗口配置异常仅影响该目标的健康报告，不阻断其余目标）。每目标由单一自动 timer 每 15 分钟在窗口内评估本地记录：先补齐当前窗口备份，再按公平轮询与最久未尝试顺序挑选到期重任务（`check`、`restore-test`、`maintenance`），重叠窗口与重任务最小间隔不会导致到期维护长期饥饿。状态文件更新在本地排他文件锁与运行标识保护下串行落盘，`running` 与跳过间隔均绑定当前内核 `boot_id`；早期锁打开或环境初始化故障同样写入失败状态，重试被中断时保留上一次失败健康态直至后续尝试真正成功。维护保留策略按 `--host <主机名> --tag site:<主机名> --group-by host,tags` 保留 `7 daily / 5 weekly / 12 monthly / 75 yearly` 快照（仓库内无标签历史快照独立保留；可用 `retention-plan` 预览）。
 
 `site.backup.targets.<名称>` 支持按仓库覆盖以下策略字段：
 
@@ -90,17 +90,17 @@ sudo journalctl -u site-backup-b2-backup -u site-backup-b2-check --since today
 
 | 数据范围 | 策略 |
 | --- | --- |
-| 核心必选根（`required = true`） | `etc/machine-id`、`etc/ssh`（主机密钥）、`var/lib/sops-nix`、`etc/secureboot`（启用 Lanzaboote 时）、用户 `.gnupg` 与 `.ssh`；任一缺失直接报错阻断空备份或残缺快照 |
-| 桌面与网络持久状态 | KWallet 钱包与配置、显示器与 Fcitx5 词库/配置、Tailscale、Wi-Fi、Git 本机覆盖、代理节点与策略片段、文件服务状态、ADB 密钥 |
-| 浏览器与生产力应用 | Firefox `default`/`origin` 会话与站点存储（含 SQLite WAL，排除缓存）、Bitwarden Desktop/CLI `data.json`、Anytype（排除缓存与日志）；未安装的可选应用记入 `missingOptional` |
+| 核心必选根（`required = true`） | `etc/machine-id`、`etc/ssh`（启用 `services.openssh.enable` 时必选）、`var/lib/sops-nix`、`etc/secureboot`（启用 Lanzaboote 时必选）与用户 `.gnupg`；任一缺失直接报错阻断空备份或残缺快照 |
+| 桌面与网络持久状态 | 用户 `.ssh`、KWallet 钱包与配置、显示器与 Fcitx5 词库/配置、Tailscale、Wi-Fi、Git 本机覆盖、代理节点与策略片段、文件服务状态、ADB 密钥 |
+| 浏览器与生产力应用 | Firefox `default`/`origin` 会话与站点存储（直接对在线 SQLite 与 WAL 文件执行 Restic 快照，通过多时间点快照历史与 SQLite 崩溃恢复语义满足个人恢复需求，排除缓存）、Bitwarden Desktop/CLI `data.json`、Anytype（排除缓存与日志）；未安装的可选应用记入 `missingOptional` |
 
-若备份扫描后个别瞬态文件（如浏览器临时 WAL）在读取前被应用删除，导致 `restic backup --json` 返回退出码 `3`，只要快照已正常生成（含有效 `snapshot_id`）且不存在权限拒绝或 I/O 读取错误，`runner.py` 仍记录 `backup-success.json` 并在结果中标记 `partialReadWarning: true`；无快照摘要或存在权限/读取错误时一律记为失败并保留上一份成功记录。
+若备份扫描后个别瞬态文件（如浏览器临时 WAL）在读取前被应用删除，导致 `restic backup --json` 返回退出码 `3`，`runner.py` 会重新校验全部 `required = true` 必选根依然存在且非空：仅当快照已正常生成（含有效 `snapshot_id`）、无权限拒绝或 I/O 读取错误且所有必选根完好非空时，才记录 `backup-success.json`（标记 `partialReadWarning: true`）并允许后续保留裁剪；任一必选根为空、无快照摘要或存在读取错误时一律记为失败并保留上一份成功记录。
 
 ## 注销、关机保护与陈旧锁恢复
 
 系统级备份服务不随桌面注销停止。运行期间通过 `systemd-inhibit --what=shutdown --mode=delay` 注册关机延迟锁，同时 Rofi 电源菜单在检测到运行或排队的备份作业时提示等待；若通过系统命令触发关机，runner 停止进入后续阶段并持续排空 Restic 输出（最长 25 秒清理预算，systemd 单元停止上限 30 秒），让 Restic 正常释放远端锁并落盘 `interrupted` 记录。
 
-操作因仓库锁返回 Restic 退出码 `11` 时，设置 `recoverStaleLocks = true` 的单机独占仓库在本地互斥锁内检查所有远端锁。开发 shell 中的 Restic 使用宿主 PID。每把锁都须属于本机，且有证据表明所有者已经退出，如 PID 消失、锁时间早于本次开机（`/proc/stat` 的 `btime`），或该 PID 的 `/proc/<pid>/comm` 显示其他程序。识别出的 Restic 进程名包括 `restic` 和 `.restic-wrapped`。所有锁均通过检查后，runner 执行普通 `restic unlock` 并重试一次。所有者仍可能存活或无法核实时保留锁并报错，诊断写入 `lock-recovery.log`。
+操作因仓库锁返回 Restic 退出码 `11` 时，设置 `recoverStaleLocks = true` 的单机独占仓库在本地互斥锁内检查所有远端锁。开发 shell 中的 Restic 使用宿主 PID。每把锁都须属于本机，且有证据表明所有者已经退出，如 PID 消失、锁时间早于本次开机（`/proc/stat` 的 `btime`），或该 PID 的 `/proc/<pid>/comm` 显示其他程序。识别出的 Restic 进程名包括 `restic` 和 `.restic-wrapped`。所有远端锁均确认为本机已退出进程后，runner 执行 `restic unlock --remove-all` 直接清理陈旧锁（避免普通 `restic unlock` 对复用后的同号 PID 发送信号）并重试一次。所有者仍可能存活或无法核实时保留锁并报错，诊断写入 `lock-recovery.log`。
 
 ## 请求与下载预算参考
 

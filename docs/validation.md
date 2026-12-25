@@ -181,11 +181,13 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 
 - `vm-network-local` 验证单机 Lockdown 启停、宿主与容器的本地访问、DNS 和 FakeIP 路由、配置热更新及故障恢复。重启与断电场景覆盖 [FakeIP 持久化和重新解析](network.md#fakeip-与异常退出恢复)。
 - `vm-network-overlay` 验证 Tailnet 注册、NAT 直连与 DERP 回退、双栈 Exit Node、IPv6 模式切换及跨节点链路恢复。升级时直连退回预期 DERP 可告警，错误路径或对端不可达仍失败。
-- `vm-boot-persist` 验证签名 UKI 与 LUKS2 图形解锁，以及输入法、身份、Wi-Fi 和桌面设置在重启后的持久化。
-- `vm-sway` 验证桌面登录、布局、锁屏与交互，以及 Firejail 和 Bubblewrap 在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。
+- `vm-boot-persist` 验证与裸机一致的 `tmpfs` 根 + LUKS2/Btrfs `/persist` 拓扑、一次性预置 SOPS 私钥跨重启解密、OVMF Secure Boot 密钥注册与强制验签、LUKS2 图形解锁，以及输入法、身份、Wi-Fi 和桌面设置在重启后的持久化。
+- `vm-sway` 验证桌面登录、布局、锁屏与交互、受限 `site-wallpaper-fetch.service` HTTPS 壁纸拉取与轮换，以及 Firejail 和 Bubblewrap 在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。
 - `vm-backup` 等上传被截住且仓库锁已创建，再停止服务或关机。按任务 ID 核对中断记录和上次成功结果，重启后恢复并逐字节比对文件。通知补发须同时有本地投递记录和上游按仓库、操作、结果匹配的成功回执。
 - `vm-files` 验证 HTTPS 会话、WebDAV、加密 SMB 和临时分享。错误访问码须返回 403 且不发放会话。NSS 导入或选证出现允许的告警时，浏览器显式加载同一份 PKCS#12 身份继续登录。撤销前确认连接已建立，撤销后核对连接关闭、旧证书返回 403 和其他授权访问仍可用。
-- `vm-vps` 使用 `nixpkgs-remote` 构建 bootstrap 镜像和完整系统，经 SSH 验证部署、重启、回滚和出口切换。Worker 打包通过 Wrangler 沙箱 dry-run 验证，进程检查 `vps` 负责订阅协议与证书 Worker。
+- `vm-vps` 使用 `nixpkgs-remote` 构建 bootstrap 镜像和完整系统，经 SSH 验证部署、重启、回滚、双栈 HAProxy `:443` 接入、在线证书热轮换与异常服务自动恢复及出口切换。Worker 打包通过 Wrangler 沙箱 dry-run 验证，进程检查 `vps` 负责订阅协议与证书 Worker。
+
+VM 套件聚焦系统模块、持久拓扑、网络控制面与核心服务的端到端契约；`devc` 等个人轻量命令行启动包装器按维护策略仅保留静态语法检查，不单独维护自动化测试套件。
 
 ### 网络阻断与恢复
 

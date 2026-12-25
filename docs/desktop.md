@@ -16,7 +16,7 @@ Rofi 提供应用和命令入口。Firefox 默认打开 PDF。字体选择见[�
 
 ## 注销与电源操作
 
-Sway 的 Super+Shift+P 打开电源菜单，也可运行 `desktop-power`。菜单提供 Log out、Reboot、Power off。执行前列出仍在运行的 Firefox、Chrome/Chromium、VS Code、Bitwarden 和 VirtualBox/QEMU 虚拟机，以应用名、进程数和 PID 展示；重启与关机还检查其他用户的虚拟机，以及正在执行或排队的备份、检查、恢复演练和仓库维护任务。
+Sway 的 Super+Shift+P 打开电源菜单，也可运行 `desktop-power`。菜单提供 Log out、Reboot、Power off。执行前列出仍在运行的 Firefox、Chrome/Chromium、VS Code、Bitwarden、`devc` 开发容器和 VirtualBox/QEMU 虚拟机，以应用名、进程或容器数及标识展示；重启与关机还检查其他用户的虚拟机，以及正在执行或排队的备份、检查、恢复演练和仓库维护任务。笔记本主机通过 `AllowSuspend = false` 与 `AllowHibernation = false` 关闭挂起与休眠，合盖不触发任何电源动作。
 
 有上述工作时，关闭提示框，正常退出应用或等待任务结束，再次打开菜单。菜单不会结束这些进程，也不提供强制继续。检查通过后显示确认，默认选择 Cancel；确认执行前再次检查。进程检查用于提醒仍在运行的工作，不能判断文档是否已保存。重启与关机也遵守 logind 的 inhibitor。
 
@@ -112,7 +112,7 @@ Waybar 标题右侧的眼睛按钮可在演示时阻止空闲锁屏，初始关�
 
 Waybar 的有线和 Wi-Fi 分别显示，悬浮信息包含接口名、IP、网关和即时流量；Wi-Fi 另显示 SSID 与信号。Tailscale 悬浮显示本机连接状态及 Tailnet 地址。本地时钟悬浮显示日期和月历，UTC、美西与中国时钟悬浮分别显示对应时区的星期、日期与时间。电池显示充放电状态、剩余时间和功率；内存、磁盘、音频、亮度及温度也提供对应详情。
 
-`Failed 0/0` 表示上次采样时系统和用户均无失败单元：`desktop-health.timer` 在登录满 30 秒及每次执行结束后每隔一分钟采样并原子写入 `${XDG_RUNTIME_DIR}/desktop-health.json`，Waybar 每 10 秒读取该快照（首次采样完成前显示 `?`），悬浮可查看系统和用户的失败单元名称；出现新失败单元时按作用域发送或就地更新包含具体单元名称的紧急通知，全部恢复后自动关闭对应通知。电量降至 60% 和 50% 时分别提醒，恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
+`Failed 0/0` 表示上次采样时系统和用户均无失败单元：`desktop-health.timer` 在登录满 30 秒及每次执行结束后每隔一分钟采样并原子写入 `${XDG_RUNTIME_DIR}/desktop-health.json`，Waybar 每 10 秒读取该快照（首次采样完成前显示 `?`），悬浮可查看系统和用户的失败单元名称；出现新失败单元时按作用域发送或就地更新包含具体单元名称的紧急通知，全部恢复后自动关闭对应通知。电量降至 60% 和 50% 时分别提醒（仅在 `notify-send` 成功送达后才推进本地提醒状态，通知服务暂未就绪时保留待提醒标记于下一周期补发），恢复充电后重新计次。温度、亮度及电池的时间和功率由设备支持情况决定。
 
 Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个输入上下文初始为英文，独立保存中英文状态。拼音候选数跟随插件默认值（当前每页 7 个），候选窗默认使用 Catppuccin Mocha Mauve。可在 Fcitx 配置工具中更改主题等偏好，个人设置优先于系统默认值。显示器、Wi-Fi 和输入法偏好的保存位置见[本机配置](local-state.md)。
 
@@ -120,11 +120,11 @@ Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个�
 
 启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 使用 `~/.config/mozilla/firefox/direct` 与基础隐私偏好，`google-chrome-direct` 使用独立的 `~/.config/google-chrome-direct` 和 `~/.cache/google-chrome-direct`。这两个入口在各自的 Firejail 沙箱中经 `network-exclude` 访问物理网络与排除环境 DNS。见[网络指南](network.md#临时排除应用与-shell)。
 
-VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化。
+VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化，并启用 `remote.containers.mountWaylandSocket = true` 向 Dev Containers 转发宿主 Wayland 套接字。
 
-Sway 下的 VS Code 和 Bitwarden Desktop 通过共享包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以 XWayland 模式运行（`unset NIXOS_OZONE_WL` 并注入 `--ozone-platform=x11`），同时显式设置 `GTK_IM_MODULE=fcitx` 并将 `GTK_IM_MODULE_FILE` 指向由 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 XWayland 的 Electron 进程必须附带上述 GTK3 模块配置才能在普通环境与 Firejail 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden 搜索框）。
+Sway 下的 VS Code、Bitwarden Desktop 和 Anytype 通过共享包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以 XWayland 模式运行（`unset NIXOS_OZONE_WL` 并注入 `--ozone-platform=x11`），同时显式设置 `GTK_IM_MODULE=fcitx` 并将 `GTK_IM_MODULE_FILE` 指向由 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 XWayland 的 Electron 进程必须附带上述 GTK3 模块配置才能在普通环境与 Firejail 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden、Anytype 输入框）。
 
-该 XWayland 分支用于规避 Chromium `< 158.0.8106.0` 在 Sway + Fcitx5 下的原生 Wayland 启动竞态：窗口首次获得焦点时，Fcitx5 发送的输入法激活事件可能早于 Sway 下发的首份 XKB keymap 到达，触发 `xkb_state_update_mask()` 空指针崩溃（[Chromium commit `564344ab9eb8`](https://github.com/chromium/chromium/commit/564344ab9eb89b305366e60b4b4f8ab2f70e791c)，自 `158.0.8106.0` 起包含修复；当前锁定的 Electron 43 内置 `Chrome/150.0.7871.250`）。待两个应用的内置 Chromium 升级至 `158.0.8106.0` 及以上后可切回原生 Wayland。
+该 XWayland 分支用于规避 Chromium `< 158.0.8106.0` 在 Sway + Fcitx5 下的原生 Wayland 启动竞态：窗口首次获得焦点时，Fcitx5 发送的输入法激活事件可能早于 Sway 下发的首份 XKB keymap 到达，触发 `xkb_state_update_mask()` 空指针崩溃（[Chromium commit `564344ab9eb8`](https://github.com/chromium/chromium/commit/564344ab9eb89b305366e60b4b4f8ab2f70e791c)，自 `158.0.8106.0` 起包含修复；当前锁定的 Electron 43 内置 `Chrome/150.0.7871.250`）。待对应应用的内置 Chromium 升级至 `158.0.8106.0` 及以上后可切回原生 Wayland。
 
 ## 音频与触控板
 
@@ -217,7 +217,9 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 笔记本默认运行 `usbmuxd`，iPhone 信任这台电脑后，配对记录持久保存在宿主的 `/var/lib/lockdown`。开启 iPhone USB 个人热点时，可用宿主的 `sudo network-policy status` 查看当前物理出口。
 
-`docker-port-forward` 提供前台临时端口转发（重复传入 `--forward <容器> <宿主端点> <容器端点>`，端点支持 `<端口>` 或 `<IPv4>:<端口>`，宿主缺省 `0.0.0.0:<端口>`、容器缺省 `127.0.0.1:<端口>`，提供运行中容器名补全）：目标容器含 `socat` 时直接经 `docker exec -i` 转发，无 `socat` 时按目标容器懒启动并复用单个与父进程 `stdin` 生命周期绑定的 `docker run --rm -i` `alpine/socat` 辅助容器，按 `Ctrl+C` 退出即自动回收。
+`devc` 是个人日常使用的轻量开发容器启动包装器（特意不维护独立自动化测试套件）：校验并拒绝指向工作区外部或为符号链接的 `.devcontainer` / `.devcontainer.json`，将两处配置及 `agents-misc` 共享规则只读挂载（`:ro`）入容器，与 `devcontainer-cache-prune` 通过文件锁协调空闲回收，并按单用户工作站效率模型在容器间共享 `CARGO_HOME`、`GRADLE_USER_HOME`、`CCACHE_DIR`、本地 `trusted=1` Nix 二进制缓存及宿主编码 Agent 配置目录（`~/.codex`、`~/.gemini`、OpenCode 等），支持按需直通 Wayland、`--android` 与 `--ios` 调试能力。
+
+`docker-port-forward` 提供前台临时端口转发（重复传入 `--forward <容器> <宿主端点> <容器端点>`，端点支持 `<端口>` 或 `<IPv4>:<端口>`，宿主缺省 `0.0.0.0:<端口>`、容器缺省 `127.0.0.1:<端口>`，提供运行中容器名补全）：目标容器含 `socat` 时直接经 `docker exec -i` 转发，无 `socat` 时按目标容器懒启动并复用单个发行版无关的 `alpine/socat` 辅助容器；按 `Ctrl+C` 退出时先取消活动转发任务再关闭监听套接字，并以 `docker rm -f` 兜底回收辅助容器。
 
 `qrencode` 与 `qrencode-png` 在无网络的 Bubblewrap 沙箱中通过标准输入输出转换数据。`apkid` 在无网络 Docker + `runsc`（gVisor）容器中运行，需要宿主网络或内核隧道接口管理的 `mitm`（`--network=host`）与 `wg-serve`（`--cap-add=NET_ADMIN`）封装在常规 Docker 容器中，均仅按需挂载当前任务所需的最小输入输出路径。`httpserver [目录或文件]` 提供临时 HTTPS 分享，按 Ctrl+C 停止。长期共享与证书配置见[文件服务](files.md)。
 

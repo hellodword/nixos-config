@@ -72,7 +72,7 @@ journalctl -b -u "home-manager-${login_user}.service"
 
 ## Docker 维护
 
-[容器模块](../modules/services/containers.nix) 启用 `local` 轮转日志驱动、`live-restore`、每周自动 `docker-prune`（清理停止的容器、未使用网络、悬空镜像与构建缓存，保留命名卷及带 `org.nixos-config.service` 标签的通知服务资源），以及每日 `site-devcontainer-cache-prune.timer`。后者以普通用户身份调用 `devcontainer-cache-prune`（[scripts/containers/prune_caches.py](../scripts/containers/prune_caches.py)），对本地 `devcontainers-dev:latest` 镜像执行单次 `docker image inspect` 同时固定精确 `.Id` 与 `devcontainers.nix.cache-layout` Label，以 `--pull=never` 在无网络、降权隔离容器内运行该 `.Id` 执行 `devcontainer-runtime prune-caches`（`--dry-run` 保持纯只读不创建目录，无活动容器挂载 `~/.local/state/devcontainers/cache` 时自动启用 `--idle` 深度回收，本地尚未拉取镜像时跳过）：
+[容器模块](../modules/services/containers.nix) 启用 `local` 轮转日志驱动、`live-restore`、每周自动 `docker-prune`（清理停止的容器、未使用网络、悬空镜像与构建缓存，保留命名卷及带 `org.nixos-config.service` 标签的通知服务资源），以及每日 `site-devcontainer-cache-prune.timer`。后者以普通用户身份调用 `devcontainer-cache-prune`（[scripts/containers/prune_caches.py](../scripts/containers/prune_caches.py)），与 `devc` 通过共享/排他文件锁协调启动与空闲检测，容忍容器在枚举与检查之间瞬态退出，对本地 `devcontainers-dev:latest` 镜像执行单次 `docker image inspect` 同时固定精确 `.Id` 与 `devcontainers.nix.cache-layout` Label，以 `--pull=never` 在无网络、降权隔离容器内运行该 `.Id` 执行 `devcontainer-runtime prune-caches`（`--dry-run` 以 `:ro` 只读挂载全部宿主缓存目录且不创建目录，无活动容器挂载 `~/.local/state/devcontainers/cache` 时自动启用 `--idle` 深度回收，本地尚未拉取镜像时跳过）：
 
 ```sh
 docker system df
