@@ -2,9 +2,11 @@
 
 import argparse
 import base64
+from contextlib import contextmanager
 import csv
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import io
 import ipaddress
@@ -17,6 +19,7 @@ import secrets
 import signal
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -25,6 +28,8 @@ from urllib.parse import quote
 
 
 PROFILE_TYPE = "application/x-apple-aspen-config"
+RUNTIME = Path("/run/site-httpserver")
+INTERRUPTS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
 
 
 def nginx_quote(value):
@@ -58,10 +63,33 @@ def backing_path(path, entries):
     raise ValueError(f"Cannot identify filesystem for {path}")
 
 
+def reject_symlink(path):
+    if path.is_symlink():
+        raise ValueError(f"Symbolic links are not supported in temporary shares: {path}")
+
+
+def blocked_name(name, settings):
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in settings["blockedNames"])
+
+
+def scan_directory(source, settings):
+    def fail(error):
+        raise error
+
+    for directory, dirs, files in os.walk(source, onerror=fail, followlinks=False):
+        parent = Path(directory)
+        for name in dirs + files:
+            path = parent / name
+            reject_symlink(path)
+            if blocked_name(name, settings):
+                yield path.relative_to(source).as_posix()
+
+
 def selection(raw, settings):
-    if any("," in item for item in [*settings["blockedNames"], *settings["blockedPaths"]]):
-        raise ValueError("blockedNames and blockedPaths entries must not contain commas")
+    if any("," in item for item in settings["blockedNames"]):
+        raise ValueError("blockedNames entries must not contain commas")
     lexical = Path(os.path.abspath(os.path.expanduser(raw)))
+    reject_symlink(lexical)
     source = lexical.resolve(strict=True)
     if not source.is_file() and not source.is_dir():
         raise ValueError("The source must be a regular file or directory")
@@ -86,6 +114,8 @@ def selection(raw, settings):
             raise ValueError(f"The source is inside a blocked path: {path}")
         if blocked_physical.is_relative_to(physical):
             denied.append(blocked_physical.relative_to(physical).as_posix())
+    if source.is_dir():
+        denied.extend(scan_directory(source, settings))
     return source, denied
 
 
@@ -122,9 +152,9 @@ def dufs_arguments(settings, denied, source, mode):
     args = ["--bind", "/tmp/dufs.sock", "--log-format", ""]
     if source.is_dir():
         args.extend(["--allow-search", "--allow-archive", "--allow-hash"])
-        hidden = [*settings["blockedNames"], *denied]
-        if any("," in item for item in hidden):
-            raise ValueError("hidden share patterns must not contain commas")
+        # Dufs splits basename globs on commas, so a literal comma needs a wildcard.
+        basenames = {glob.escape(Path(path).name).replace(",", "?") for path in denied}
+        hidden = [*settings["blockedNames"], *sorted(basenames)]
         if hidden:
             args.extend(["--hidden", ",".join(hidden)])
         if mode == "spa":
@@ -138,11 +168,6 @@ def dufs_arguments(settings, denied, source, mode):
 
 
 def configuration(settings, denied, source, code, session, grouped_code):
-    patterns = [fnmatch.translate(name).removesuffix(r"\z").removesuffix(r"\Z")
-                for name in settings["blockedNames"]]
-    rules = [f"location ~ {nginx_quote('(?:^|/)(?:' + '|'.join(patterns) + ')(?:/|$)')} {{ return 404; }}"]
-    rules += [f"location ~ {nginx_quote('^/' + re.escape(path) + '(?:/|$)')} {{ return 404; }}"
-              for path in denied]
     single_override, magic_fallback = single_mime_hints(source)
     magic_rule = (f'"application/octet-stream" {nginx_quote(magic_fallback)};'
                   if magic_fallback else "")
@@ -165,7 +190,16 @@ def configuration(settings, denied, source, code, session, grouped_code):
         default "";
         /accepted "site_share={session}; Path=/; Secure; HttpOnly; SameSite=Lax";
     }}
-    limit_req_zone $http_x_forwarded_for zone=login:1m rate=1r/s;
+    # Without HAProxy's masked key, IPv6 clients share a single limit.
+    map $http_x_forwarded_for $login_fallback {{
+        default unknown;
+        ~^[0-9.]+$ $http_x_forwarded_for;
+    }}
+    map $http_x_real_client_key $login_limit_key {{
+        default $http_x_real_client_key;
+        "" $login_fallback;
+    }}
+    limit_req_zone $login_limit_key zone=login:1m rate=1r/s;
 """
         guard = 'if ($share_authorized = 0) { return 401; }'
         auth_locations = f"""
@@ -214,6 +248,11 @@ def configuration(settings, denied, source, code, session, grouped_code):
             add_header Access-Control-Allow-Origin "*" always;
             add_header Access-Control-Allow-Methods "GET, HEAD, OPTIONS, PROPFIND" always;
             add_header Access-Control-Expose-Headers "Content-Length, Content-Range, Accept-Ranges, ETag, Last-Modified" always;"""
+    names = [fnmatch.translate(name).removesuffix(r"\z").removesuffix(r"\Z")
+             for name in settings["blockedNames"]]
+    patterns = [f"(?:^|/)(?:{'|'.join(names)})(?:/|$)"] if names else []
+    patterns.extend(f"^/{re.escape(path)}(?:/|$)" for path in denied)
+    rules = [f"location ~ {nginx_quote(pattern)} {{ {guard} return 404; }}" for pattern in patterns]
     return f"""
 worker_processes 1;
 pid /tmp/nginx.pid;
@@ -376,9 +415,68 @@ def mount_argument(source, destination, readonly=True, recursive=False):
     return out.getvalue()
 
 
+def directory_mounts(source, denied, work):
+    args = ["--mount", mount_argument(source, "/share")]
+    masks = work / "masks"
+    masks.mkdir()
+    masked = set()
+    for index, rel in enumerate(sorted(set(denied))):
+        path = source / rel
+        if any(parent in masked for parent in path.parents):
+            continue
+        try:
+            mode = path.lstat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        mask = masks / str(index)
+        if stat.S_ISDIR(mode):
+            mask.mkdir()
+            mask.chmod(0o555)
+            masked.add(path)
+        elif stat.S_ISREG(mode):
+            mask.touch()
+            mask.chmod(0o444)
+        else:
+            raise ValueError(f"Cannot mask this file type: {path}")
+        args.extend(["--mount", mount_argument(mask, f"/share/{rel}")])
+    return args
+
+
+@contextmanager
+def defer_interrupts():
+    pending = False
+
+    def interrupt(signum, frame):
+        nonlocal pending
+        pending = True
+
+    previous = {sig: signal.signal(sig, interrupt) for sig in INTERRUPTS}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if pending:
+        raise KeyboardInterrupt
+
+
+def stop_container(process, name, cidfile):
+    try:
+        if process is not None and process.poll() is None:
+            process.kill()
+            process.wait(timeout=5)
+    finally:
+        targets = [name]
+        if cidfile.exists():
+            cid = cidfile.read_text().strip()
+            if cid and cid != name:
+                targets.append(cid)
+        subprocess.run(["docker", "rm", "--force", *targets], timeout=15, check=False,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
 def share(source, denied, settings, code, grouped_code, mode):
-    runtime = Path("/run/site-httpserver")
-    with (runtime / "lock").open("w") as lock:
+    with (RUNTIME / "lock").open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
@@ -386,21 +484,24 @@ def share(source, denied, settings, code, grouped_code, mode):
         if subprocess.run(["docker", "image", "inspect", settings["image"]],
                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
             subprocess.run(["docker", "load", "--input", settings["imageFile"]], check=True)
-        with tempfile.TemporaryDirectory(prefix="share-", dir=runtime) as directory:
+        with tempfile.TemporaryDirectory(prefix="share-", dir=RUNTIME) as directory:
             work = Path(directory)
+            # Nginx and Dufs apply the name globs at every level.
+            paths = sorted({rel for rel in denied if not blocked_name(Path(rel).name, settings)})
             config = work / "nginx.conf"
-            config.write_text(configuration(settings, denied, source, code, secrets.token_hex(32), grouped_code))
+            config.write_text(configuration(settings, paths, source, code, secrets.token_hex(32), grouped_code))
             config.chmod(0o600)
             login = work / "login"
             login.mkdir()
             (login / "index.html").write_text(login_page(settings, source, grouped_code))
             (login / "accepted").touch()
             cidfile = work / "container-id"
-            socket_directory = runtime / "socket"
+            container_name = f"site-httpserver-{secrets.token_hex(8)}"
+            socket_directory = RUNTIME / "socket"
             socket = socket_directory / "backend.sock"
             socket.unlink(missing_ok=True)
             if source.is_dir():
-                source_mounts = ["--mount", mount_argument(source, "/share")]
+                source_mounts = directory_mounts(source, denied, work)
             else:
                 single_dir = work / "single"
                 single_dir.mkdir(mode=0o755)
@@ -410,7 +511,7 @@ def share(source, denied, settings, code, grouped_code, mode):
                     "--mount", mount_argument(source, f"/single/{source.name}"),
                 ]
             command = [
-                "docker", "run", "--cidfile", str(cidfile),
+                "docker", "run", "--name", container_name, "--cidfile", str(cidfile),
                 "--runtime=runsc-files", "--network=none", "--read-only",
                 "--cap-drop=ALL", "--security-opt=no-new-privileges",
                 "--memory=512m", "--memory-swap=512m", "--pids-limit=128",
@@ -424,10 +525,11 @@ def share(source, denied, settings, code, grouped_code, mode):
             for group in os.getgroups():
                 command.extend(["--group-add", str(group)])
             command.append(settings["image"])
-            command.extend(dufs_arguments(settings, denied, source, mode))
+            command.extend(dufs_arguments(settings, paths, source, mode))
             process = None
             try:
-                process = subprocess.Popen(command, start_new_session=True)
+                with defer_interrupts():
+                    process = subprocess.Popen(command, start_new_session=True)
                 deadline = time.monotonic() + 30
                 while not socket.exists():
                     if process.poll() is not None:
@@ -440,15 +542,11 @@ def share(source, denied, settings, code, grouped_code, mode):
                 if process.wait() != 0:
                     raise RuntimeError("The sharing container stopped unexpectedly")
             finally:
-                # Fast shutdown also terminates transfers already in progress.
-                if cidfile.exists():
-                    cid = cidfile.read_text().strip()
-                    if cid:
-                        subprocess.run(["docker", "rm", "--force", cid],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
-                if process is not None:
-                    process.wait(timeout=15)
-                socket.unlink(missing_ok=True)
+                with defer_interrupts():
+                    try:
+                        stop_container(process, container_name, cidfile)
+                    finally:
+                        socket.unlink(missing_ok=True)
 
 
 def main():
@@ -480,7 +578,7 @@ def main():
         parser.error(f"--{args.mode} requires a directory")
     def interrupted(signum, frame):
         raise KeyboardInterrupt
-    for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    for sig in INTERRUPTS:
         signal.signal(sig, interrupted)
     try:
         share(source, denied, settings, code, args.random_code, args.mode)

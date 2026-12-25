@@ -14,10 +14,12 @@ let
       ./integration/desktop.py
       ./unit/__init__.py
       ./unit/test_desktop_session.py
+      ./unit/test_httpserver.py
       ./unit/test_upgrade.py
       ./unit/test_vscode_cdp.py
       ../infra/testing/runtime.py
       ../infra/testing/vscode_cdp.py
+      ../modules/services/files.nix
       ../scripts/containers/cache_layout.py
       ../scripts/containers/port_forward.py
       ../scripts/containers/prune_caches.py
@@ -26,6 +28,7 @@ let
       ../scripts/desktop/wallpaper.py
       ../scripts/devtools/bwrap-exec.c
       ../scripts/devtools/sandbox.py
+      ../scripts/files/httpserver.py
     ];
   };
   dbusSessionConf = pkgs.runCommandLocal "desktop-test-dbus-session.conf" { } ''
@@ -77,7 +80,8 @@ import ./upgrade.nix
         python3 -m unittest -v \
           tests.unit.test_vscode_cdp \
           tests.unit.test_upgrade \
-          tests.unit.test_desktop_session
+          tests.unit.test_desktop_session \
+          tests.unit.test_httpserver
         dbus-run-session --config-file ${dbusSessionConf} -- \
           python3 -m tests.integration.desktop --sway-config ${
             home.xdg.configFile."sway/config".source

@@ -135,12 +135,12 @@ let
       http-request set-var(txn.url) url
       http-request set-var(txn.path) path,url_dec
       http-request set-var(txn.request_headers) req.hdrs
-      # Wait for at most this prefix (or end of body), then stream the remainder.
-      http-request wait-for-body time 60s at-least 4096 if text_body !encoded_body or text_body plain_body
-      http-request set-var(txn.request_body) req.body,bytes(0,4096) if text_body !encoded_body or text_body plain_body
       http-request deny deny_status 403 if !temporary !device_present
       http-request deny deny_status 403 if !temporary !device_verified
       http-request deny deny_status 403 if !temporary !device_allowed
+      # Wait for at most this prefix (or end of body), then stream the remainder.
+      http-request wait-for-body time 60s at-least 4096 if text_body !encoded_body or text_body plain_body
+      http-request set-var(txn.request_body) req.body,bytes(0,4096) if text_body !encoded_body or text_body plain_body
       http-request set-header X-Forwarded-For %[src]
       http-request set-header X-Forwarded-Host %[req.hdr(Host)]
       http-request set-header X-Forwarded-Proto https
@@ -166,6 +166,7 @@ let
       http-request del-header Cookie
       http-request del-header Authorization
       http-request set-header X-Share-Session %[var(txn.share_session)]
+      http-request set-header X-Real-Client-Key %[src,ipmask(32,64)]
       http-error status 502 content-type text/plain string "Not Found"
       http-error status 503 content-type text/plain string "Not Found"
       http-error status 504 content-type text/plain string "Not Found"
