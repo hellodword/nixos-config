@@ -50,10 +50,6 @@ class Application(http.server.BaseHTTPRequestHandler):
         self.wfile.write(response)
 
 
-class IPv6HTTPServer(http.server.ThreadingHTTPServer):
-    address_family = socket.AF_INET6
-
-
 class Echo(socketserver.BaseRequestHandler):
     def handle(self):
         data, connection = self.request
@@ -65,11 +61,8 @@ class IPv6UDPServer(socketserver.UDPServer):
 
 
 if __name__ == "__main__":
-    # IPv4 TCP 443 belongs to the real HAProxy/Nginx service. These listeners
-    # exercise the other transports covered by the source-address policy.
     servers = [
         http.server.ThreadingHTTPServer(("127.0.0.1", 8080), Application),
-        IPv6HTTPServer(("2001:db8:1::11", 443), Application),
         socketserver.UDPServer(("192.0.2.11", 443), Echo),
         IPv6UDPServer(("2001:db8:1::11", 443), Echo),
     ]

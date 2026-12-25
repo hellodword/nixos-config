@@ -17,6 +17,7 @@ let
         root = Path(sys.argv[1])
         Image.new("RGB", (64, 64), (40, 160, 70)).save(root / "personal.png")
         Image.new("RGB", (64, 64), (40, 70, 180)).save(root / "second.jpg")
+        Image.new("RGB", (64, 64), (180, 90, 40)).save(root / "209912310000.jpg")
         PY
       '';
   liveContract = inputs.self.checks.${hostPkgs.stdenv.hostPlatform.system}.sandbox.liveContract;
@@ -103,6 +104,9 @@ in
     let
       locker = import ../../nix/desktop-lock.nix { inherit pkgs; };
       python = pkgs.python3.withPackages (p: [ p.selenium ]);
+      wallpaper = import ../../nix/wallpaper.nix { inherit pkgs; };
+      tls = import (pkgs.path + "/nixos/tests/nginx/proxyprotocol/snakeoil-certs.nix");
+      leaf = tls."*.test.nix";
     in
     {
       imports = [
@@ -144,11 +148,22 @@ in
           exec ${python}/bin/python3 ${./firefox.py} "$@"
         '')
       ];
+      networking.hosts."127.0.0.1" = [ "wallpaper.test.nix" ];
       systemd.services.application-website = {
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           DynamicUser = true;
-          ExecStart = "${pkgs.python3}/bin/python3 ${../fixtures/website.py}";
+          ExecStart = "${pkgs.python3}/bin/python3 ${../fixtures/website.py} ${leaf.cert} ${leaf.key} ${wallpaperImages}/209912310000.jpg";
+        };
+      };
+      systemd.user.services.site-wallpaper-fetch = {
+        environment.SSL_CERT_FILE = "${tls.ca.cert}";
+        serviceConfig = {
+          ExecStartPre = [
+            "${pkgs.coreutils}/bin/test ! -e %h/.config"
+            "${pkgs.coreutils}/bin/test ! -e /persist%h"
+          ];
+          ExecStart = lib.mkForce "${wallpaper}/bin/site-wallpaper fetch --feed https://wallpaper.test.nix:8766/HPImageArchive.aspx";
         };
       };
     };
@@ -386,9 +401,12 @@ in
         path = "~/.local/state/site-wallpaper/current"
         selected = Path(user(machine, f"if test -f {path}; then cat {path}; fi").strip()).name
         checks.expect(selected == name, "rotation", (name, selected))
-        expected = {"personal.png": (40, 160, 70), "second.jpg": (40, 70, 180)}.get(selected)
-        if expected is None:
-            return
+        expected = {
+            "personal.png": (40, 160, 70),
+            "second.jpg": (40, 70, 180),
+            "209912310000.jpg": (180, 90, 40),
+        }.get(name)
+        assert expected is not None, name
         user(machine, "swaymsg workspace 9")
         with tempfile.TemporaryDirectory() as temporary:
             raw = Path(temporary) / "background.ppm"
@@ -403,7 +421,7 @@ in
                 assert len(pixel) == 3
                 if all(abs(a - b) < 5 for a, b in zip(pixel, expected)):
                     break
-                if not checks.expect(time.monotonic() < deadline, "wallpaper", (selected, list(pixel))):
+                if not checks.expect(time.monotonic() < deadline, "wallpaper", (name, selected, list(pixel))):
                     break
                 time.sleep(0.2)
         user(machine, "swaymsg workspace 1")
@@ -682,6 +700,12 @@ in
         wallpaper_visible(machine, "second.jpg")
         user(machine, "swaymsg reload")
         wallpaper_visible(machine, "second.jpg")
+
+        user(machine, "test -d ~/.config && test -d /persist$HOME && systemctl --user start site-wallpaper-fetch.service")
+        fetch = json.loads(user(machine, "cat ~/.local/state/site-wallpaper/fetch.json"))
+        assert fetch["result"] == "new", fetch
+        user(machine, "cmp ${wallpaperImages}/209912310000.jpg ~/Pictures/wallpaper/209912310000.jpg")
+        wallpaper_visible(machine, "209912310000.jpg")
 
         primary = json.loads(user(machine, "swaymsg -t get_outputs"))[0]["name"]
         kanshi_cfg = (

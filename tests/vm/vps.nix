@@ -362,7 +362,9 @@ in
         pkgs.gitMinimal
         (import ../../nix/wrangler.nix { inherit pkgs; })
         pkgs.curl
+        pkgs.jq
         pkgs.nftables
+        pkgs.openssl
         inputs.nixpkgs.legacyPackages.x86_64-linux.sing-box
         pkgs.wireguard-tools
         inputs.colmena.packages.x86_64-linux.default
@@ -580,7 +582,6 @@ in
             for mode in ("hy2", "trojan", "trojan-chain")
         }
         wait_unit(west, "nginx.service")
-        assert controller.succeed("curl --fail --cacert ${tls.ca.cert} --resolve app.test.nix:443:192.0.2.11 https://app.test.nix").strip() == "vps application"
 
         def origin_request(release, suffix="", source="192.0.2.32", target="192.0.2.11", body=None):
             address = f"[{target}]" if ":" in target else target
@@ -675,6 +676,55 @@ in
             controller.wait_for_open_port(11080)
             result = controller.succeed(f"curl --retry {retries} --retry-all-errors --retry-delay 1 --max-time 10 --fail -sS --socks5-hostname 127.0.0.1:11080 http://" + domain + ":18080/").strip()
             assert result == expected, (path["tag"], result, expected)
+
+        def check_west_tls(certificate):
+            fingerprint = "openssl x509 -noout -sha256 -fingerprint"
+            expected = controller.succeed(f"{fingerprint} -in {certificate}").strip()
+            for source, target in (("192.0.2.30", "192.0.2.11"), ("[2001:db8:1::30]", "[2001:db8:1::11]")):
+                body = controller.succeed(
+                    f"curl --fail -sS --max-time 10 --cacert ${tls.ca.cert} --interface {source.strip('[]')} "
+                    f"--resolve 'app.test.nix:443:{target}' https://app.test.nix"
+                )
+                assert body.strip() == "vps application", (target, body)
+                for name in ("app.test.nix", "west.test.nix"):
+                    actual = controller.succeed(
+                        f"set -o pipefail; timeout 10 openssl s_client -bind '{source}:0' -connect '{target}:443' "
+                        f"-servername {name} -verify_hostname {name} -verify_return_error -CAfile ${tls.ca.cert} "
+                        f"</dev/null 2>/dev/null | {fingerprint}"
+                    ).strip()
+                    assert actual == expected, (target, name, actual, expected)
+            return expected
+
+        def refresh_with_stopped_unit(unit):
+            succeed(west, f'systemctl stop {unit}; test "$(systemctl show -P ActiveState {unit})" = inactive')
+            succeed(west, "systemctl start site-vps-certificate.service", timeout=150)
+            ready = (
+                "test ! -e /var/lib/site-vps-certificate/fixture/changed && "
+                "systemctl is-active --quiet site-vps-proxy.service && systemctl is-active --quiet nginx.service && "
+                'test "$(systemctl show -P ActiveState site-vps-certificate-reload.service)" = inactive'
+            )
+            controller.wait_until_succeeds(remote(west, ready), timeout=120)
+
+        with subtest("A new certificate reaches both TLS backends and restores inactive Nginx"):
+            initial = check_west_tls("${cert}")
+            controller.succeed(
+                "umask 077; openssl req -quiet -newkey rsa:2048 -noenc -subj '/CN=*.test.nix' "
+                "-addext 'subjectAltName=DNS:*.test.nix' -addext 'basicConstraints=critical,CA:FALSE' "
+                "-CA ${tls.ca.cert} -CAkey ${tls.ca.key} -days 30 -keyout /run/leaf.key -out /run/leaf.crt && "
+                "jq -n --rawfile certificate /run/leaf.crt --rawfile key /run/leaf.key "
+                "'{certificate: $certificate, key: $key}' > /run/certificate-override.tmp && "
+                "mv /run/certificate-override.tmp /run/certificate-override.json"
+            )
+            refresh_with_stopped_unit("nginx.service")
+            rotated = check_west_tls("/run/leaf.crt")
+            assert rotated != initial, rotated
+            west_path = next(p for p in providers["trojan"]["outbounds"] if p["tag"] == "west · native · Trojan")
+            request(west_path, addresses["west"])
+
+        with subtest("An unchanged certificate restores the inactive proxy"):
+            refresh_with_stopped_unit("site-vps-proxy.service")
+            request(west_path, addresses["west"])
+
         with subtest("Each entry reaches native and userspace exits through both protocols"):
             expected = {"edge-native": "192.0.2.10", "west-native": "192.0.2.11", "us": "198.51.100.30", "west-wg": "10.88.0.2", "west-openvpn": "10.89.0.2"}
             matrix = []

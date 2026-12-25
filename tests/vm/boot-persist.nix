@@ -25,6 +25,16 @@ let
   }/bin/python3 ${../fixtures/gpg_identity.py}";
   swayKernelPackages = pkgs.linuxPackages_6_18;
   swayKernelPrefix = lib.escapeRegex (lib.versions.majorMinor swayKernelPackages.kernel.version);
+  encryptedVolume = name: {
+    device = "/dev/mapper/cryptroot";
+    fsType = "btrfs";
+    neededForBoot = true;
+    options = [
+      "subvol=/${name}"
+      "compress=zstd"
+      "noatime"
+    ];
+  };
 in
 {
   name = "boot-persist";
@@ -43,7 +53,7 @@ in
     virtualisation = {
       memorySize = 2048;
       qemu.options = [ "-vga none -device virtio-gpu-pci" ];
-      # /dev/vdb backs /persist across reboots. /dev/vdc holds the LUKS root.
+      # /dev/vdb stages persistent state for the encrypted volume on /dev/vdc.
       emptyDiskImages = [
         512
         1024
@@ -51,8 +61,17 @@ in
       useBootLoader = true;
       mountHostNixStore = true;
       useEFIBoot = true;
+      efi = {
+        OVMF = pkgs.OVMFFull;
+        keepVariables = true;
+      };
     };
     boot.loader.systemd-boot.enable = true;
+    boot.supportedFilesystems = [ "btrfs" ];
+    system.activationScripts.vmSopsKey.text = lib.mkMerge [
+      (lib.mkBefore "if [ ! -e /persist/var/lib/sops-nix/keys.txt ]; then")
+      (lib.mkAfter "fi")
+    ];
     # Keep the test driver's serial logs while displaying the graphical
     # passphrase prompt on the VM's framebuffer.
     boot.kernelParams = [ "plymouth.ignore-serial-consoles" ];
@@ -62,7 +81,22 @@ in
       boot.initrd.luks.devices = lib.mkVMOverride {
         cryptroot.device = "/dev/vdc";
       };
-      virtualisation.rootDevice = "/dev/mapper/cryptroot";
+      boot.initrd.supportedFilesystems = [ "btrfs" ];
+      virtualisation.fileSystems = {
+        "/" = lib.mkForce {
+          device = "none";
+          fsType = "tmpfs";
+          options = [
+            "defaults"
+            "size=1G"
+            "mode=755"
+          ];
+        };
+        "/boot".neededForBoot = true;
+        "/persist" = lib.mkForce (encryptedVolume "persist");
+        "/nix" = encryptedVolume "nix";
+      };
+      system.activationScripts.vmSopsKey.text = lib.mkForce "";
     };
     site.virtualbox.enable = true;
     site.connections.enable = true;
@@ -363,25 +397,35 @@ in
         )
 
     def encrypted_boot(machine):
-        # This disk is created by the VM test and contains only synthetic state.
-        sbctl_conf = "/run/current-system/specialisation/boot-luks/etc/sbctl/sbctl.conf"
-        machine.succeed(
-            f"install -d -m 0700 /persist/etc/secureboot && ln -sfn /persist/etc/secureboot /etc/secureboot && sbctl --config {sbctl_conf} create-keys"
-        )
-        machine.succeed("printf synthetic-disk-passphrase | cryptsetup luksFormat -q --iter-time=1 /dev/vdc -")
+        def efi_flag(name):
+            variable = f"/sys/firmware/efi/efivars/{name}-8be4df61-93ca-11d2-aa0d-00e098032b8c"
+            # efivarfs prefixes the one-byte value with four attribute bytes.
+            return int(machine.succeed(f"od -An -j4 -tu1 {variable}"))
+
+        def verify_ukis(sbctl):
+            images = json.loads(machine.succeed(f"{sbctl} verify --json /boot/EFI/Linux/*.efi"))
+            assert images and all(image["is_signed"] == 1 for image in images), images
+
+        assert efi_flag("SetupMode") == 1
+        machine.succeed("touch /var/lib/ephemeral-root-canary")
+        sbctl = "sbctl --config /run/current-system/specialisation/boot-luks/etc/sbctl/sbctl.conf"
+        machine.succeed("install -d -m 0700 /persist/etc/secureboot && ln -sfn /persist/etc/secureboot /etc/secureboot")
+        machine.succeed(f"{sbctl} create-keys")
+        machine.succeed("printf synthetic-disk-passphrase | cryptsetup luksFormat -q --type luks2 --iter-time=1 /dev/vdc -")
         machine.succeed("printf synthetic-disk-passphrase | cryptsetup luksOpen --key-file - /dev/vdc cryptroot")
-        machine.succeed("mkfs.ext4 /dev/mapper/cryptroot")
+        machine.succeed("mkfs.btrfs /dev/mapper/cryptroot && mkdir -p /mnt && mount -o compress=zstd /dev/mapper/cryptroot /mnt")
+        machine.succeed("btrfs subvolume create /mnt/persist && btrfs subvolume create /mnt/nix")
         machine.succeed("nix-env -p /nix/var/nix/profiles/system --set \"$(readlink -f /run/current-system/specialisation/boot-luks)\"")
-        # A bootloader VM seeds its Nix database in the original root image;
-        # unlike direct boot, its command line has no regInfo to recreate it.
-        # Migrate the initialized synthetic root with its database and profile
-        # state, keeping separate mounts (persist/store/boot) in place.
-        machine.succeed("mkdir -p /mnt/encrypted-root && mount /dev/mapper/cryptroot /mnt/encrypted-root")
+
+        # QEMU overlays the host store at /nix/store. The bootloader image supplies
+        # the Nix database and system profile under /nix/var.
         machine.succeed("systemctl stop nix-daemon.socket nix-daemon.service")
-        machine.succeed("${pkgs.rsync}/bin/rsync -aHAXx --exclude=/mnt --exclude=/tmp / /mnt/encrypted-root/")
-        machine.succeed("umount /mnt/encrypted-root")
+        machine.succeed("rsync -aHAXx /nix/var /mnt/nix/ && rsync -aHAXx /persist/ /mnt/persist/")
+        machine.succeed("umount /mnt && cryptsetup close cryptroot")
+
         machine.succeed("rm -rf /boot/EFI/nixos && /nix/var/nix/profiles/system/bin/switch-to-configuration boot")
-        machine.succeed(f"compgen -G '/boot/EFI/Linux/*.efi' >/dev/null && sbctl --config {sbctl_conf} verify | grep -F '✓'")
+        verify_ukis(sbctl)
+        machine.succeed(f"{sbctl} enroll-keys --yes-this-might-brick-my-machine")
         machine.succeed("sync")
         machine.crash()
         machine.start()
@@ -391,9 +435,20 @@ in
         machine.send_chars("synthetic-disk-passphrase", delay=timedelta(milliseconds=150))
         machine.send_key("ret")
         machine.wait_for_unit("display-manager.service", timeout=180)
-        machine.succeed("findmnt -n -o SOURCE / | grep -Fx /dev/mapper/cryptroot")
-        machine.succeed("sbctl verify | grep -F '✓'")
+        assert efi_flag("SecureBoot") == 1
+        verify_ukis("sbctl")
+        assert machine.succeed("findmnt -n -o FSTYPE /").strip() == "tmpfs"
+        for mount in ("/persist", "/nix"):
+            source = machine.succeed(f"findmnt -n -o FSTYPE,SOURCE {mount}").split()
+            assert source == ["btrfs", f"/dev/mapper/cryptroot[{mount}]"], source
+        machine.succeed("test ! -e /var/lib/ephemeral-root-canary")
+        machine.succeed("test /nix/var/nix/profiles/system -ef /run/current-system && nix-store -q --hash /run/current-system")
+        machine.succeed("test /var/lib/sops-nix/keys.txt -ef /persist/var/lib/sops-nix/keys.txt")
+        assert machine.succeed("cat /run/secrets/vm-smoke").strip() == "synthetic-sops-ready"
         login_session(machine)
+        assert_kconfig_links(machine)
+        assert user(machine, "kreadconfig6 --file kdeglobals --group VMTest --key State").strip() == "after-reboot"
+        identity_ready(machine)
         machine.screenshot("boot-unlocked-sway")
         power_menu["confirm"](machine, user, visible, "Power off", shortcut=True)
         machine.wait_for_shutdown(timeout=timedelta(seconds=120))
