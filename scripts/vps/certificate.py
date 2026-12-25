@@ -25,6 +25,23 @@ def https_opener(ca_file):
     return opener
 
 
+def regular_file(path):
+    return not path.is_symlink() and path.is_file()
+
+
+def intact_bundle(directory):
+    return directory.is_dir() and regular_file(directory / "tls.crt") and regular_file(directory / "tls.key")
+
+
+def mark_changed(state):
+    fd = os.open(state / "changed", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.utime(fd)
+    finally:
+        os.close(fd)
+
+
 def refresh(request_file, state, ca_file):
     settings = json.loads(request_file.read_text())
     url = settings["url"]
@@ -43,8 +60,9 @@ def refresh(request_file, state, ca_file):
     if len(raw) > 1024 * 1024:
         raise ValueError("certificate response exceeds 1 MiB")
     bundle = json.loads(raw)
+    state.mkdir(parents=True, exist_ok=True, mode=0o700)
     current = state / "current"
-    checkend = "0" if not current.exists() else "604800"
+    checkend = "604800" if current.is_symlink() and intact_bundle(current) else "0"
     with tempfile.TemporaryDirectory(prefix=".candidate-", dir=state) as temp:
         candidate = Path(temp)
         cert, key = candidate / "tls.crt", candidate / "tls.key"
@@ -58,26 +76,31 @@ def refresh(request_file, state, ca_file):
         if check("x509", "-in", str(cert), "-pubkey", "-noout") != check("pkey", "-in", str(key), "-pubout"):
             raise ValueError("certificate and private key do not match")
         identity = hashlib.sha256(cert.read_bytes() + key.read_bytes()).hexdigest()
-        if current.is_symlink() and current.readlink() == Path(identity):
-            return False
         destination = state / identity
-        if not ((destination / "tls.crt").is_file() and (destination / "tls.key").is_file()):
-            if destination.exists():
-                shutil.rmtree(destination)
+        destination_intact = not destination.is_symlink() and intact_bundle(destination)
+        if current.is_symlink() and current.readlink() == Path(identity) and destination_intact:
+            return False
+        if not destination_intact:
             staged = Path(tempfile.mkdtemp(prefix=".stage-", dir=state))
             try:
                 staged.chmod(0o700)
                 shutil.copy2(cert, staged / "tls.crt")
                 shutil.copy2(key, staged / "tls.key")
+                mark_changed(state)
+                if destination.is_symlink() or not destination.is_dir():
+                    destination.unlink(missing_ok=True)
+                elif destination.exists():
+                    shutil.rmtree(destination)
                 os.replace(staged, destination)
             except BaseException:
                 shutil.rmtree(staged, ignore_errors=True)
                 raise
+        else:
+            mark_changed(state)
         pending = state / ".current-next"
         pending.unlink(missing_ok=True)
         pending.symlink_to(identity)
         os.replace(pending, current)
-        (state / "changed").touch(mode=0o600)
         return True
 
 

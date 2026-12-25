@@ -81,4 +81,57 @@ test("subscription worker distinguishes upstream 5xx from 404 and cancels unused
   const trojanRes = await worker.fetch(new Request(`https://example.com/route${uuid}?client=sing-box&mode=trojan`), envTrojanFail);
   assert.equal(trojanRes.status, 502);
   assert.equal(cancelled, 3);
+
+  for (const mode of ["hy2", "trojan"]) {
+    for (const badMetadata of [
+      "{corrupt",
+      "null",
+      "[]",
+      "{}",
+      JSON.stringify({id: "primary"}),
+      JSON.stringify({name: "Primary"}),
+      JSON.stringify({id: 123, name: "Primary"}),
+      JSON.stringify({id: "primary", name: ""}),
+    ]) {
+      let assetCancelled = 0;
+      let rootCancelled = 0;
+      const envMalformed = {
+        ASSETS: {
+          async fetch(req) {
+            const pathname = new URL(req.url).pathname;
+            if (pathname === `${uuid}/metadata.json`) {
+              const payload = mode === "hy2" ? badMetadata : JSON.stringify({id: "primary", name: "Primary"});
+              return new Response(new ReadableStream({
+                start(controller) {
+                  controller.enqueue(new TextEncoder().encode(payload));
+                  controller.close();
+                },
+                cancel() {
+                  rootCancelled++;
+                },
+              }), {status: 200});
+            }
+            if (pathname === `${uuid}/trojan/metadata.json`) {
+              return new Response(badMetadata, {status: 200});
+            }
+            return new Response(new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("{}"));
+              },
+              cancel() {
+                assetCancelled++;
+              },
+            }), {status: 200});
+          },
+        },
+      };
+      const res = await worker.fetch(
+        new Request(`https://example.com/route${uuid}?client=sing-box&mode=${mode}`),
+        envMalformed,
+      );
+      assert.equal(res.status, 502);
+      assert.equal(assetCancelled, 1);
+      if (mode !== "hy2") assert.equal(rootCancelled, 1);
+    }
+  }
 });

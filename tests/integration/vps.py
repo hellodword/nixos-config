@@ -5,7 +5,8 @@ import configparser
 import contextlib
 import copy
 from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
 import os
@@ -179,6 +180,149 @@ class InventoryProtocol(unittest.TestCase):
                 with self.assertRaises(model.DeclarationError) as raised:
                     model.Inventory(candidate)
                 self.assertIn(location, str(raised.exception))
+
+    def test_certificate_refresh_atomicity_and_bundle_repair(self):
+        with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:
+            root = Path(temp)
+            ca_key, ca_cert = root / "ca.key", root / "ca.pem"
+            subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                    "-keyout", str(ca_key), "-out", str(ca_cert), "-days", "365",
+                    "-subj", "/CN=Fixture Root CA",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+                ],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+            def issue_leaf(label, san, days):
+                leaf_key = root / f"{label}.key"
+                leaf_csr = root / f"{label}.csr"
+                leaf_crt = root / f"{label}.crt"
+                leaf_ext = root / f"{label}.ext"
+                leaf_ext.write_text(f"subjectAltName={san}\nbasicConstraints=CA:FALSE\n")
+                subprocess.run(
+                    [
+                        "openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes",
+                        "-keyout", str(leaf_key), "-out", str(leaf_csr),
+                        "-subj", f"/CN={label}",
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                subprocess.run(
+                    [
+                        "openssl", "x509", "-req", "-in", str(leaf_csr),
+                        "-CA", str(ca_cert), "-CAkey", str(ca_key), "-CAcreateserial",
+                        "-out", str(leaf_crt), "-days", str(days), "-extfile", str(leaf_ext),
+                    ],
+                    check=True,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+                cert_text = leaf_crt.read_text()
+                key_text = leaf_key.read_text()
+                identity = hashlib.sha256(leaf_crt.read_bytes() + leaf_key.read_bytes()).hexdigest()
+                return cert_text, key_text, identity, leaf_crt, leaf_key
+
+            _, _, _, api_crt, api_key = issue_leaf("api", "IP:127.0.0.1", 30)
+            long_cert, long_key, long_id, _, _ = issue_leaf("long", "DNS:edge.example.com", 30)
+            short_cert, short_key, short_id, _, _ = issue_leaf("short", "DNS:edge.example.com", 2)
+            active_bundle = {"certificate": long_cert, "key": long_key}
+
+            class CertHandler(BaseHTTPRequestHandler):
+                def do_GET(self):
+                    if self.headers.get("Authorization") != "Bearer fixture-token":
+                        self.send_response(401)
+                        self.end_headers()
+                        return
+                    body = json.dumps(active_bundle).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *_args):
+                    pass
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), CertHandler)
+            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls.load_cert_chain(api_crt, api_key)
+            server.socket = tls.wrap_socket(server.socket, server_side=True)
+            stack.enter_context(serve(server))
+
+            state = root / "state"
+            request_file = root / "request.json"
+            request_file.write_text(json.dumps({
+                "url": f"https://127.0.0.1:{server.server_port}/edge",
+                "token": "fixture-token",
+                "serverName": "edge.example.com",
+            }))
+
+            real_replace = os.replace
+            marker_before_current = []
+            interrupt_after_current = True
+
+            def observed_replace(src, dst):
+                if Path(dst) == state / "current":
+                    changed_file = state / "changed"
+                    marker_before_current.append(
+                        changed_file.is_file() and stat.S_IMODE(changed_file.stat().st_mode) == 0o600
+                    )
+                real_replace(src, dst)
+                if Path(dst) == state / "current" and interrupt_after_current:
+                    raise RuntimeError("interrupted after current switch")
+
+            with patch.object(cert_script.os, "replace", side_effect=observed_replace):
+                with self.assertRaisesRegex(RuntimeError, "interrupted after current switch"):
+                    cert_script.refresh(request_file, state, ca_cert)
+            self.assertEqual(marker_before_current, [True])
+            self.assertEqual((state / "current").readlink(), Path(long_id))
+            self.assertTrue((state / "changed").is_file())
+            self.assertFalse(cert_script.refresh(request_file, state, ca_cert))
+            self.assertTrue((state / "changed").is_file())
+
+            (state / "changed").unlink()
+            self.assertFalse(cert_script.refresh(request_file, state, ca_cert))
+            self.assertFalse((state / "changed").exists())
+
+            # An intact active bundle rejects a replacement within the 7-day window.
+            active_bundle = {"certificate": short_cert, "key": short_key}
+            with self.assertRaises(subprocess.CalledProcessError):
+                cert_script.refresh(request_file, state, ca_cert)
+            self.assertEqual((state / "current").readlink(), Path(long_id))
+
+            # An incomplete active bundle drops the 7-day horizon so recovery succeeds.
+            (state / long_id / "tls.key").unlink()
+            self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
+            self.assertEqual((state / "current").readlink(), Path(short_id))
+            self.assertTrue((state / "changed").is_file())
+
+            # Missing or non-regular files under the active target rebuild in place.
+            (state / "changed").unlink()
+            (state / short_id / "tls.key").unlink()
+            interrupt_after_current = False
+            marker_before_current.clear()
+            with patch.object(cert_script.os, "replace", side_effect=observed_replace):
+                self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
+            self.assertEqual(marker_before_current, [True])
+            self.assertEqual((state / short_id / "tls.key").read_text(), short_key)
+            self.assertTrue((state / "changed").is_file())
+
+            (state / "changed").unlink()
+            decoy = root / "decoy.crt"
+            decoy.write_text(short_cert)
+            (state / short_id / "tls.crt").unlink()
+            (state / short_id / "tls.crt").symlink_to(decoy)
+            self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
+            self.assertFalse((state / short_id / "tls.crt").is_symlink())
+            self.assertEqual((state / short_id / "tls.crt").read_text(), short_cert)
+            self.assertTrue((state / "changed").is_file())
 
     def test_mobile_direct_dns_races_and_routing(self):
         with tempfile.TemporaryDirectory() as temp, contextlib.ExitStack() as stack:

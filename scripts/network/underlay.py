@@ -9,6 +9,7 @@ import selectors
 import signal
 import socket
 import subprocess
+import sys
 import time
 import policy_state
 
@@ -115,20 +116,30 @@ def watch(output_path, reconcile_command="network-policy", spawn_monitor=None, l
             )
 
     initial = True
+    reconcile_pending = True
+
     def refresh():
-        nonlocal initial
+        nonlocal initial, reconcile_pending
         with policy_state.locked(lock_path):
             try:
                 current = observe()
             except (OSError, ValueError, subprocess.SubprocessError):
                 return False
-            if not initial and current == policy_state.read(output_path):
+            changed = initial or current != policy_state.read(output_path)
+            if not changed and not reconcile_pending:
                 return True
-            policy_state.save(output_path, current)
+            if changed:
+                policy_state.save(output_path, current)
+                reconcile_pending = True
         if initial:
             notify_ready()
             initial = False
-        subprocess.run([reconcile_command, "reconcile-runtime"], check=True)
+        try:
+            subprocess.run([reconcile_command, "reconcile-runtime"], check=True)
+        except (OSError, subprocess.SubprocessError) as error:
+            print(f"Underlay runtime reconciliation failed: {error}", file=sys.stderr, flush=True)
+            return False
+        reconcile_pending = False
         return True
 
     running = True

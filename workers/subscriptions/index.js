@@ -56,7 +56,20 @@ export default {
         await asset.body?.cancel();
         return reply(null, metadata.status === 404 ? 404 : 502);
       }
-      const {id, name} = await metadata.json();
+      let parsed;
+      try {
+        parsed = await metadata.json();
+      } catch {
+        await asset.body?.cancel();
+        return reply(null, 502);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) ||
+          typeof parsed.id !== "string" || !parsed.id ||
+          typeof parsed.name !== "string" || !parsed.name) {
+        await asset.body?.cancel();
+        return reply(null, 502);
+      }
+      const {id, name} = parsed;
       const suffix = client === "sing-box" ? ".json" : ".conf";
       const asciiName = (mode === "hy2" ? id : `${id}-${mode}`) + suffix;
       const encodedName = encodeURIComponent(name + suffix).replace(/['()*]/g,

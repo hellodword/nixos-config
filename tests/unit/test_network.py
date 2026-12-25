@@ -712,6 +712,52 @@ class NetworkConfiguration(unittest.TestCase):
             self.assertEqual(reconciled, [None])
             self.assertIsNone(json.loads(path.read_text()))
 
+    def test_underlay_retries_failed_runtime_reconcile_until_converged(self):
+        observed = {"interface": "eth0", "ipv4": "192.0.2.2"}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "underlay.json"
+            monitor = mock.Mock()
+            monitor.poll.return_value = None
+            selector = mock.MagicMock()
+            attempts = 0
+            timeouts = []
+
+            def reconcile(cmd, **kwargs):
+                nonlocal attempts
+                self.assertEqual(cmd, ["policy-command", "reconcile-runtime"])
+                self.assertTrue(kwargs.get("check"))
+                attempts += 1
+                if attempts == 1:
+                    raise subprocess.CalledProcessError(1, cmd)
+                if attempts == 2:
+                    raise OSError("policy command temporarily unavailable")
+
+            def wait(timeout):
+                timeouts.append(timeout)
+                if len(timeouts) <= 2:
+                    self.assertAlmostEqual(timeout, 1.0)
+                    return []
+                raise StopIteration
+
+            selector.select.side_effect = wait
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(underlay, "observe", return_value=observed),
+                mock.patch.object(underlay.selectors, "DefaultSelector") as selectors_,
+                mock.patch.object(underlay.signal, "signal"),
+                mock.patch.object(underlay, "notify_ready") as notify,
+                mock.patch.object(underlay.time, "monotonic", return_value=0),
+                mock.patch.object(underlay.subprocess, "run", side_effect=reconcile),
+                redirect_stderr(stderr),
+            ):
+                selectors_.return_value.__enter__.return_value = selector
+                with self.assertRaises(StopIteration):
+                    underlay.watch(path, "policy-command", lambda: monitor, lock_path=path.parent / ".lock")
+            self.assertEqual(attempts, 3)
+            notify.assert_called_once()
+            self.assertEqual(json.loads(path.read_text()), observed)
+            self.assertIn("Underlay runtime reconciliation failed", stderr.getvalue())
+
     def test_policy_lock_permissions(self):
         with tempfile.TemporaryDirectory() as directory:
             lock_path = Path(directory) / "policy" / ".lock"
@@ -1003,6 +1049,68 @@ class NetworkConfiguration(unittest.TestCase):
                 activate_.assert_called_once()
             self.assertEqual(modes, [False, False, True])
             self.assertEqual(list(root.glob("generation-*")), [(root / "current").resolve()])
+
+    def test_concurrent_generation_change_retries_validation_without_overwriting_newer_generation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            policy = root / "policy.json"
+            policy.write_text("{}")
+            initial = root / "generation-initial"
+            initial.mkdir()
+            runtime.publish(root, initial)
+            args = SimpleNamespace(root=root, policy=policy, action="apply", mode=None)
+            validations = []
+
+            def validate_once_raced(_args, stage):
+                validations.append(stage)
+                if len(validations) == 1:
+                    with runtime.policy_state.locked(root / ".lock"):
+                        concurrent = root / "generation-concurrent"
+                        concurrent.mkdir()
+                        runtime.publish(root, concurrent)
+                        os.rmdir(initial)
+
+            def activate_new(_args, stage, _consumers):
+                previous = (root / "current").resolve(strict=True)
+                self.assertEqual(previous.name, "generation-concurrent")
+                runtime.publish(root, stage)
+                return previous
+
+            with (
+                mock.patch.object(runtime, "parse_arguments", return_value=args),
+                mock.patch.object(runtime, "validate_candidate", side_effect=validate_once_raced),
+                mock.patch.object(runtime, "activate", side_effect=activate_new) as activate_,
+                mock.patch.object(runtime, "show_policy"),
+            ):
+                self.assertEqual(runtime.main(), 0)
+                activate_.assert_called_once()
+            self.assertEqual(len(validations), 2)
+            self.assertFalse(validations[0].exists())
+            self.assertEqual(list(root.glob("generation-*")), [(root / "current").resolve()])
+
+            race_counter = count(1)
+
+            def validate_always_raced(_args, _stage):
+                with runtime.policy_state.locked(root / ".lock"):
+                    previous = (root / "current").resolve(strict=True)
+                    concurrent = root / f"generation-raced-{next(race_counter)}"
+                    concurrent.mkdir()
+                    runtime.publish(root, concurrent)
+                    os.rmdir(previous)
+
+            stderr = io.StringIO()
+            with (
+                mock.patch.object(runtime, "parse_arguments", return_value=args),
+                mock.patch.object(runtime, "validate_candidate", side_effect=validate_always_raced),
+                mock.patch.object(runtime, "activate") as activate_never,
+                redirect_stderr(stderr),
+            ):
+                self.assertEqual(runtime.main(), 1)
+                activate_never.assert_not_called()
+            self.assertIn("active policy generation changed during validation", stderr.getvalue())
+            active = (root / "current").resolve(strict=True)
+            self.assertTrue(active.name.startswith("generation-raced-"))
+            self.assertEqual(list(root.glob("generation-*")), [active])
 
     def test_native_binary_connection_rules_and_jsonc_sources(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -1540,6 +1648,69 @@ class ProxyActivation(unittest.TestCase):
         self.assert_restart_rejected()
         self.assertEqual(self.n_restarts, 1)
         self.assertEqual(self.operations, ["stop", "reset-failed", "start"])
+
+    def test_apply_starts_inactive_enabled_dns_unit_and_restores_prior_state_on_rollback(self):
+        dns_unit = "site-dns.service"
+        manifest = {
+            runtime.PROXY: {"provider.json": "unchanged"},
+            dns_unit: {"dnsdist.conf": "unchanged"},
+        }
+        for generation in (self.previous, self.stage):
+            runtime.policy_state.save(generation / "activation.json", manifest)
+            runtime.policy_state.save(generation / "listeners.json", {runtime.PROXY: [], dns_unit: []})
+
+        unit_states = {
+            runtime.PROXY: {"ActiveState": "active", "MainPID": "123", "NRestarts": "0"},
+            dns_unit: {"ActiveState": "inactive", "MainPID": "0", "NRestarts": "0"},
+        }
+        actions = []
+        fail_proxy_ready = False
+
+        def run_units(program, action, *args, **kwargs):
+            self.assertEqual(program, "systemctl")
+            if action == "show":
+                unit = args[-1]
+                info = unit_states[unit] | {"Result": "success", "ExecMainStatus": "0"}
+                keys = args[0].removeprefix("--property=").split(",")
+                output = "\n".join(info[k] if "--value" in args else f"{k}={info[k]}" for k in keys)
+                return subprocess.CompletedProcess((program, action, *args), 0, output.encode())
+            actions.append((action, *args))
+            for unit in args:
+                if unit not in unit_states:
+                    continue
+                if action == "stop":
+                    unit_states[unit].update(ActiveState="inactive", MainPID="0")
+                elif action == "reset-failed":
+                    unit_states[unit]["NRestarts"] = "0"
+                elif action == "start":
+                    unit_states[unit].update(ActiveState="active", MainPID="321")
+            return subprocess.CompletedProcess((program, action, *args), 0, b"")
+
+        def crash_proxy_during_readiness(_delay):
+            nonlocal fail_proxy_ready
+            if fail_proxy_ready:
+                fail_proxy_ready = False
+                unit_states[runtime.PROXY]["ActiveState"] = "failed"
+
+        self.clock.sleep.side_effect = crash_proxy_during_readiness
+        with mock.patch.object(runtime, "command", side_effect=run_units):
+            fail_proxy_ready = True
+            with self.assertRaisesRegex(ValueError, r"sing-box\.service failed during policy activation") as failure:
+                runtime.activate(SimpleNamespace(root=self.root, action="apply"), self.stage, manifest)
+            self.assertFalse(getattr(failure.exception, "__notes__", []))
+            self.assertEqual((self.root / "current").resolve(), self.previous)
+            self.assertEqual(unit_states[dns_unit]["ActiveState"], "inactive")
+            self.assertEqual(actions.count(("start", dns_unit)), 1)
+
+            actions.clear()
+            unit_states[runtime.PROXY]["ActiveState"] = "active"
+            self.assertEqual(
+                runtime.activate(SimpleNamespace(root=self.root, action="apply"), self.stage, manifest),
+                self.previous,
+            )
+            self.assertEqual((self.root / "current").resolve(), self.stage)
+            self.assertEqual(unit_states[dns_unit]["ActiveState"], "active")
+            self.assertIn(("start", dns_unit), actions)
 
 
 if __name__ == "__main__":

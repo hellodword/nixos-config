@@ -32,6 +32,7 @@ SERVICE_FILES = {
 }
 PROXY = "sing-box.service"
 CONNECT = "site-network-connect.service"
+VALIDATION_ATTEMPTS = 3
 PRIVATE_FILES = {
     "provider": "provider.json",
     "selections": "selections.json",
@@ -157,6 +158,14 @@ def publish(root, generation):
     pending.unlink(missing_ok=True)
     pending.symlink_to(generation.name)
     os.replace(pending, root / "current")
+
+
+def active_generation(root):
+    current = root / "current"
+    try:
+        return (current.parent / os.readlink(current)).resolve()
+    except OSError:
+        return None
 
 
 def unit_properties(unit, properties, run, **options):
@@ -294,15 +303,16 @@ def activate(args, stage, consumers):
     family_change = args.action == "ipv6"
     changed, start, restore = [], [], []
     before_enabled, after_enabled = enabled_units(before), enabled_units(after)
-    for unit in after.keys() - {PROXY}:
+    for unit in sorted(after.keys() - {PROXY}):
         state = unit_state(unit)
-        if before.get(unit) == after[unit] and state not in {"failed", "activating"} and not family_change:
+        expected_state = "active" if unit in after_enabled else "inactive"
+        if before.get(unit) == after[unit] and state == expected_state and not family_change:
             continue
         changed.append(unit)
         running = state in {"active", "reloading", "activating", "failed"}
         if unit in before_enabled and (running or family_change):
             restore.append(unit)
-        if unit in after_enabled and (running or family_change or unit not in before_enabled):
+        if unit in after_enabled:
             start.append(unit)
 
     proxy_changed = family_change or before.get(PROXY) != after[PROXY]
@@ -529,8 +539,9 @@ def main():
                     reconcile_runtime(args.root, mode=args.mode)
             return 0
 
-        for attempt in range(2):
+        for attempt in range(VALIDATION_ATTEMPTS):
             phase = "candidate validation"
+            expected_generation = active_generation(args.root)
             args.ipv4_only = args.mode != "on" if args.action == "ipv6" else ipv6.ipv4_only(args.root)
             stage = Path(tempfile.mkdtemp(prefix="generation-", dir=args.root))
             try:
@@ -539,8 +550,12 @@ def main():
                     show_policy(args, stage)
                     return 0
                 with policy_state.locked(lock_path):
+                    if active_generation(args.root) != expected_generation:
+                        if attempt + 1 == VALIDATION_ATTEMPTS:
+                            raise ValueError("active policy generation changed during validation; retry the operation")
+                        continue
                     if args.action != "ipv6" and args.ipv4_only != ipv6.ipv4_only(args.root):
-                        if attempt:
+                        if attempt + 1 == VALIDATION_ATTEMPTS:
                             raise ValueError("address family changed again during validation; retry the operation")
                         continue
                     phase = "policy activation"

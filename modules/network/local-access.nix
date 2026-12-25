@@ -50,18 +50,39 @@ let
   udpPorts = lib.unique (
     lib.concatMap (settings: ports settings "UDP") (lib.attrValues firewall.allInterfaces)
   );
-  routes = action: ''
+  clearRoutes = ''
+    clear_priority() {
+      local family="$1" pref="$2" err
+      while true; do
+        if err="$(ip "$family" rule del pref "$pref" protocol 99 2>&1)"; then
+          continue
+        fi
+        case "$err" in
+          *"No such file or directory"*) break ;;
+          *)
+            printf '%s\n' "$err" >&2
+            return 1
+            ;;
+        esac
+      done
+    }
+    for pref in 88 89 92 96; do
+      clear_priority -4 "$pref"
+    done
+    clear_priority -6 96
+  '';
+  addRoutes = ''
     # The local WireGuard peer is an internal DNS endpoint, not a LAN host.
-    ip -4 rule ${action} pref 88 to ${lockdown.peer.gatewayIPv4} lookup ${toString lockdown.table} protocol 99
-    ip -4 rule ${action} pref 89 to ${lockdown.peer.gatewayIPv4} unreachable protocol 99
+    ip -4 rule add pref 88 to ${lockdown.peer.gatewayIPv4} lookup ${toString lockdown.table} protocol 99
+    ip -4 rule add pref 89 to ${lockdown.peer.gatewayIPv4} unreachable protocol 99
     ${lib.concatMapStringsSep "\n" (
-      prefix: "ip -4 rule ${action} pref 92 to ${prefix} lookup main protocol 99"
+      prefix: "ip -4 rule add pref 92 to ${prefix} lookup main protocol 99"
     ) native4}
     ${lib.concatMapStringsSep "\n"
       (
         family:
         lib.concatMapStringsSep "\n" (
-          port: "ip ${family} rule ${action} pref 96 iif lo ipproto udp sport ${port} lookup main protocol 99"
+          port: "ip ${family} rule add pref 96 iif lo ipproto udp sport ${port} lookup main protocol 99"
         ) udpPorts
       )
       [
@@ -89,7 +110,8 @@ in
       tables.site_local_access = {
         family = "inet";
         content = ''
-          # Docker's inventory service maintains only ordinary bridge names.
+          # Docker's network inventory service populates @docker_bridges with managed
+          # non-isolated bridge interfaces (docker0, br-site-direct, and standard Compose bridges).
           set docker_bridges { type ifname; }
           chain admitted {
             ct mark set ${lockdown.ctMark} meta mark set 0x6c6f636c accept
@@ -144,8 +166,11 @@ in
         Type = "oneshot";
         RemainAfterExit = true;
       };
-      script = routes "add";
-      preStop = routes "del";
+      script = ''
+        ${clearRoutes}
+        ${addRoutes}
+      '';
+      preStop = clearRoutes;
     };
   };
 }

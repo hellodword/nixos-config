@@ -18,14 +18,19 @@ let
   hardened = import ../../lib/service-hardening.nix;
   reload = pkgs.writeShellScript "reload-vps-certificate" ''
     set -eu
-    if [ -f ${certState}/changed ]; then
-      for unit in site-vps-proxy.service ${lib.optionalString (web != { }) "nginx.service"}; do
-        if [ "$(${pkgs.systemd}/bin/systemctl show -P ActiveState "$unit")" = "active" ]; then
-          ${pkgs.systemd}/bin/systemctl try-restart "$unit"
+    for unit in site-vps-proxy.service ${lib.optionalString (web != { }) "nginx.service"}; do
+      state="$(${pkgs.systemd}/bin/systemctl show -P ActiveState "$unit")"
+      if [ -f ${certState}/changed ]; then
+        ${pkgs.systemd}/bin/systemctl reset-failed "$unit" || true
+        ${pkgs.systemd}/bin/systemctl restart "$unit"
+      elif [ "$state" = "failed" ] || [ "$state" = "inactive" ]; then
+        if [ -f ${certificate}/tls.crt ] && [ -f ${certificate}/tls.key ]; then
+          ${pkgs.systemd}/bin/systemctl reset-failed "$unit" || true
+          ${pkgs.systemd}/bin/systemctl start "$unit"
         fi
-      done
-      rm -f ${certState}/changed
-    fi
+      fi
+    done
+    rm -f ${certState}/changed
   '';
 in
 {
@@ -73,6 +78,7 @@ in
         timeout server 5m
       frontend tls
         bind 0.0.0.0:443
+        ${lib.optionalString config.networking.enableIPv6 "bind [::]:443 v6only"}
         tcp-request inspect-delay 5s
         tcp-request content accept if { req.ssl_hello_type 1 }
         ${lib.concatStringsSep "\n" (
