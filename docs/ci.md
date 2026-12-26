@@ -83,5 +83,5 @@ Nix 随后给出的具体原因写入 `timings.jsonl` 中 `build` 记录的可�
 
 1. 在公开仓库 **Settings → Actions → General** 允许 GitHub 官方 Actions，并勾选允许工作流创建与批准 PR。
 2. 按 [构建缓存签名密钥](cache.md#签名密钥管理) 生成密钥对，将公钥写入 `infra/nix/cache-identity.json`，私钥写入仓库 Actions Secret `NIX_CACHE_SIGNING_KEY`。
-3. 推送或手动在 `master` 运行一次 **Verify and cache**。首次发布会自动创建公开缓存 package（`*-cache`）与私有受限缓存 package（`*-cache-private`）、写入 `nix-cache-info`，并默认启用 `Inherit access from source repository`（源仓库自动具备管理与写入权限）。
-4. 打开 GitHub **Packages → Package settings** 核对可见性：将公开缓存 `*-cache` 设为 **Public**（供外部客户端匿名读取），并确认私有缓存 `*-cache-private` 保持 **Private**（仅凭具备 `read:packages` 权限的令牌或同仓库 Actions 访问）。
+3. 推送或手动在 `master` 运行一次 **Verify and cache**。首次运行会自动初始化公开缓存 package（`*-cache`）与声明了私有层作用域的私有受限缓存 package（`*-cache-private`），写入 `nix-cache-info` 并将源仓库加入 **Manage Actions access**（`Write` 权限）。
+4. 公开仓库通过内置 `GITHUB_TOKEN` 首次创建的 GHCR package 默认继承源仓库的 **Public** 可见性。首次初始化后，打开 GitHub **Packages → Package settings → Danger Zone → Change visibility** 将私有缓存 `*-cache-private` 设为 **Private**（同时确认 **Manage Actions access** 中源仓库仍保留 `Write` 权限），公开缓存 `*-cache` 保持 **Public** 供外部匿名读取。CI 发布器在实际上传私有层产物前会做无凭据匿名探测，拒绝向公开可见的 GHCR 包写入 `privateBuilds`。

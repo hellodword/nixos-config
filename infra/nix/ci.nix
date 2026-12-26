@@ -708,11 +708,15 @@ let
                   else
                     fail "${label} requires a CI proxy URI";
               };
+          defaultPrivateUri = sCacheConfig.ci.privateUri or null;
+          publicSubstituters = builtins.filter (
+            uri: uri != defaultPrivateUri
+          ) sCacheConfig.ci.settings.substituters;
           publicCache = {
             registry = sIdentity.registry or "ghcr.io";
             inherit (sIdentity) repository publicKey;
             targetUri = sCacheConfig.ci.uri;
-            readSubstituters = sCacheConfig.ci.settings.substituters;
+            readSubstituters = publicSubstituters;
             trustedPublicKeys = sCacheConfig.ci.settings.trusted-public-keys;
           };
           cache =

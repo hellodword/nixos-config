@@ -17,6 +17,29 @@ nix store info --store "$cache_url"
 curl -fsS http://172.17.0.1:37516/nix-cache-info
 ```
 
+### 宿主私有缓存凭据（GitHub Classic PAT）
+
+GitHub Packages / Container Registry（`ghcr.io`）在 GitHub Actions 之外仅支持 **Personal access token (classic)**（`ghp_...`）认证，不支持 Fine-grained personal access tokens。为宿主机申请只读拉取令牌时遵循最小权限原则：
+
+1. 在 GitHub 打开 **Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate new token (classic)**。
+2. 在权限列表中**仅单独勾选 `read:packages` 子项**（不勾选父项 `write:packages`、`delete:packages` 或顶部的 `repo`，避免界面连带授予私有代码仓库读写权限）。
+3. 在宿主机将凭据写入 `0600 root:root` 的 `/persist/etc/nix/oranc.netrc`（Nix 按 substituter URL 中的本地代理地址 `172.17.0.1` 匹配 Basic Auth 凭据并交由本地 `oranc` 向 `ghcr.io` 换取拉取令牌；该文件仅由宿主 `nix-daemon` 读取，不挂载进任何 `devc` 开发容器，写入或更新后无需重启服务即可生效）：
+
+```text
+machine 172.17.0.1
+login hellodword
+password ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+```
+
+核对文件权限与私有缓存连通性：
+
+```sh
+sudo chmod 0600 /persist/etc/nix/oranc.netrc
+sudo chown root:root /persist/etc/nix/oranc.netrc
+sudo curl -fsSL --netrc-file /persist/etc/nix/oranc.netrc \
+  http://172.17.0.1:37515/ghcr.io/hellodword/nixos-config-cache-private/nix-cache-info
+```
+
 ### 开发容器及其他 Nix 客户端
 
 开发容器按优先级依次复用镜像层、挂载在 `/var/cache/devcontainer-nix` 的共享 `file://` 缓存、宿主 `harmonia` 和 `oranc`。容器仅启用显式传入的宿主端点。设置 `DEVCONTAINER_HOST_STORE_CACHE_ADDR` 后，容器校验 `/nix-cache-info` 并为 `harmonia` 启用 `trusted=1`。设置 `DEVCONTAINER_LOCAL_CACHE_ADDR` 后，容器使用 `oranc` 并保持公钥验签。
@@ -50,7 +73,7 @@ PATH="$ci_tools/bin:$PATH" python3 -sE -m tests.integration.cache --nixpkgs-inpu
 [nix/ci.nix](../nix/ci.nix) 声明构建组、VM 组与缓存策略，[nix/cache-policy.nix](../nix/cache-policy.nix)（调用 `inputs.infra.lib.cache.mkPolicy`）与 [infra/ci/cache.py](../infra/ci/cache.py) 协同管理**公开与私有双层签名 GHCR 二进制缓存**以及**跨阶段无 store 载荷的按需 `.drv` 实例化**：
 
 - **源码树、受限载荷分层与发布种子筛选**：`flake.outPath` 始终列入 `excludedPaths`；`mkPolicy` 对候选包、`extraRestricted` 与 `extraExcluded`（含启用 unRAR 的 `p7zip`、`anytype`、`anytype-heart`、`google-chrome`、`vscode`、`vscodeServer`、`vscode-pylance` 及其 Firejail、XWayland、Bubblewrap 与项目工具沙箱外层包装）递归解包 `passthru.unwrapped` / `unwrapped` 检查可再分发性，并对 `bundles` 声明的聚合镜像做输入图传染分析。不可公开再分发的受限产物严禁进入公共缓存，同时自动归入 `privateBuilds`，在配置了 `privateTarget`（如 `hellodword/nixos-config-cache-private` 及下游 `hellodword/devcontainers-nix-cache-private`）的作用域中单独签名发布至私有 GHCR 仓库。`prepare_inventory()`（Stage 1 覆盖全量 `manifest.roots`，Stage 2 通过 `--group <group>` 限定为当前单 VM 组已实例化的 `.drv` 子图及关联 `bundles`）选择允许二进制替代（`allowSubstitutes`）、非本地拼装（`!preferLocalBuild`）且非中间 `kvm` 建盘步骤（仅保留当前作用域 `roots` 顶层任务中的 `kvm` 测试结果）的 derivation 输出作为公共缓存发布种子。
-- `Publisher.discover()` 按 `public` 与 `private` 两层独立遍历运行时 `references`：公共层遇到 `excluded` 路径时记录该路径并停止展开其引用；私有层以 `privateBuilds` 输出为种子，发布受限产物及其未进入公共缓存的依赖路径。
+- `Publisher.discover()` 按 `public` 与 `private` 两层独立遍历运行时 `references`：公共层遇到 `excluded` 路径时记录该路径并停止展开其引用；私有层以 `privateBuilds` 输出为种子，发布受限产物及其未进入公共缓存的依赖路径。向 `ghcr.io` 推送私有层产物前，发布器以无凭据请求探测目标仓库的匿名可读性，若目标包仍处于公开可见状态则立即中止上传。
 - **公共签名缓存（`oranc` / GHCR）的 Ed25519 验签分流**：`nix build` 在 `require-sigs = true` 下统一从公共只读 substituters、共享缓存与目标缓存并发恢复已有产物并写入 `/nix/var/nix/db/db.sqlite`。发布器读取本地 `nix path-info --json` 元数据，在内存中以 `trustedPublicKeys` 校验每条可再分发路径的 Ed25519 指纹签名：
   - 通过当前目标缓存公钥验签的路径计入 `targetHits` 并跳过上传；
   - 通过其他可信上游或共享缓存公钥验签的路径计入 `upstreamHits` 并跳过上传；

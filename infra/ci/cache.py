@@ -395,6 +395,43 @@ def initialize_targets(state, *, skip_initialize=False):
         )
 
 
+def assert_ghcr_repository_private(repository):
+    opener = urllib.request.build_opener()
+    token_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repository}:pull"
+    try:
+        with opener.open(urllib.request.Request(token_url), timeout=30) as response:
+            payload = json.loads(response.read().decode())
+    except HTTPError as error:
+        if error.code in (401, 403, 404):
+            return
+        raise
+    token = payload.get("token") or payload.get("access_token")
+    if not token:
+        return
+    manifest_req = urllib.request.Request(
+        f"https://ghcr.io/v2/{repository}/manifests/nix-cache-info",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": (
+                "application/vnd.oci.image.manifest.v1+json, "
+                "application/vnd.docker.distribution.manifest.v2+json"
+            ),
+        },
+        method="HEAD",
+    )
+    try:
+        with opener.open(manifest_req, timeout=30):
+            pass
+    except HTTPError as error:
+        if error.code in (401, 403, 404):
+            return
+        raise
+    raise RuntimeError(
+        f"Private cache repository ghcr.io/{repository} is publicly readable; "
+        "set its visibility to Private in GitHub Package settings"
+    )
+
+
 class Publisher:
     def __init__(self, state, configuration, *, tier="public"):
         self.state = Path(state)
@@ -452,6 +489,7 @@ class Publisher:
         self.seen = set()
         self.pending = {}
         self.published = set()
+        self.visibility_verified = False
         self.background_phase = f"publish-{configuration.get('group') or 'dependencies'}" if self.dry_run else "background"
         self.phase = self.background_phase
         self.retry_failures = 0
@@ -569,6 +607,15 @@ class Publisher:
         ]
         if not ordered:
             return
+        if (
+            self.tier == "private"
+            and not self.dry_run
+            and not self.visibility_verified
+            and not settings.get("no_ssl")
+            and settings.get("registry", "ghcr.io").lower().removesuffix(":443") == "ghcr.io"
+        ):
+            assert_ghcr_repository_private(settings["repository"])
+            self.visibility_verified = True
         batch_size = DRAIN_BATCH if drain else BACKGROUND_BATCH
         batches = (
             [ordered[idx : idx + batch_size] for idx in range(0, len(ordered), batch_size)]
@@ -978,8 +1025,7 @@ def configure_client(state, *, publish=False):
             active_subs.append(uri)
         except HTTPError as error:
             if (
-                not publish
-                and cleaned in targets
+                (not publish or cleaned not in targets)
                 and (
                     error.code in (401, 403, 404)
                     or (error.code == 500 and _ghcr_package_missing(cleaned, auth_header))

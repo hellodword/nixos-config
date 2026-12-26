@@ -583,6 +583,7 @@ def check_cache_config(work):
                 cacheConfig = builtins.removeAttrs single [ "privateTarget" ];
                 privateCacheIdentity = privateTarget;
               };
+              publicOnly = { build = {}; cachePolicy = {}; privateCacheIdentity = null; };
               public = { build = {}; cachePolicy = {}; cacheConfig = single; };
             };
           };
@@ -594,6 +595,8 @@ def check_cache_config(work):
     ], cwd=ROOT))
     dual, single = settings["dual"], settings["single"]
     assert single["privateTarget"] is None and not settings["caches"]["public"].get("private")
+    assert not settings["caches"]["publicOnly"].get("private")
+    assert settings["caches"]["publicOnly"]["readSubstituters"] == settings["caches"]["public"]["readSubstituters"]
     assert dual["privateTarget"] == {
         "registry": "ghcr.io", "repository": "fixture/private", "publicKey": "private",
     }
