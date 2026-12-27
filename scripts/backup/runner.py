@@ -32,6 +32,8 @@ from state import (
     record_start, safe_error, success_path,
 )
 from schedule import automatic_decision, recent, window_at, window_complete
+
+POLICY_HASH_VERSION = 1
 STOP_AT = None
 
 
@@ -61,17 +63,48 @@ def relative(value):
     return path
 
 
+def policy_hash(policy):
+    selection = {
+        "version": POLICY_HASH_VERSION,
+        "host": policy["host"],
+        "roots": [{
+            "path": str(relative(rule["path"])),
+            "required": bool(rule.get("required", False)),
+            "includePaths": list(rule.get("includePaths", [])),
+            "excludeNames": list(rule.get("excludeNames", [])),
+            "excludePaths": list(rule.get("excludePaths", [])),
+        } for rule in policy.get("roots", [])],
+    }
+    canonical = json.dumps(selection, sort_keys=True, separators=(",", ":")).encode()
+    return f"v{POLICY_HASH_VERSION}:" + hashlib.sha256(canonical).hexdigest()
+
+
 def select(source, policy):
+    plan, _ = select_with_required(source, policy)
+    return plan
+
+
+def select_with_required(source, policy):
     source = source.resolve(strict=True)
     device = source.stat().st_dev
     selected = {}
+    required_nodes = {}
     absent = []
     roots = [relative(rule["path"]) for rule in policy["roots"]]
     for index, root in enumerate(roots):
         if any(root == other or root in other.parents or other in root.parents for other in roots[index + 1:]):
             raise ValueError("backup roots must not overlap")
 
-    content_paths = set()
+    content_count = 0
+
+    def add(path, rule, node_type, size=0):
+        nonlocal content_count
+        key = path.relative_to(source).as_posix()
+        selected[key] = size
+        if rule.get("required", False):
+            required_nodes[key] = node_type
+        if node_type == "symlink" or size > 0:
+            content_count += 1
 
     def visit(path, root, rule):
         check_interrupted()
@@ -89,14 +122,13 @@ def select(source, policy):
         if stat.S_ISDIR(item.st_mode):
             children = sorted(path.iterdir())
             if not children and included:
-                selected[path.relative_to(source).as_posix()] = 0
+                add(path, rule, "dir")
             for child in children:
                 visit(child, root, rule)
-        elif included and (stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode)):
-            key = path.relative_to(source).as_posix()
-            selected[key] = item.st_size if stat.S_ISREG(item.st_mode) else 0
-            if stat.S_ISLNK(item.st_mode) or item.st_size > 0:
-                content_paths.add(key)
+        elif included and stat.S_ISREG(item.st_mode):
+            add(path, rule, "file", item.st_size)
+        elif included and stat.S_ISLNK(item.st_mode):
+            add(path, rule, "symlink")
         # Sockets, FIFOs and device nodes are runtime state, not backup content.
 
     for rule in policy["roots"]:
@@ -115,32 +147,55 @@ def select(source, policy):
                 raise ValueError("required backup root is missing: " + str(path))
             absent.append(str(name))
             continue
-        before = len(content_paths)
+        before = content_count
         visit(path, path, rule)
-        if rule.get("required", False) and len(content_paths) == before:
+        if rule.get("required", False) and content_count == before:
             raise ValueError("required backup root selected no non-empty content: " + str(path))
     if not selected or not any(selected.values()):
         raise ValueError("refusing an empty backup selection")
-    return {"paths": sorted(selected), "bytes": sum(selected.values()), "missingOptional": absent}
+    plan = {"paths": sorted(selected), "bytes": sum(selected.values()), "missingOptional": absent}
+    return plan, required_nodes
 
 
 def restic_command(binary, arguments, state, *, cwd=None, capture=False, log_name="last-command.log"):
-    """Drain output through cancellation so Restic can release its remote lock."""
     check_interrupted()
-    log = state / log_name
+    process = subprocess.Popen([binary, *arguments], cwd=cwd,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    return drain_restic(process, state / log_name, capture=capture)
+
+
+def drain_restic(process, log, *, capture=False, listing_item=None):
+    """Drain output through cancellation so Restic can release its remote lock."""
     summary = None
     item_errors = []
     tail = b""
     captured = bytearray()
-    pending = b""
+    pending = bytearray()
     error = None
     deadline = None
-    process = subprocess.Popen([binary, *arguments], cwd=cwd,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+    def consume(line):
+        nonlocal summary, error
+        try:
+            item = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(item, dict):
+            return
+        if item.get("message_type") == "exit_error":
+            error = item.get("message", "")
+        elif listing_item is not None:
+            listing_item(item)
+        elif item.get("message_type") == "summary":
+            summary = item
+        elif item.get("message_type") == "error":
+            detail = item.get("error")
+            item_errors.append(detail.get("message", "") if isinstance(detail, dict) else str(detail or ""))
+
     try:
         with selectors.DefaultSelector() as poll:
             poll.register(process.stdout, selectors.EVENT_READ)
-            stream = log.open("wb")
+            stream = log.open("ab" if listing_item is not None else "wb")
             try:
                 log.chmod(0o600)
                 while poll.get_map() or process.poll() is None:
@@ -159,61 +214,47 @@ def restic_command(binary, arguments, state, *, cwd=None, capture=False, log_nam
                         continue
                     if stream.tell() + len(block) > 4 * 1024 * 1024:
                         stream.close()
-                        log.replace(state / (log_name + ".1"))
+                        log.replace(log.with_name(log.name + ".1"))
                         stream = log.open("wb")
                         log.chmod(0o600)
                     stream.write(block)
                     stream.flush()
-                    tail = (tail + block)[-8192:]
+                    if listing_item is None:
+                        tail = (tail + block)[-8192:]
                     if capture:
                         captured.extend(block)
                         if len(captured) > 1024 * 1024:
                             raise RuntimeError("lock inspection output exceeds limit")
-                    pending += block
-                    lines = pending.split(b"\n")
-                    pending = lines.pop()[-65536:]
-                    for line in lines:
-                        try:
-                            item = json.loads(line)
-                            if item.get("message_type") == "summary":
-                                summary = item
-                            elif item.get("message_type") == "error":
-                                detail = item.get("error")
-                                item_errors.append(detail.get("message", "") if isinstance(detail, dict) else str(detail or ""))
-                            elif item.get("message_type") == "exit_error":
-                                error = item.get("message", "")
-                        except (ValueError, AttributeError):
-                            pass
+                    lines = block.split(b"\n")
+                    pending.extend(lines[0])
+                    if len(lines) > 1:
+                        consume(pending)
+                        for line in lines[1:-1]:
+                            consume(line)
+                        pending = bytearray(lines[-1])
+                    # A listing's snapshot header can contain every selected path.
+                    if listing_item is None:
+                        del pending[:-65536]
                 if pending:
-                    try:
-                        item = json.loads(pending)
-                        if item.get("message_type") == "summary":
-                            summary = item
-                        elif item.get("message_type") == "error":
-                            detail = item.get("error")
-                            item_errors.append(detail.get("message", "") if isinstance(detail, dict) else str(detail or ""))
-                        elif item.get("message_type") == "exit_error":
-                            error = item.get("message", "")
-                    except (ValueError, AttributeError):
-                        pass
+                    consume(pending)
                 code = process.wait()
             finally:
                 stream.close()
         if STOP_AT is not None:
             raise Interrupted(code)
         if code:
-            raise ResticError(code, error or tail.decode(errors="replace"), summary=summary, errors=item_errors)
+            detail = "snapshot listing failed" if listing_item is not None else tail.decode(errors="replace")
+            raise ResticError(code, error or detail, summary=summary, errors=item_errors)
         return bytes(captured) if capture else summary
     finally:
-        # Unexpected local I/O failures still leave the pipe open during cleanup.
+        process.stdout.close()
         if process.poll() is None:
             process.terminate()
             try:
-                process.communicate(timeout=25)
+                process.wait(timeout=25)
             except subprocess.TimeoutExpired:
                 process.kill()
-                process.communicate()
-        process.stdout.close()
+                process.wait()
 
 
 def boot_time():
@@ -290,9 +331,9 @@ def recover_locks(binary, state, coordinator):
     restic_command(binary, ["unlock", "--remove-all"], state, log_name="lock-recovery.log")
 
 
-def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
+def with_lock_recovery(binary, state, recovery_lock, command):
     try:
-        return restic_command(binary, arguments, state, cwd=cwd)
+        return command()
     except ResticError as error:
         if error.code != 11 or recovery_lock is None:
             raise
@@ -302,7 +343,56 @@ def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
             raise
         except (OSError, ValueError, RuntimeError) as recovery:
             raise ResticError(11, f"{error.detail}; lock recovery: {safe_error(recovery)}") from recovery
-    return restic_command(binary, arguments, state, cwd=cwd)
+    return command()
+
+
+def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
+    return with_lock_recovery(binary, state, recovery_lock,
+                              lambda: restic_command(binary, arguments, state, cwd=cwd))
+
+
+def require_snapshot_id(snapshot_id):
+    if not isinstance(snapshot_id, str) or not re.fullmatch(r"[0-9a-f]{64}", snapshot_id):
+        raise RuntimeError("Missing or invalid full Restic snapshot ID")
+    return snapshot_id
+
+
+def verify_snapshot_nodes(binary, snapshot_id, required_nodes, state, *, recovery_lock=None):
+    require_snapshot_id(snapshot_id)
+
+    def verify():
+        check_interrupted()
+        missing = set(required_nodes)
+        header = False
+        type_mismatch = False
+
+        def inspect(item):
+            nonlocal header, type_mismatch
+            if item.get("message_type") == "snapshot" or item.get("struct_type") == "snapshot":
+                header = item.get("id") == snapshot_id
+            elif item.get("message_type") == "node" or item.get("struct_type") == "node":
+                path = item.get("path", "")
+                if not isinstance(path, str):
+                    return
+                name = path.lstrip("/")
+                if name in required_nodes:
+                    if item.get("type") != required_nodes[name]:
+                        type_mismatch = True
+                    else:
+                        missing.discard(name)
+
+        process = subprocess.Popen([binary, "ls", "--json", snapshot_id],
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        drain_restic(process, state / "last-command.log", listing_item=inspect)
+        if not header:
+            raise RuntimeError("Missing or mismatched Restic snapshot header")
+        if type_mismatch:
+            raise RuntimeError("Restic snapshot has a required node type mismatch")
+        if missing:
+            count = len(missing)
+            raise RuntimeError(f"Restic snapshot is missing {count} required node{'s' if count != 1 else ''}")
+
+    with_lock_recovery(binary, state, recovery_lock, verify)
 
 
 def transient_vanished_only(source, policy, paths, errors):
@@ -332,8 +422,8 @@ def transient_vanished_only(source, policy, paths, errors):
     return True
 
 
-def backup(args, policy, metadata, common, command):
-    plan = select(args.source, policy)
+def backup(args, policy, metadata, common, command, *, recovery_lock=None):
+    plan, required_nodes = select_with_required(args.source, policy)
     partial_warning = False
     with tempfile.NamedTemporaryFile(dir=args.state) as files:
         for name in plan["paths"]:
@@ -357,11 +447,15 @@ def backup(args, policy, metadata, common, command):
                 partial_warning = True
             else:
                 raise
-    if not isinstance(summary, dict) or not summary.get("snapshot_id"):
+    if not isinstance(summary, dict):
         raise RuntimeError("Restic completed without a backup summary")
+    snapshot_id = require_snapshot_id(summary.get("snapshot_id"))
+    verify_snapshot_nodes(args.restic, snapshot_id, required_nodes, args.state, recovery_lock=recovery_lock)
     success_record = metadata | {
         "time": int(time.time()),
-        "snapshot": summary["snapshot_id"],
+        "snapshot": snapshot_id,
+        "policyHash": policy_hash(policy),
+        "requiredNodes": required_nodes,
         "files": len(plan["paths"]),
         "bytes": plan["bytes"],
         "missingOptional": plan["missingOptional"],
@@ -381,6 +475,24 @@ def backup(args, policy, metadata, common, command):
     return partial_warning
 
 
+def maintenance_snapshot(state, policy, record):
+    saved = read_record(success_path(state, "backup"))
+    if record.get("partialReadWarning") or saved.get("partialReadWarning"):
+        raise RuntimeError("Refusing to prune after a partial backup")
+    if saved.get("policyHash") != policy_hash(policy):
+        raise RuntimeError("Refusing to prune without a backup matching the current policy")
+    snapshot_id = require_snapshot_id(saved.get("snapshot"))
+    required_nodes = saved.get("requiredNodes")
+    if (
+        not isinstance(required_nodes, dict)
+        or any(not isinstance(name, str) or node_type not in ("file", "dir", "symlink")
+               for name, node_type in required_nodes.items())
+        or (not required_nodes and any(rule.get("required", False) for rule in policy.get("roots", [])))
+    ):
+        raise RuntimeError("Refusing to prune with missing or invalid required nodes")
+    return snapshot_id, required_nodes
+
+
 def on_ac_power():
     # systemd-ac-power also handles desktops with no battery or power supplies.
     return subprocess.run(["systemd-ac-power"], timeout=5, check=False).returncode == 0
@@ -394,6 +506,7 @@ def new_attempt(operation):
 def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coordinator=None):
     check_interrupted()
     record = metadata | new_attempt(operation) | {"result": "running", "phase": operation}
+    recovery_lock = coordinator if policy.get("recoverStaleLocks") else None
 
     def phase(name):
         check_interrupted()
@@ -403,8 +516,7 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
             atomic_json(args.run_state, record)
 
     def command(arguments, *, cwd=None):
-        return restic(args.restic, arguments, args.state, cwd=cwd,
-                      recovery_lock=coordinator if policy.get("recoverStaleLocks") else None)
+        return restic(args.restic, arguments, args.state, cwd=cwd, recovery_lock=recovery_lock)
 
     try:
         record_start(args.state, record)
@@ -414,7 +526,7 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
         check_flags = ["--with-cache"] if policy.get("checkWithCache", False) else []
         if operation == "backup" or (operation == "maintenance" and not reuse_backup):
             phase("selection-and-backup")
-            if backup(args, policy, metadata, common, command):
+            if backup(args, policy, metadata, common, command, recovery_lock=recovery_lock):
                 record["partialReadWarning"] = True
         if operation == "check":
             parts = policy.get("checkPartitions", 12)
@@ -438,6 +550,16 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
             if operation == "maintenance":
                 if reuse_backup:
                     offset = policy.get("schedule", {}).get("offsetMinutes", 0)
+                    window = window_at(policy["schedule"], time.time(), offset)
+                    if not window or window["id"] != metadata["window"] or not window["maintenance"] or not on_ac_power():
+                        record.update(result="skipped", reason="awaiting maintenance window and AC power")
+                        return
+                phase("verify-backup")
+                snapshot_id, required_nodes = maintenance_snapshot(args.state, policy, record)
+                if reuse_backup:
+                    verify_snapshot_nodes(args.restic, snapshot_id, required_nodes, args.state,
+                                          recovery_lock=recovery_lock)
+                    # Listing a large snapshot can outlast the maintenance window.
                     window = window_at(policy["schedule"], time.time(), offset)
                     if not window or window["id"] != metadata["window"] or not window["maintenance"] or not on_ac_power():
                         record.update(result="skipped", reason="awaiting maintenance window and AC power")

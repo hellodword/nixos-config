@@ -28,6 +28,37 @@ class SelectionTest(unittest.TestCase):
         (self.root / "data").mkdir()
         (self.root / "data/keep").write_text("important")
 
+    def test_policy_hash_covers_only_the_versioned_selection(self):
+        policy = {"host": "fixture", "roots": [{"path": "data"}]}
+        digest = backup.policy_hash(policy)
+        self.assertEqual(digest, "v1:64b16a54d48eb85242e45ce3fa6623904677132c0d3be1a5dc7316aa67d94979")
+        rule = {"path": "data", "required": False, "includePaths": [], "excludeNames": [], "excludePaths": []}
+        adjusted = policy | {"roots": [rule], "schedule": {"offsetMinutes": 5}, "health": {"backup": 500},
+                             "minimumIntervalSeconds": {"check": 30}, "automatic": {"enable": False}}
+        self.assertEqual(backup.policy_hash(adjusted), digest)
+        self.assertNotEqual(backup.policy_hash(policy | {"host": "another"}), digest)
+        for change in ({"path": "files"}, {"required": True}, {"includePaths": ["*.key"]},
+                       {"excludeNames": ["Cache"]}, {"excludePaths": ["tmp/*"]}):
+            with self.subTest(change=change):
+                self.assertNotEqual(backup.policy_hash(policy | {"roots": [rule | change]}), digest)
+        with self.assertRaises(ValueError):
+            backup.policy_hash(policy | {"roots": [{"path": "data/../other"}]})
+
+    def test_required_nodes_follow_selection_without_changing_the_plan(self):
+        (self.root / "data/empty").mkdir()
+        (self.root / "data/link").symlink_to("/outside")
+        (self.root / "data/zero").touch()
+        (self.root / "data/skip").write_text("excluded")
+        (self.root / "optional").write_text("other")
+        policy = {"roots": [{"path": "data", "required": True, "excludeNames": ["skip"]},
+                            {"path": "optional"}, {"path": "absent"}]}
+        plan, nodes = backup.select_with_required(self.root, policy)
+        self.assertEqual(nodes, {"data/empty": "dir", "data/keep": "file", "data/link": "symlink",
+                                 "data/zero": "file"})
+        self.assertEqual(plan, {"paths": [*sorted(nodes), "optional"], "bytes": len(b"importantother"),
+                                "missingOptional": ["absent"]})
+        self.assertEqual(backup.select(self.root, policy), plan)
+
     def test_plan_accounts_for_selected_bytes_and_optional_roots(self):
         for name in ("Cache/blob", "generated/nested/result", "archive/notes"):
             path = self.root / "data" / name
@@ -257,8 +288,10 @@ class CoordinatorTest(unittest.TestCase):
         other = self.root / "site-backup-other"
         other.mkdir()
         for directory in (self.state, other):
-            backup.atomic_json(directory / "backup-success.json",
-                               {"time": self.now - 60, "window": "2020-03-16:09:00:11:00"})
+            backup.atomic_json(directory / "backup-success.json", {
+                "time": self.now - 60, "window": "2020-03-16:09:00:11:00", "snapshot": "a" * 64,
+                "policyHash": backup.policy_hash(backup.read_record(self.policy)), "requiredNodes": {},
+            })
         self.start("check")
         for operation in ("check", "restore-test"):
             backup.record_result(other, backup.new_attempt(operation) | {
@@ -268,14 +301,47 @@ class CoordinatorTest(unittest.TestCase):
                                restic="restic", run_state=None)
         with patch.object(backup.time, "time", return_value=self.now), \
                 patch.object(backup, "on_ac_power", return_value=True), \
+                patch.object(backup, "verify_snapshot_nodes") as verify, \
                 patch.object(backup, "restic") as restic:
             backup.execute(args)
             restic.assert_not_called()
             args.state = other
             backup.execute(args)
+        verify.assert_called_once_with("restic", "a" * 64, {}, other, recovery_lock=None)
         self.assertEqual([call.args[1][0] for call in restic.call_args_list], ["forget", "check"])
         self.assertIn("--prune", restic.call_args_list[0].args[1])
         self.assertEqual(backup.attempt(other, "maintenance")["result"], "success")
+
+    def test_prune_requires_a_complete_success_record_even_after_a_fresh_backup(self):
+        policy = backup.read_record(self.policy) | {"roots": [{"path": "document", "required": True}],
+                                                   "retention": ["--keep-last", "1"]}
+        args = SimpleNamespace(state=self.state, restic="restic", run_state=None)
+        metadata = {"host": "fixture", "window": "2020-03-16:09:00:11:00"}
+        success = metadata | {"snapshot": "a" * 64, "policyHash": backup.policy_hash(policy),
+                              "requiredNodes": {"document": "file"}}
+        invalid = [{key: value for key, value in success.items() if key != field}
+                   for field in ("snapshot", "policyHash", "requiredNodes")]
+        invalid.extend(success | {"requiredNodes": nodes} for nodes in (
+            {}, [], {"document": ["file"]}, {"document": "socket"},
+        ))
+        invalid.extend(success | {"snapshot": value} for value in ("a" * 8, "A" * 64, "g" * 64, 123))
+        invalid.extend([success | {"policyHash": "v1:" + "b" * 64}, success | {"partialReadWarning": True}])
+        with patch.object(backup.time, "time", return_value=self.now), \
+                patch.object(backup, "on_ac_power", return_value=True), \
+                patch.object(backup, "backup", return_value=False) as fresh, \
+                patch.object(backup, "verify_snapshot_nodes") as verify, \
+                patch.object(backup, "restic") as restic:
+            for record in invalid:
+                backup.atomic_json(self.state / "backup-success.json", record)
+                for reuse in (False, True):
+                    with self.subTest(record=record, reuse=reuse), self.assertRaises(RuntimeError):
+                        backup.run_operation(args, policy, metadata, "maintenance", reuse_backup=reuse)
+            backup.atomic_json(self.state / "backup-success.json", success)
+            fresh.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "partial"):
+                backup.run_operation(args, policy, metadata, "maintenance")
+        verify.assert_not_called()
+        restic.assert_not_called()
 
     def test_busy_repository_skips_but_coordinator_setup_failure_is_unhealthy(self):
         command = [sys.executable, backup.__file__, "automatic", "--source", str(self.root),
@@ -340,6 +406,119 @@ class DeliveryTest(unittest.TestCase):
             self.assertEqual(final["deliveredChannels"], ["bark", "secondary"])
 
 
+class SnapshotVerificationTest(unittest.TestCase):
+    def setUp(self):
+        self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.binary = self.state / "fake-restic.py"
+        self.snapshot = "a" * 64
+        self.header = {"message_type": "snapshot", "id": self.snapshot}
+        self.node = {"struct_type": "node", "path": "/private/document", "type": "file"}
+        self.required = {"private/document": "file"}
+
+    def script(self, body):
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, signal, sys\n"
+            "from pathlib import Path\n"
+            "assert sys.argv[1:] == ['ls', '--json', 'a' * 64]\n"
+            + body
+        )
+        self.binary.chmod(0o755)
+
+    def verify(self, recovery_lock=None):
+        backup.verify_snapshot_nodes(self.binary, self.snapshot, self.required, self.state,
+                                     recovery_lock=recovery_lock)
+
+    def test_unverified_summaries_never_replace_success_or_reach_prune(self):
+        source = self.state / "source"
+        (source / "private").mkdir(parents=True)
+        (source / "private/document").write_text("required")
+        policy = {"host": "fixture", "roots": [{"path": "private", "required": True}],
+                  "retention": ["--keep-last", "1"]}
+        args = SimpleNamespace(state=self.state, source=source, restic=self.binary, run_state=None)
+        previous = {"snapshot": "b" * 64, "time": 1}
+        success = self.state / "backup-success.json"
+        backup.atomic_json(success, previous)
+        for items, failure in (
+            ([self.node], "header"),
+            ([self.header | {"id": "b" * 64}, self.node], "header"),
+            ([self.header, self.node | {"path": "/unrelated"}], "missing 1 required"),
+            ([self.header, self.node | {"type": "dir"}], "type mismatch"),
+        ):
+            self.script("sys.stdout.write(" + repr("\n".join(map(json.dumps, items))) + ")\n")
+            with self.subTest(failure=failure), \
+                    patch.object(backup, "restic", return_value={"snapshot_id": self.snapshot}) as command, \
+                    self.assertRaisesRegex(RuntimeError, failure) as raised:
+                backup.run_operation(args, policy, {}, "maintenance")
+            command.assert_called_once()
+            self.assertNotIn("private", str(raised.exception))
+            self.assertEqual(backup.read_record(success), previous)
+        for invalid in (None, 42, "a" * 8, "a" * 65, "A" * 64, "z" * 64):
+            with self.subTest(snapshot=invalid), \
+                    patch.object(backup, "restic", return_value={"snapshot_id": invalid}), \
+                    patch.object(backup, "verify_snapshot_nodes") as verify, \
+                    self.assertRaisesRegex(RuntimeError, "snapshot ID"):
+                backup.run_operation(args, policy, {}, "backup")
+            verify.assert_not_called()
+            self.assertEqual(backup.read_record(success), previous)
+
+    def test_large_header_and_listing_rotate_private_logs_and_check_the_last_node(self):
+        self.script(
+            "print(json.dumps({'struct_type': 'snapshot', 'id': sys.argv[3], 'paths': ['p' * 128] * 9000}))\n"
+            "for i in range(16000):\n"
+            "    print(json.dumps({'message_type': 'node', 'path': '/' + str(i) + 'x' * 200, 'type': 'file'}))\n"
+            f"print(json.dumps({self.node!r}), end='')\n"
+        )
+        self.verify()
+        for name in ("last-command.log", "last-command.log.1"):
+            info = (self.state / name).stat()
+            self.assertEqual(info.st_mode & 0o777, 0o600)
+            self.assertLessEqual(info.st_size, 4 * 1024 * 1024)
+        self.assertGreater((self.state / "last-command.log.1").stat().st_size, 1024 * 1024)
+        self.assertEqual(self.required, {"private/document": "file"})
+
+    def test_listing_lock_recovery_restarts_verification_once(self):
+        self.script(
+            "marker = Path(__file__).with_suffix('.attempt')\n"
+            f"print(json.dumps({self.header!r}))\n"
+            "if not marker.exists():\n"
+            "    marker.touch()\n"
+            f"    print(json.dumps({self.node!r}))\n"
+            "    sys.exit(11)\n"
+        )
+        with patch.object(backup, "recover_locks") as recover:
+            with self.assertRaisesRegex(RuntimeError, "missing 1 required"):
+                self.verify("coordinator")
+            recover.assert_called_once_with(self.binary, self.state, "coordinator")
+        for code, lock, retries in ((11, None, 0), (11, "coordinator", 1), (1, "coordinator", 0)):
+            self.script(f"print(json.dumps({self.header!r}))\nprint(json.dumps({self.node!r}))\nsys.exit({code})\n")
+            with self.subTest(code=code, lock=lock), patch.object(backup, "recover_locks") as recover, \
+                    self.assertRaises(backup.ResticError) as error:
+                self.verify(lock)
+            self.assertEqual(error.exception.code, code)
+            self.assertEqual(recover.call_count, retries)
+
+    def test_cancellation_terminates_and_drains_the_listing(self):
+        self.script(
+            "signal.signal(signal.SIGTERM, lambda *_: sys.exit(42))\n"
+            "signal.alarm(5)\n"
+            "print('ready', flush=True)\n"
+            "signal.pause()\n"
+        )
+        read = os.read
+
+        def cancel_when_ready(*args):
+            block = read(*args)
+            if b"ready" in block:
+                backup.STOP_AT = backup.time.monotonic()
+            return block
+
+        with patch.object(backup, "STOP_AT", None), patch.object(os, "read", cancel_when_ready), \
+                self.assertRaises(backup.Interrupted) as error:
+            self.verify()
+        self.assertEqual(error.exception.code, 42)
+
+
 class RunnerReliabilityTest(unittest.TestCase):
     def test_backup_tolerates_exit_3_only_when_snapshot_summary_exists(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -356,23 +535,28 @@ class RunnerReliabilityTest(unittest.TestCase):
                 "#!/usr/bin/env python3\n"
                 "import json, pathlib, sys\n"
                 f"mode = pathlib.Path({str(mode_file)!r}).read_text().strip()\n"
+                "if sys.argv[1:] == ['ls', '--json', 'a' * 64]:\n"
+                "    print(json.dumps({'message_type': 'snapshot', 'id': sys.argv[3]}))\n"
+                "    print(json.dumps({'message_type': 'node', 'path': '/document', 'type': 'file'}))\n"
+                "    sys.exit(0)\n"
+                "assert sys.argv[1] == 'backup'\n"
                 "if mode == 'partial-with-snapshot':\n"
                 f"    pathlib.Path({str(source / 'transient.wal')!r}).unlink(missing_ok=True)\n"
                 "    print(json.dumps({'message_type': 'error', 'error': {'message': 'open transient.wal: no such file or directory'}}))\n"
-                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'abc12345'}))\n"
+                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'a' * 64}))\n"
                 "    sys.exit(3)\n"
                 "if mode == 'unexplained-exit3-with-vanished-file':\n"
                 f"    pathlib.Path({str(source / 'transient.wal')!r}).unlink(missing_ok=True)\n"
-                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'mystery123'}))\n"
+                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'b' * 64}))\n"
                 "    sys.exit(3)\n"
                 "if mode == 'permission-denied-with-snapshot':\n"
                 "    print(json.dumps({'message_type': 'error', 'error': {'message': 'open document: permission denied'}}))\n"
-                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'denied123'}))\n"
+                "    print(json.dumps({'message_type': 'summary', 'snapshot_id': 'c' * 64}))\n"
                 "    sys.exit(3)\n"
                 "if mode == 'partial-without-snapshot':\n"
                 "    print(json.dumps({'message_type': 'exit_error', 'message': 'vanished before snapshot'}))\n"
                 "    sys.exit(3)\n"
-                "print(json.dumps({'message_type': 'summary', 'snapshot_id': 'fatal999'}))\n"
+                "print(json.dumps({'message_type': 'summary', 'snapshot_id': 'd' * 64}))\n"
                 "sys.exit(1)\n"
             )
             fake_restic.chmod(0o755)
@@ -385,7 +569,9 @@ class RunnerReliabilityTest(unittest.TestCase):
             mode_file.write_text("partial-with-snapshot")
             backup.run_operation(args, policy, {"host": "fixture"}, "backup")
             success = backup.read_record(state / "backup-success.json")
-            self.assertEqual(success["snapshot"], "abc12345")
+            self.assertEqual(success["snapshot"], "a" * 64)
+            self.assertEqual(success["policyHash"], backup.policy_hash(policy))
+            self.assertEqual(success["requiredNodes"], {"document": "file"})
             self.assertTrue(success["partialReadWarning"])
             result = backup.read_record(state / "backup-result.json")
             self.assertEqual(result["result"], "success")
@@ -422,13 +608,13 @@ class RunnerReliabilityTest(unittest.TestCase):
                 {"path": "canary", "required": True},
             ], "retention": ["--keep-last", "1"]}
             args = SimpleNamespace(source=source, state=state, restic="restic", run_state=None)
-            previous = {"snapshot": "good", "time": 1}
+            previous = {"snapshot": "a" * 64, "time": 1}
             backup.atomic_json(state / "backup-success.json", previous)
 
             def vanish(_binary, arguments, *_args, **_kwargs):
                 self.assertEqual(arguments[0], "backup")
                 (keys / "host.key").unlink()
-                raise backup.ResticError(3, "partial backup", {"snapshot_id": "partial"},
+                raise backup.ResticError(3, "partial backup", {"snapshot_id": "b" * 64},
                                          ["open keys/host.key: no such file or directory"])
 
             for operation in ("backup", "maintenance"):

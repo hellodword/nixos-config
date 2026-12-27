@@ -27,6 +27,7 @@ class RestBackend:
     """Expose a synthetic repository over Restic REST with observable reads and locks."""
     def __init__(self, repository):
         self.requests = []
+        self.vanish_on_lock = None
         self.block_data = False
         self.reading = threading.Event()
         self.release = threading.Event()
@@ -41,6 +42,9 @@ class RestBackend:
                 path = repository / name
                 fixture.requests.append((self.command, name))
                 if self.command == "POST":
+                    if name.startswith("locks/") and fixture.vanish_on_lock is not None:
+                        fixture.vanish_on_lock.unlink()
+                        fixture.vanish_on_lock = None
                     path.parent.mkdir(parents=True, exist_ok=True)
                     path.write_bytes(self.rfile.read(int(self.headers["Content-Length"])))
                     self.send_response(200)
@@ -113,6 +117,138 @@ class RestBackend:
 
     def data_reads(self):
         return sum(method == "GET" and name.startswith("data/") for method, name in self.requests)
+
+
+class SnapshotMaintenanceTest(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.repository = root / "repository"
+        self.source = root / "source"
+        (self.source / "data").mkdir(parents=True)
+        (self.source / "data/document").write_text("important")
+        self.args = SimpleNamespace(source=self.source, state=root / "state", policy=root / "policy.json",
+                                    restic=shutil.which("restic"), run_state=None, force=False)
+        self.success = self.args.state / "backup-success.json"
+        self.policy = {
+            "host": "fixture", "roots": [{"path": "data", "required": True}],
+            "retention": ["--keep-last", "1"],
+            "canary": {"path": "data/document", "sha256": backup.hashlib.sha256(b"important").hexdigest()},
+            "minimumIntervalSeconds": {"check": 86400, "restore-test": 86400},
+            "automatic": {"retryIntervalSeconds": {"maintenance": 0}},
+            "schedule": {"timeZone": "UTC", "windows": [
+                {"start": "09:00", "end": "11:00", "maintenance": True}]},
+        }
+        self.enterContext(patch.dict(os.environ, RESTIC_REPOSITORY=str(self.repository),
+                                     RESTIC_PASSWORD="synthetic", RESTIC_CACHE_DIR=str(root / "cache")))
+        os.environ.pop("RESTIC_REPOSITORY_FILE", None)
+        os.environ.pop("RESTIC_PASSWORD_FILE", None)
+        subprocess.run(["restic", "init"], check=True, capture_output=True)
+        now = datetime.fromisoformat("2027-03-15T10:00:00+00:00").timestamp()
+        self.enterContext(patch.object(backup.time, "time", return_value=now))
+        self.enterContext(patch.object(backup, "on_ac_power", return_value=True))
+
+    def invoke(self, operation):
+        self.args.operation = operation
+        self.args.policy.write_text(json.dumps(self.policy))
+        backup.execute(self.args)
+
+    def snapshots(self):
+        return {path.name for path in (self.repository / "snapshots").iterdir()}
+
+    def test_large_snapshot_records_all_selected_required_types(self):
+        data = self.source / "data"
+        (data / "empty").mkdir()
+        (data / "link").symlink_to("document")
+        expected = {"data/document": "file", "data/empty": "dir", "data/link": "symlink"}
+        for index in range(2500):
+            path = data / f"selected-{index:0100d}"
+            path.touch()
+            expected[f"data/{path.name}"] = "file"
+        self.invoke("backup")
+        saved = backup.read_record(self.success)
+        self.assertRegex(saved["snapshot"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.snapshots(), {saved["snapshot"]})
+        self.assertRegex(saved["policyHash"], r"^v1:[0-9a-f]{64}$")
+        self.assertEqual(saved["policyHash"], backup.policy_hash(self.policy))
+        self.assertEqual(saved["requiredNodes"], expected)
+        self.assertGreater((self.args.state / "last-command.log").stat().st_size, 1024 * 1024)
+
+    def test_partial_reads_preserve_history_during_manual_and_automatic_maintenance(self):
+        backend = RestBackend(self.repository)
+        self.addCleanup(backend.close)
+        os.environ["RESTIC_REPOSITORY"] = backend.url
+        self.policy["roots"].append({"path": "optional"})
+        self.invoke("backup")
+        history = self.snapshots()
+        self.assertEqual(len(history), 1)
+        optional = self.source / "optional"
+        optional.mkdir()
+        early, late = optional / "early", optional / "late"
+        original = backup.restic
+
+        def vanish(binary, arguments, *args, **kwargs):
+            if arguments[0] == "backup":
+                # A missing input at startup sets exit 3. A file lost after
+                # Restic locks the repo also yields a structured scan error.
+                early.unlink()
+                backend.vanish_on_lock = late
+            return original(binary, arguments, *args, **kwargs)
+
+        with patch.object(backup, "restic", side_effect=vanish) as command:
+            for operation in ("backup", "maintenance"):
+                early.write_text("temporary")
+                late.write_text("temporary")
+                if operation == "backup":
+                    self.invoke(operation)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "partial"):
+                        self.invoke(operation)
+                saved = backup.read_record(self.success)
+                self.assertTrue(saved["partialReadWarning"])
+                self.assertEqual(saved["requiredNodes"], {"data/document": "file"})
+                self.assertNotIn(saved["snapshot"], history)
+                history.add(saved["snapshot"])
+                self.assertEqual(self.snapshots(), history)
+                if operation == "backup":
+                    with self.assertRaisesRegex(RuntimeError, "partial"):
+                        self.invoke("automatic")
+                    self.assertEqual(backup.read_record(self.success), saved)
+                    self.assertEqual(self.snapshots(), history)
+        self.assertNotIn("forget", [call.args[1][0] for call in command.call_args_list])
+        self.assertFalse((self.args.state / "maintenance-success.json").exists())
+
+    def test_automatic_prune_requires_current_policy_and_a_complete_recorded_snapshot(self):
+        self.invoke("backup")
+        first = backup.read_record(self.success)
+        (self.source / "additional").write_text("new requirement")
+        self.policy["roots"].append({"path": "additional", "required": True})
+        with self.assertRaisesRegex(RuntimeError, "current policy"):
+            self.invoke("automatic")
+        self.assertEqual(backup.read_record(self.success), first)
+        self.assertEqual(self.snapshots(), {first["snapshot"]})
+
+        self.invoke("backup")
+        current = backup.read_record(self.success)
+        self.assertNotEqual(current["policyHash"], first["policyHash"])
+        history = {first["snapshot"], current["snapshot"]}
+        self.assertEqual(self.snapshots(), history)
+        for change, failure in (
+            ({"snapshot": current["snapshot"][:8]}, "snapshot ID"),
+            ({"snapshot": first["snapshot"]}, "missing 1 required"),
+            ({"requiredNodes": current["requiredNodes"] | {"additional": "dir"}}, "type mismatch"),
+        ):
+            backup.atomic_json(self.success, current | change)
+            with self.subTest(failure=failure), self.assertRaisesRegex(RuntimeError, failure):
+                self.invoke("automatic")
+            self.assertEqual(self.snapshots(), history)
+            self.assertFalse((self.args.state / "maintenance-success.json").exists())
+
+        backup.atomic_json(self.success, current)
+        self.policy["schedule"]["offsetMinutes"] = 1
+        self.invoke("automatic")
+        self.assertEqual(backup.read_record(self.success), current)
+        self.assertEqual(self.snapshots(), {current["snapshot"]})
+        self.assertEqual(backup.read_record(self.args.state / "maintenance-result.json")["result"], "success")
 
 
 class RepositoryTest(unittest.TestCase):
