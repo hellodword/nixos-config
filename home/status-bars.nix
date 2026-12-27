@@ -12,6 +12,7 @@ let
       sway.enable = false;
     };
   sans = builtins.head nixosConfig.fonts.fontconfig.defaultFonts.sansSerif;
+  netEnabled = nixosConfig.site.network.enable or false;
   tailscaleTool = (import ../nix/desktop-tools.nix { inherit pkgs; }).tailscale;
 in
 {
@@ -39,6 +40,9 @@ in
           "custom/failed"
           "network#ethernet"
           "network#wifi"
+        ]
+        ++ lib.optional netEnabled "custom/net"
+        ++ [
           "custom/tailscale"
           "pulseaudio"
           "backlight"
@@ -104,6 +108,11 @@ in
           tooltip-format = "Wi-Fi\nInterface: {ifname}\nSSID: {essid}\nIP: {ipaddr}\nGateway: {gwaddr}\nSignal: {signalStrength}% ({signaldBm} dBm)\n↑ {bandwidthUpBytes}  ↓ {bandwidthDownBytes}";
           tooltip-format-disconnected = "Wi-Fi disconnected\nInterface: {ifname}";
           tooltip-format-disabled = "Wi-Fi disabled\nInterface: {ifname}";
+        };
+        "custom/net" = lib.mkIf netEnabled {
+          exec = "/run/current-system/sw/bin/net status --waybar";
+          return-type = "json";
+          interval = 5;
         };
         "custom/tailscale" = {
           exec = "${tailscaleTool}/bin/desktop-tailscale";
@@ -193,13 +202,16 @@ in
         #workspaces button.urgent { background: #b91c1c; }
         #taskbar { margin: 0 4px; }
         #taskbar button, #taskbar button label { color: #ffffff; background: transparent; }
-        #cpu, #memory, #disk, #network, #custom-tailscale, #custom-failed,
+        #cpu, #memory, #disk, #network, #custom-net, #custom-tailscale, #custom-failed,
         #pulseaudio, #backlight, #temperature, #battery, #clock, #tray,
         #idle_inhibitor { padding: 0 8px; }
         #cpu { background: #2ecc71; color: #101820; }
         #memory { background: #7d3c98; }
         #disk { background: #874000; }
         #network, #custom-tailscale, #tray { background: #21618c; }
+        #custom-net { background: #187a45; color: #ffffff; }
+        #custom-net.locked { background: #f1c40f; color: #101820; }
+        #custom-net.degraded, #custom-net.critical { background: #b91c1c; color: #ffffff; }
         #pulseaudio { background: #f1c40f; color: #101820; }
         #backlight { background: #90b1b1; color: #101820; }
         #temperature { background: #f0932b; color: #101820; }

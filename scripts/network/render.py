@@ -228,7 +228,8 @@ def render(template, provider, destination, checker, wireguard_key=None, underla
         checked = subprocess.run([checker, "check", "-c", temp], capture_output=True, timeout=30)
         if checked.returncode:
             # The config may contain personal endpoint names. Do not send diagnostic text to journald.
-            raise ValueError("sing-box rejected the configuration; previous configuration retained")
+            raise ValueError("sing-box rejected the configuration; previous configuration retained") from (
+                subprocess.CalledProcessError(checked.returncode, checked.args, checked.stdout, checked.stderr))
         os.replace(temp, destination)
     finally:
         if os.path.exists(temp):

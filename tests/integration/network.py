@@ -5,6 +5,7 @@ import contextlib
 import copy
 from functools import partial
 from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, ThreadingHTTPServer
+import io
 import json
 import ipaddress
 from pathlib import Path
@@ -13,6 +14,7 @@ import subprocess
 import tempfile
 import time
 from types import SimpleNamespace
+from unittest import mock
 import urllib.request
 
 import dns.message
@@ -28,6 +30,8 @@ from tests.fixtures.network_fixture import (
 from tests.support import load_script
 from tests.fixtures import dns_stack as dns_test
 
+trace = load_script("network/net_trace.py")
+public = load_script("network/public_status.py")
 compiler = load_script("network/dns_policy.py")
 assembler = load_script("network/assemble.py")
 renderer = load_script("network/render.py")
@@ -169,6 +173,10 @@ def purpose_paths(args, templates):
             "type": "socks", "tag": "direct", "server": "127.0.0.1", "server_port": exits["cn"][0]}
             for node in base["outbounds"]]
         dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, policy, base, ipv4_only=True)
+        api_port = proxy_ports.reserve()
+        base["experimental"]["clash_api"] = {"external_controller": f"127.0.0.1:{api_port}"}
+        secret = root / "clash-secret"
+        secret.write_text("synthetic-clash-token")
         for name, value in (("base", base), ("policy", policy), ("provider", provider)):
             (root / f"{name}.json").write_text(json.dumps(value))
         selection = root / "selections.json"
@@ -190,7 +198,9 @@ def purpose_paths(args, templates):
                 selections=selection, fragments=None, connections=None,
                 dnsdist=args.dnsdist, sing_box=args.sing_box, ipv4_only=True,
                 fakeip_exclude=None, wireguard_key=None, wireguard_peer=None), generation)
-            renderer.render(generation / "network.json", generation / "provider.json", generation / "network.json", args.sing_box)
+            renderer.render(generation / "network.json", generation / "provider.json", generation / "network.json",
+                            args.sing_box, clash_secret=secret)
+            dns_test.runtime.publish(root, generation)
             aliases = json.loads((generation / "dns-groups.json").read_text())
             assert aliases["giffgaff"] == aliases["cryptocurrency"]
             assert aliases["payment"] == aliases["hideme"]
@@ -198,6 +208,21 @@ def purpose_paths(args, templates):
             with (generation / "sing-box.log").open("w") as log, \
                     proxy_process(args.sing_box, generation, log, mixed), \
                     dns_test.running(args.dnsdist, generation, [front, policy["bootstrapPort"], policy["clientPort"]], dns_ports):
+                services = {"site_dns": "active", "sing_box": "active", "tailscale": "disabled", "mullvad": "connected"}
+                with mock.patch.object(public, "service_states", return_value=services):
+                    assert public.refresh(root, clash_port=api_port)
+                snapshot = json.loads((root / "public-status.json").read_text())
+                bound = snapshot["purposes"]["giffgaff"]
+                assert bound["target"] == "cryptocurrency" and bound["pinned"] == chosen, bound
+                assert {"west", "east"} <= set(bound["exits"]) and bound["active"] == "path-" + chosen, bound
+                assert "synthetic-clash-token" not in json.dumps(snapshot)
+                with contextlib.redirect_stdout(io.StringIO()) as report:
+                    assert trace.trace(trace.parse_target("binance.com"), False, {
+                        "clash_port": api_port, "sing_box": args.sing_box, "regexTool": "route-regex"
+                    }, root) == 0
+                for marker in ("40-purpose-", "cryptocurrency", "path-" + chosen, "223.5.5.5",
+                               f"real :{front}", f"client :{policy['clientPort']}", "TTL=", "ms"):
+                    assert marker in report.getvalue(), report.getvalue()
                 cases = [
                     ("github.com", "west"), ("release-assets.githubusercontent.com", "east"),
                     ("storage.googleapis.com", "east"), ("discord-attachments.storage.googleapis.com", "east"),

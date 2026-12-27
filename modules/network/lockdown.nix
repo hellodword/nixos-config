@@ -32,20 +32,6 @@ let
     pkgs.procps
     mullvad
   ];
-  control = pkgs.writeShellApplication {
-    name = "network-lockdown";
-    runtimeInputs = [
-      mullvad
-    ];
-    text = ''
-      export MULLVAD_RPC_SOCKET_PATH=${controlEnvironment.MULLVAD_RPC_SOCKET_PATH}
-      case "''${1:-status}" in
-        status) mullvad status; mullvad lockdown-mode get ;;
-        disconnect|connect) exec /run/current-system/sw/bin/network-policy lockdown "$1" ;;
-        *) echo 'Usage: sudo network-lockdown [status|disconnect|connect]' >&2; exit 2 ;;
-      esac
-    '';
-  };
 in
 {
   imports = [ ../core/reserved-ports.nix ];
@@ -208,7 +194,7 @@ in
         serviceConfig = {
           Type = "notify";
           NotifyAccess = "main";
-          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/network}/underlay.py --reconcile-command /run/current-system/sw/bin/network-policy";
+          ExecStart = "${pkgs.python3}/bin/python3 ${../../scripts/network}/underlay.py --reconcile-command ${config.site.network.runtimeCommand}";
           RuntimeDirectory = "site-network-underlay";
           RuntimeDirectoryMode = "0700";
           RuntimeDirectoryPreserve = "yes";
@@ -218,6 +204,5 @@ in
         };
       };
     };
-    environment.systemPackages = [ control ];
   };
 }

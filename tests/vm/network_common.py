@@ -305,7 +305,7 @@ class NetworkHarness:
             (
                 self.client,
                 "network-journal",
-                "journalctl --namespace='*' -b -u sing-box -u site-network-underlay -u site-network-connect -u continuous -n 160 --no-pager",
+                "net logs all -n 160; journalctl -b -u continuous -n 160 --no-pager",
             ),
             (self.client, "udp-state", "ss -uanp; conntrack -L -p udp --dst 192.0.2.30"),
         ]
@@ -389,7 +389,7 @@ class NetworkHarness:
         return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check")
 
     def check_log(self, checks, command, marker, *, retry=None, feature="trace"):
-        # Keep journal and decoder errors distinct from an absent record.
+        # Distinguish command failures from missing output.
         probe = f"set -eo pipefail; {command} | awk -v marker={shlex.quote(marker)} " + (
             "'index($0, marker) { found=1 } END { print found+0 }'"
         )
@@ -462,10 +462,10 @@ class NetworkHarness:
         self.client.succeed(
             "install -m600 /dev/null /run/provider.json; echo " + provider_text + " > /run/provider.json"
         )
-        self.traffic_checkpoint("activate", resume="network-policy apply")
+        self.traffic_checkpoint("activate", resume="net apply")
 
     def boot_underlay(self, checks):
-        status = self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        status = self.client.wait_until_succeeds("net ipv6 status", timeout=60)
         state = json.loads(self.client.succeed("cat /run/site-network-policy/ipv6-state.json"))
         assert state["mode"] == "underlay" and state["phase"] == "ready", state
         checks.expect("IPv6 packet guard: underlay" in status, "status", "boot packet guard")
@@ -473,8 +473,10 @@ class NetworkHarness:
     def disconnected(self, checks):
         intent = json.loads(self.client.succeed("cat /run/site-network-policy/intent.json"))
         assert intent["connected"] is False, intent
-        self.client.wait_until_succeeds("network-ipv6 status", timeout=60)
-        checks.expect("Disconnected" in self.client.succeed("network-lockdown status"), "status", "tunnel state")
+        self.client.wait_until_succeeds("net ipv6 status", timeout=60)
+        public = json.loads(self.user("net status --json"))
+        assert public["gate"] == public["intent"] == "lock", public
+        checks.expect(public["services"]["mullvad"] == "disconnected", "status", "tunnel state")
 
     def apply_initial_provider(self, provider, checks):
         provider_text = format_provider_text(provider)
@@ -483,7 +485,32 @@ class NetworkHarness:
             "test $(systemctl show site-network-connect -p Result --value) = success"
         )
         self.client.succeed("test $(stat -c %a /run/sing-box/config.json) = 600")
-        self.client.fail("su -s /bin/sh desktop -c 'network-lockdown disconnect'")
+        for old in ("network-policy", "network-lockdown", "network-ipv6", "network-exclude", "network-dns-log"):
+            self.client.fail("command -v " + old)
+        self.client.succeed("systemctl is-active site-network-status.timer",
+                            "test $(stat -c %a /run/site-network-policy) = 755",
+                            "test $(stat -Lc %a /run/site-network-policy/current) = 750",
+                            "test $(stat -c %a:%U:%G /run/site-network-policy/public-status.json) = 644:root:root")
+        for name in ("intent.json", "ipv6-state.json", "active-underlay.json", "veto-state.json", "veto-state.nft",
+                     "current/provider.json", "clash-secret", "dnsdist-control.key", "current/purposes-meta.json"):
+            expected = "640" if name in ("clash-secret", "dnsdist-control.key", "current/purposes-meta.json") else "600"
+            self.client.succeed(f"test $(stat -c %a /run/site-network-policy/{name}) = {expected}")
+            self.user(f"test ! -r /run/site-network-policy/{name}")
+        for command in ("net", "net status"):
+            assert "Protect" in self.user(command)
+        public = json.loads(self.user("net status --json"))
+        assert public["gate"] == public["intent"] == "protect", public
+        assert public["underlay"]["interface"] == "eth1", public
+        assert json.loads(self.user("net status --waybar"))["class"] == "protected", public
+        self.client.fail("su -s /bin/sh desktop -c 'net lock'")
+        for transport in ("", "+tcp"):
+            query = f"dig {transport} +time=2 +tries=1 +short @127.0.0.1 -p 5300 direct.test A"
+            self.user(query, fail=True)
+            assert self.client.succeed(query).strip() == "192.0.2.30"
+        trace = self.client.succeed("net trace --connect http://web.direct.test:18080")
+        assert all(part in trace for part in ("40-fixture.json/rules/0", "FakeIP=allocated", ":5302",
+                                               ":5300", "192.0.2.30", "SOCKS5h")), trace
+        self.client.succeed("net watch --once", "net exit status")
         self.boot_underlay(checks)
         assert self.client.succeed("dig +short web.proxy.test AAAA").strip() == ""
         self.client.succeed(
@@ -524,7 +551,7 @@ class NetworkHarness:
                     (
                         self.client,
                         "opaque-proxy",
-                        "journalctl --namespace=network -u sing-box -n 100 --no-pager",
+                        "net logs proxy -n 100",
                     ),
                     (
                         self.client,
@@ -557,7 +584,7 @@ class NetworkHarness:
 
     def set_ipv6(self, mode, *, expect_failure=False):
         assert mode in ("underlay", "off", "on")
-        command = f"network-ipv6 {mode}"
+        command = f"net ipv6 {mode}"
         if mode == "on":
             self.traffic_checkpoint("ipv6-on", resume=command)
         elif expect_failure:
@@ -717,7 +744,7 @@ class NetworkHarness:
                     (
                         self.client,
                         "health-services",
-                        "journalctl --namespace='*' -u sing-box -u site-network-underlay -n 80 --no-pager",
+                        "net logs all -n 80",
                     ),
                 ],
             )
@@ -799,7 +826,9 @@ class NetworkHarness:
         return sample
 
     def verify_lockdown(self):
-        status = self.client.succeed("network-lockdown status")
+        status = self.client.succeed(
+            "MULLVAD_RPC_SOCKET_PATH=/run/site-network-control/mullvad.sock mullvad lockdown-mode get"
+        )
         assert status.strip().endswith("Block traffic when the VPN is disconnected: on"), status
         rules = json.loads(self.client.succeed("nft -j list table inet mullvad"))
         drops = {

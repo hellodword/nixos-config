@@ -191,12 +191,17 @@ in
     security.sudo-rs.extraRules = [
       {
         users = [ "desktop" ];
-        commands = [
-          {
-            command = "ALL";
-            options = [ "NOPASSWD" ];
-          }
-        ];
+        # Allow the non-interactive probe and the direct launcher only.
+        commands =
+          map
+            (command: {
+              inherit command;
+              options = [ "NOPASSWD" ];
+            })
+            [
+              "/run/current-system/sw/bin/true"
+              "${import ../../nix/mullvad.nix { inherit pkgs; }}/bin/mullvad-exclude"
+            ];
       }
     ];
     networking.interfaces.eth1 = {
@@ -235,6 +240,7 @@ in
       enable = true;
       ipv6.mode = "underlay";
       purposeRouting.enable = true;
+      clash.enable = true;
       exclude = {
         dns = [ "tls://dns.test.nix:24003" ];
         bootstrap = [ "192.168.1.20" ];

@@ -354,8 +354,7 @@ in
                 assert peer.succeed(f"curl -4 --noproxy '*' --max-time 8 -sSf http://{name}:18080/exit-domain").strip() == source
 
         exit_dns()
-        harness.check_log(checks, "journalctl --namespace=network -u site-dns-events -o cat --no-pager | "
-                          "network-dns-log --name exit.direct.test", "40-fixture.json/rules/0", retry=retry)
+        harness.check_log(checks, "net trace exit.direct.test", "40-fixture.json/rules/0", retry=retry)
         harness.intercepted_dns(peer, "exit.proxy.test", [""], dual=True)
 
         # Force DERP relay fallback by dropping peer UDP 41641 while keeping control/STUN alive.
@@ -381,7 +380,7 @@ in
         tailnet()
 
         def ipv4_healthy(endpoint=f"({public4}|{global6})"):
-            client.wait_until_succeeds("network-ipv6 status", timeout=60)
+            client.wait_until_succeeds("net ipv6 status", timeout=60)
             for machine in (client, peer):
                 harness.ipv4_only_node_healthy(machine)
             peer_ready(endpoint)
@@ -428,14 +427,14 @@ in
                     "test $(sysctl -n net.ipv6.conf.tailscale0.disable_ipv6) = 1",
                 )
                 assert (
-                    harness.user("network-exclude curl --noproxy '*' --max-time 6 -fsS http://198.51.100.30:18080/excluded").strip()
+                    harness.user("net direct curl --noproxy '*' --max-time 6 -fsS http://198.51.100.30:18080/excluded").strip()
                     == "192.168.1.10"
                 )
                 connect = (
                     "import errno, socket; s = socket.socket(socket.AF_INET6); s.setblocking(False); "
                     "assert s.connect_ex(('2001:db8:ffff::1', 443)) == errno.ENETUNREACH"
                 )
-                for prefix in ("", "network-exclude "):
+                for prefix in ("", "net direct "):
                     harness.user(prefix + "python3 -c " + shlex.quote(connect))
                     origin = "excluded" if prefix else "desktop"
                     harness.user(prefix + "sh -c " + shlex.quote(
@@ -447,7 +446,7 @@ in
                 try:
                     route = json.loads(client.succeed("ip -j -4 route get 100.110.23.2"))[0]
                     assert (route["dev"], route["prefsrc"], route.get("table", "main")) == ("eth2", "100.110.23.1", "main"), route
-                    for prefix in ("", "network-exclude "):
+                    for prefix in ("", "net direct "):
                         assert (
                             harness.user(prefix + "curl --noproxy '*' --max-time 5 -fsS http://100.110.23.2:18080/cgnat").strip()
                             == "100.110.23.1"
@@ -466,7 +465,7 @@ in
 
         harness.traffic_checkpoint("transition")
         with subtest("Off-link TCP and UDP replies reach marked IPv6 sockets while Mullvad is disconnected"):
-            offline = harness.disconnect("network-lockdown disconnect")
+            offline = harness.disconnect("net lock")
             harness.disconnected(checks)
             harness.proxy_inactive()
             peer_ready()
@@ -475,7 +474,7 @@ in
             harness.blocked(hold=True)
             client.fail("ip -6 route get 2001:db8:20::20")
             harness.opaque_egress("2001:db8:20::20", {"2001:db8:10::10"}, tailscale_socket=True)
-            harness.reconnect("network-lockdown connect", offline)
+            harness.reconnect("net protect", offline)
             ipv4_healthy()
 
         harness.traffic_checkpoint("transition")
@@ -485,14 +484,14 @@ in
             ipv4_healthy(public4)
 
         harness.traffic_checkpoint("transition")
-        client.succeed("network-policy apply; systemctl reload nftables; systemctl restart site-dns sing-box site-network-connect")
-        client.wait_until_succeeds("network-ipv6 status", timeout=60)
+        client.succeed("net apply; systemctl reload nftables; systemctl restart site-dns sing-box site-network-connect")
+        client.wait_until_succeeds("net ipv6 status", timeout=60)
         ipv4_healthy(public4)
 
         harness.traffic_checkpoint("transition")
         with subtest("IPv4-only mode covers interfaces added after a reconnect scan"):
             hotplug_reconnect()
-        client.wait_until_succeeds("network-ipv6 status", timeout=90)
+        client.wait_until_succeeds("net ipv6 status", timeout=90)
         ipv4_healthy(public4)
 
         harness.set_ipv6("on")
@@ -604,7 +603,7 @@ in
             },
         ]
         valid_provider_text = format_provider_text(provider)
-        client.succeed("echo " + valid_provider_text + " > /run/provider.json; network-policy apply")
+        client.succeed("echo " + valid_provider_text + " > /run/provider.json; net apply")
         for interface in ("foo", "bar"):
             client.wait_until_succeeds(
                 "mullvad-exclude setpriv --reuid=desktop --regid=desktop --init-groups curl --noproxy '*' --interface "
@@ -614,12 +613,12 @@ in
             )
         harness.healthy()
 
-        # Activation failure during network-ipv6 off transition keeps the IPv6 packet guard intact.
+        # Activation failure during net ipv6 off transition keeps the IPv6 packet guard intact.
         bad_provider = copy.deepcopy(provider)
         bad_provider["endpoints"][0]["name"] = "lo"
         client.succeed("echo " + shlex.quote(json.dumps(bad_provider)) + " > /run/provider.json")
         harness.set_ipv6("off", expect_failure=True)
-        code, failed_status = client.execute("network-ipv6 status")
+        code, failed_status = client.execute("net ipv6 status")
         assert code == 1, code
         state = json.loads(client.succeed("cat /run/site-network-policy/ipv6-state.json"))
         assert state["phase"] == "incomplete" and state["failed_step"] == "activating DNS and proxy configuration", state

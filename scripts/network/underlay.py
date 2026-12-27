@@ -106,7 +106,7 @@ def drain_events(selector, stream, debounce=0.15, max_wait=0.5):
         quiet_until = min(time.monotonic() + debounce, max_deadline)
 
 
-def watch(output_path, reconcile_command="network-policy", spawn_monitor=None, lock_path=LOCK):
+def watch(output_path, reconcile_command, spawn_monitor=None, lock_path=LOCK):
     if spawn_monitor is None:
         def spawn_monitor():
             return subprocess.Popen(
@@ -187,7 +187,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=STATE)
     parser.add_argument("--lock", type=Path, default=LOCK)
-    parser.add_argument("--reconcile-command", default="network-policy")
+    parser.add_argument("--reconcile-command", required=True)
     args = parser.parse_args()
     watch(args.output, args.reconcile_command, lock_path=args.lock)
 

@@ -3,11 +3,13 @@
 import argparse
 import base64
 from contextlib import contextmanager
+import difflib
 import grp
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shutil
 import socket
@@ -26,6 +28,7 @@ import ipv6
 import underlay
 import policy_state
 import boot_veto
+import public_status
 
 DNS = "site-dns.service"
 PROXY = "sing-box.service"
@@ -65,9 +68,6 @@ def read_inputs(args):
                 if not chain_file.is_file():
                     raise ValueError("the chain profile needs chain.json beside the provider")
                 provider_data["localChain"] = domain_policy.read_json(chain_file)
-            selection = getattr(args, "selections", None)
-            if selection and selection.exists():
-                apply_selections(provider_data.get("groups", {}), domain_policy.read_json(selection))
         else:
             provider_data = {"outbounds": [{"type": "http", "tag": "schema-check", "server": "192.0.2.1", "server_port": 443}]}
             if policy.get("purposeGroups"):
@@ -88,6 +88,8 @@ def prepare_dns(args, stage, policy, model):
     exclude = getattr(args, "fakeip_exclude", None)
     if exclude and exclude.exists():
         policy["fakeip_exclusions"] = domain_policy.read_json(exclude, policy.get("jsoncTool", "hujsonfmt"))
+    exclusions = compiler.fakeip_exclusions(policy.get("fakeip_exclusions", {})) if policy.get("fakeIP") else None
+    (stage / "fakeip-exclude.json").write_text(json.dumps(exclusions) + "\n")
     listeners, transports = compiler.compile_policy(policy, stage, model, args.ipv4_only)
     command(args.dnsdist, "--check-config", "-C", str(stage / "dnsdist.conf"))
     return {DNS: listeners}, transports
@@ -101,6 +103,15 @@ def prepare_proxy(args, stage, policy, base, provider_data, model, transports):
                                      for inbound in network["inbounds"] if inbound.get("network") != "udp"]
     provider = stage / "provider.json"
     if args.provider.exists():
+        groups = provider_data.get("groups", {})
+        selection = getattr(args, "selections", None)
+        pins = domain_policy.read_json(selection) if selection and selection.exists() else {}
+        if not isinstance(pins, dict):
+            raise ValueError("selections.json must contain a purpose to exit mapping")
+        metadata = public_status.purpose_metadata(groups, policy.get("purposeGroups", []), pins)
+        apply_selections(groups, pins)
+        (stage / "purposes-meta.json").write_text(json.dumps(metadata) + "\n")
+        (stage / "purposes-meta.json").chmod(0o640)
         # systemd loads the generation's immutable credential before dropping
         # privileges. DNS workers share policy access, not proxy credentials.
         provider.write_text(json.dumps(provider_data) + "\n")
@@ -462,6 +473,21 @@ def stage_inputs(args, inputs):
     inputs.chmod(0o555)
 
 
+def validation_diagnostic(error):
+    # A sandbox traceback can include source lines and private configuration.
+    # Keep the final diagnostic and redact credential values and terminal escapes.
+    text = (error.stderr or error.stdout or b"").decode(errors="replace")
+    text = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not line.startswith(" ")]
+    if not lines:
+        return "No validator diagnostics available"
+    line = lines[-1][:2048]
+    line = re.sub(r'(?i)\b(password|passwd|secret|token|uuid|private[_-]?key|authorization|bearer)\b.*',
+                  r"\1 [redacted]", line)
+    line = re.sub(r"\w+://\S+", "[redacted URL]", line)
+    return "".join(c for c in line if c.isprintable())
+
+
 def validate_candidate(args, stage):
     gid = grp.getgrnam(args.group).gr_gid
     with tempfile.TemporaryDirectory(prefix=".prepare-", dir=args.root) as temporary:
@@ -474,10 +500,13 @@ def validate_candidate(args, stage):
         try:
             command(args.prepare_command, private, "--config", args.config,
                     *(["--ipv4-only"] if args.ipv4_only else []), timeout=310)
-        except subprocess.CalledProcessError as error:
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
             fd = os.open(args.root / "last-prepare.log", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "wb") as log:
+                os.fchmod(fd, 0o600)
                 log.write((error.stdout or b"") + (error.stderr or b""))
+            if args.action != "bootstrap":
+                print(validation_diagnostic(error), file=sys.stderr)
             raise ValueError("Candidate validation failed; inspect the protected last-prepare.log") from error
         # The transient unit and its processes have exited. Never promote a link
         # or operate on an inode that has another name outside this generation.
@@ -492,71 +521,38 @@ def validate_candidate(args, stage):
         stage.chmod(0o750)
 
 
-def show_policy(args, stage):
+def rule_lines(summary, detail=False):
+    for item in summary["rules"]:
+        match = " " + item["match"] if detail and item.get("match") else ""
+        yield f"{item['rule']} -> {item['outbound']}{match}"
+    yield f"{summary['final_source']} -> {summary['final']}"
+
+
+def show_policy(args, stage, previous=None):
     summary = json.loads((stage / "summary.json").read_text())
     print(("Validated " if args.action == "check" else "Applied ") + summary["generation"])
-    if args.sing_box:
-        summary = summary | summary["connection"]
-    for item in summary["files"]:
+    active = policy_state.read((previous or args.root / "current") / "summary.json")
+    view = summary["connection"] if args.sing_box else summary
+    for item in view["files"]:
         print(f"  {item['file']} ({item['source']})")
-    for item in summary["rules"]:
-        print(f"  {item['rule']} -> {item['outbound']}")
-    print(f"  {summary['final_source']} -> {summary['final']}")
-
-
-def show_status(args, consumers):
-    current_link = args.root / "current"
-    generation = os.readlink(current_link) if current_link.is_symlink() else "none"
-    print(f"Policy generation: {generation}")
-
-    print("Address family: " + ipv6.MODE_TEXT[ipv6.mode(args.root)])
-
-    connected = policy_state.connected(args.root)
-    print("Connection intent: " + ("connected" if connected else "disconnected"))
-    observed = policy_state.read(underlay.STATE)
-    if observed:
-        parts = [observed["interface"]]
-        parts.extend(f"{label}={observed[key]}" for key, label in
-                     (("gateway", "gw"), ("ipv4", "v4"), ("ipv6", "v6")) if observed.get(key))
-        print("Physical underlay: " + " ".join(parts))
-    else:
-        print("Physical underlay: offline")
-    print("Mullvad tunnel: " + ipv6.tunnel_state())
-    want_proxy = connected and observed is not None and (current_link / "provider.json").is_file()
-
-    units = list(consumers) + (["tailscaled.service"] if args.tailscale else [])
-    for unit in units:
-        try:
-            state = subprocess.run(
-                ["systemctl", "show", "-p", "ActiveState", "--value", unit],
-                capture_output=True,
-                text=True,
-                check=False,
-            ).stdout.strip() or "unknown"
-        except (OSError, subprocess.SubprocessError):
-            state = "unknown"
-        expected = " (expected inactive)" if unit == PROXY and not want_proxy else ""
-        print(f"{unit}: {state}{expected}")
-
-    error_json = args.root / "last-error.json"
-    if error_json.is_file():
-        try:
-            last = json.loads(error_json.read_text())
-            if isinstance(last, dict):
-                print(f"Last error ({last.get('time', '?')}): {last.get('phase', '?')}: {last.get('summary', '?')}")
-        except (OSError, ValueError):
-            pass
-        print(f"Error log: {args.root / 'last-error.log'}")
-    prepare_log = args.root / "last-prepare.log"
-    if prepare_log.is_file():
-        print(f"Prepare log: {prepare_log}")
-    return 0
+    for line in rule_lines(view):
+        print("  " + line)
+    if active:
+        views = [("DNS", active, summary)]
+        if args.sing_box:
+            views.append(("Connection", active.get("connection", active), view))
+        for label, before, after in views:
+            changes = [line for line in difflib.ndiff(list(rule_lines(before, True)), list(rule_lines(after, True)))
+                       if line.startswith(("- ", "+ "))]
+            if changes:
+                print(label + " changes")
+                print("\n".join(changes))
 
 
 def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["bootstrap", "check", "apply", "prepare", "ipv6", "initialize",
-                                          "reconcile", "reconcile-runtime", "reconcile-veto", "lockdown", "status"])
+                                          "reconcile", "reconcile-runtime", "reconcile-veto", "lockdown", "refresh-status"])
     parser.add_argument("mode", nargs="?")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage", type=Path)
@@ -575,7 +571,7 @@ def parse_arguments():
         if os.geteuid() == 0 or args.stage is None:
             parser.error("prepare requires an unprivileged sandbox and an output directory")
     elif os.geteuid() != 0:
-        parser.exit(1, "network-policy requires root\n")
+        parser.exit(1, "Network policy operations require root\n")
     config = json.loads(args.config.read_text())
     for field in ("root", "policy", "base", "fragments", "connections", *PRIVATE_FILES):
         if config[field] is not None:
@@ -587,8 +583,19 @@ def parse_arguments():
 def main():
     args = parse_arguments()
     if args.action == "prepare":
-        prepare(args, args.stage)
+        try:
+            prepare(args, args.stage)
+        except (ValueError, subprocess.CalledProcessError) as error:
+            failed = error.__cause__ or error
+            if isinstance(failed, subprocess.CalledProcessError):
+                sys.stderr.buffer.write((failed.stderr or failed.stdout or b"") + b"\n")
+                print(validation_diagnostic(failed), file=sys.stderr)
+            else:
+                print(str(error), file=sys.stderr)
+            return 1
         return 0
+    if args.action == "refresh-status":
+        return int(not public_status.refresh(args.root, tailscale=args.tailscale, clash_port=args.clash_port))
     lock_path = args.root / ".lock"
     phase = args.action
     consumers = SERVICE_FILES
@@ -597,8 +604,6 @@ def main():
         enabled = enabled_units(manifest) if manifest is not None else consumers
         return ipv6.status(args.root, [unit for unit in consumers if unit in enabled], args.tailscale)
     try:
-        if args.action == "status":
-            return show_status(args, consumers)
         if args.action == "ipv6" and args.mode == "status":
             return show_ipv6_status()
         if args.action == "ipv6" and args.mode == "underlay" and not args.tailscale:
@@ -635,6 +640,9 @@ def main():
             stage = Path(tempfile.mkdtemp(prefix="generation-", dir=args.root))
             try:
                 validate_candidate(args, stage)
+                failure = policy_state.read(args.root / "last-error.json")
+                if failure and failure.get("phase") == "candidate validation":
+                    policy_state.save(args.root / "last-error.json", failure | {"resolved": True})
                 if args.action == "check":
                     show_policy(args, stage)
                     return 0
@@ -673,11 +681,14 @@ def main():
                     else:
                         previous = activate(args, stage, consumers)
                     applied, stage = stage, None
+                    if failure and failure.get("phase") == "policy activation":
+                        policy_state.save(args.root / "last-error.json", failure | {"resolved": True})
+                    if args.action != "ipv6":
+                        show_policy(args, applied, previous)
                     if previous is not None:
                         shutil.rmtree(previous)
                     if args.action == "ipv6":
                         return show_ipv6_status()
-                    show_policy(args, applied)
                     return 0
             finally:
                 if stage is not None and (args.root / "current").resolve() != stage:
@@ -686,6 +697,9 @@ def main():
         ipv6.record_failure(args.root, phase, error)
         print(f"{phase}: {ipv6.error_summary(error)}; details: {args.root / 'last-error.log'}", file=sys.stderr)
         return 1
+    finally:
+        public_status.refresh(args.root, tailscale=getattr(args, "tailscale", None),
+                              clash_port=getattr(args, "clash_port", None))
 
 
 if __name__ == "__main__":

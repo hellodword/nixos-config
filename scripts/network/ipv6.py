@@ -55,6 +55,7 @@ def record_failure(root, phase, error):
     ):
         fd = os.open(root / name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as handle:
+            os.fchmod(fd, 0o600)
             handle.write(data + "\n")
 
 
@@ -407,7 +408,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
             error.add_note("Restoring guarded interfaces: " + error_summary(recovery))
         raise RuntimeError(
             f"IPv6 transition incomplete at {step}: {error_summary(error)}. "
-            "Inspect network-ipv6 status, then retry on, underlay or off."
+            "Inspect net ipv6 status, then retry on, underlay or off."
         ) from error
     finally:
         if tail_active and not active("tailscaled.service"):

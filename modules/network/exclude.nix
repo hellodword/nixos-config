@@ -43,6 +43,11 @@ let
 in
 {
   options.site.network.exclude = {
+    policy = lib.mkOption {
+      type = lib.types.path;
+      internal = true;
+      readOnly = true;
+    };
     dns = lib.mkOption {
       type = lib.types.listOf lib.types.str;
       default = directDNS;
@@ -55,11 +60,7 @@ in
     };
   };
   config = lib.mkIf (cfg.enable or false) {
-    environment.systemPackages = [
-      (pkgs.writeShellScriptBin "network-exclude" ''
-        exec ${command} "$@"
-      '')
-    ];
+    site.network.exclude.policy = policy;
     users.users.site-exclude-dns = {
       isSystemUser = true;
       group = "site-exclude-dns";

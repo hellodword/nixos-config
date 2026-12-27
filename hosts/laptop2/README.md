@@ -90,8 +90,9 @@ sudo reboot
 sudo sbctl status
 systemctl --failed --no-pager
 systemctl --user --failed --no-pager
-sudo network-policy check
-sudo network-ipv6 status
+net
+net check
+net ipv6 status
 sudo tailscale status
 ssh-add -L
 backup-status

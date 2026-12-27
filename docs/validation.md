@@ -24,7 +24,7 @@ nix develop .#vps     # 准备 VPS 材料、构建、Colmena 部署和 Worker �
 | `openvpn` | `vps` | `scoped`，按策略只读挂载当前目录和 `/tmp`，允许写入授权的 `$TMPDIR` | 宿主 |
 | `actionlint` | 两者 | 只读项目源码，调用沙箱内的 ShellCheck | 隔离 |
 | `sing-box` | 两者 | 只读项目源码，读写 `tmp/devtools/network/` | 宿主 |
-| `dnsdist`、`dnsproxy`、`go-dnscollector` | `laptop` | 与 `sing-box` 共用 `tmp/devtools/network/` | 宿主 |
+| `dnsdist` | `laptop` | 与 `sing-box` 共用 `tmp/devtools/network/` | 宿主 |
 | `registry`（distribution） | `laptop` | 只读项目源码，读写 `tmp/devtools/cache/` | 宿主 |
 | `oranc` | `laptop` | 读写 `tmp/devtools/cache/` 和 Nix 数据库，访问 Nix store、daemon 和缓存配置 | 宿主 |
 | `colmena` | `vps` | 使用 Nix daemon、OpenSSH 和 `nc`，转发 SSH agent。只读挂载 `/etc/ssh`、`~/.ssh`、`/run/site-identity` 与 `tmp/vps/`，遮蔽其中的 `secrets/` 和 `subscriptions/` | 宿主 |
@@ -90,7 +90,7 @@ nix run ./infra#ci -- evaluate \
 | `backup` | 文件选取、持久状态、调度、通知、真实 Restic 增量备份的父快照与文件复用、恢复、独立策略、中断、锁与损坏检测 |
 | `vps` | 分别使用 laptop 客户端和 VPS 服务端的真实 Trojan/Hysteria2 认证、订阅授权与换钥、出口 DNS 并发应答与缓存隔离、原生客户端配置、Wrangler HTTPS 交付与客户端识别、证书 Worker 边界 |
 | `identity` | 公钥推导、已有身份自动注册、SSH 签名、Git 验签，以及换钥期间新旧身份共存 |
-| `network` | 物理链路探测与策略锁、本地规则集优先级和出口选择。运行真实的 dnsdist、dnsproxy、go-dnscollector 和 sing-box，验证 DoT/DoH 竞速、dnstap 日志、FakeIP 记录类型、排除列表与域名恢复 |
+| `network` | 物理链路探测、早启动闭锁门禁与策略锁、本地规则集优先级和用途出口选择。运行真实的 `dnsdist` 和 `sing-box`，验证四端口前置分流、跨服务商 DoH/DoT 顺序回退与缓存复用、`alloc-in` FakeIP 分配与排除列表恢复，以及 `net` CLI 状态与追踪契约 |
 | `desktop` | 用 Fontconfig 和 Pango 验证简体中文字形匹配及中西文混排，在无头会话下用 `sway --validate` 校验 Home Manager 生成的 Sway 配置，验证壁纸的 HTTPS 下载、图像解码、轮换和调度，并用受控时钟验证 VS Code 重开 Dev Container 时的触发、容器启动和远端连接期限 |
 | `configuration-*` | 四个场景的服务、会话、存储和持久目录属主契约。`full` 检查完整合成系统、SOPS 凭据清单与钱包 PAM unit，`laptop2` 求值真实主机，`headless` 关闭桌面、应用和生产力工具并核对最小系统默认关闭 Home Manager，`network-off` 强制关闭 `site.network.enable` |
 | `git-backup` | 临时 Git 仓库中的本地备份、远端推送和 `git signing` 在有无签名密钥配置时的仓库级开关行为 |
@@ -122,9 +122,9 @@ nix develop .#laptop --command python3 -sE -m unittest tests.integration.secrets
 
 `network`、`desktop`、`sandbox` 与 `vps` 依赖 Nix 生成的策略、合成包目录或两套输入的客户端与服务端。直接构建 `.#checks.x86_64-linux.<name>` 即可。
 
-[DNS 夹具](../tests/fixtures/dns_stack.py) 在同一个 30 秒期限内等待 dnstap 套接字和四条解析路径就绪。普通入口与 bootstrap 入口都要通过 UDP、TCP 返回成功且非空的应答。启动及场景结束时核对各子进程，失败时将日志写到 stderr，退出时回收进程。
+[DNS 夹具](../tests/fixtures/dns_stack.py) 在同一个 30 秒期限内等待 `dnsdist` 控制端口与客户端策略口、真实解析口、bootstrap 口全部就绪。普通入口与 bootstrap 入口都要通过 UDP、TCP 返回成功且非空的应答。启动及场景结束时核对子进程状态，失败时将日志写到 stderr，退出时回收进程。
 
-竞速测试等各路上游都收到同一查询后，先放行错误响应。快速返回的 SERVFAIL 不能抢先结束查询，NXDOMAIN 和 NODATA 是有效结果，全部上游失败时须返回 SERVFAIL。分流检查核对 DNS 上游实际看到的来源和 SOCKS 出口收到的目标。PCDN 和仅 IPv4 模式下的 IPv6 目标须在 SOCKS CONNECT 时被明确拒绝，代理出口收不到对应请求。`blocked.test` 及其子域须在 CONNECT 成功并发出 HTTP 请求后零字节断开，且直连源站和代理出口都收不到对应请求。连接中断或响应截断不能单独证明策略生效。
+故障转移测试验证按跨服务商 DoH -> DoT 顺序同请求切备重试：首选上游超时或返回 `SERVFAIL` 时在单次查询内自动切至下一健康上游并保持 `/0`（或自定义策略组）ECS 前缀与共享缓存键，`NXDOMAIN` 和 `NODATA` 直接作为有效结果返回，全部尝试失败时返回 `SERVFAIL`。分流检查核对 DNS 上游实际看到的来源和 SOCKS 出口收到的目标。PCDN 和仅 IPv4 模式下的 IPv6 目标须在 SOCKS CONNECT 时被明确拒绝，代理出口收不到对应请求。`blocked.test` 及其子域须在 CONNECT 成功并发出 HTTP 请求后零字节断开，且直连源站和代理出口都收不到对应请求。连接中断或响应截断不能单独证明策略生效。
 
 ## 完整验收与计时
 
@@ -197,13 +197,13 @@ VM 套件聚焦系统模块、持久拓扑、网络控制面与核心服务的�
 
 `vm-network-local` 分别验证 `tailscaled` 被 `SIGKILL` 终止和正常停止后的首次用户调用。两次操作前都确认服务运行、主进程存活且 `tailscale0` 存在。确认各自的退出状态后立即调用一次 `bark`，不等待通知服务就绪，只有客户端自身会重试。两次使用不同消息，各自核对调用后模拟 APNs 新增的接收记录。两种状态下还会核对宿主、普通容器和 Compose 的 DNS 和出口，并检查宿主的持续 TCP、UDP 通信。
 
-`vm-network-local` 在策略切换前后核对 DNS 服务的主进程和实际解析。升级时，重复查询、规则跟踪或日志展示差异可告警。日志隔离须独立验证，测试分别向默认 journal 和 `network` namespace 写入标记，核对服务的 `LogNamespace` 和各自可见的记录。策略激活失败还须检查 `/run/site-network-policy/last-error.json` 及 `current` 指向的配置和凭据。
+`vm-network-local` 在策略切换前后核对 `site-dns` 主进程和实际解析，并通过 `net trace`、`net dns` 与 `net logs` 验证规则溯源、上游池状态和默认 journal / Mullvad 轮转日志。策略激活失败还须检查 `/run/site-network-policy/last-error.json` 及 `current` 指向的配置和凭据。
 
 两套网络 VM 从开机起持续发送 TCP 和 UDP 探针。每次启动都有独立的发送实例，首次请求应用 provider 前必须保持阻断。经 Exit Node 出网的探针在验证路由可用后加入。每条送达记录都要匹配送出时的实例、阶段、流和授权出口。
 
 本机和 Exit Node 的普通应用只有在发送和接收时都允许 IPv6，才能通过 IPv6 通信。每次开机应用 provider 后，普通应用默认限用 IPv4。`underlay` 允许 Tailscale 通过底层 IPv6 联网，`off` 同时关闭底层 IPv6。配置重载、接口热插拔和重连都继承当前限制。
 
-客户机在 `network-ipv6 underlay` 或 `off` 成功返回时原子发布接收限制，驱动随即切换各发送端的阶段。注入代理激活失败时，测试核对内核的 IPv6 过滤状态，并持续执行同样的限制。明确请求 `network-ipv6 on` 时，驱动先切换各发送端的阶段，客户机在发起命令时开放接收。切换地址族期间，IPv4 仍使用原联网窗口。
+客户机在 `net ipv6 underlay` 或 `off` 成功返回时原子发布接收限制，驱动随即切换各发送端的阶段。注入代理激活失败时，测试核对内核的 IPv6 过滤状态，并持续执行同样的限制。明确请求 `net ipv6 on` 时，驱动先切换各发送端的阶段，客户机在发起命令时开放接收。切换地址族期间，IPv4 仍使用原联网窗口。
 
 `traffic-phases.json` 记录发送阶段、各流状态和地址族权限，`observations-final.jsonl` 记录每条消息的接收窗口、权限和实际出口。发送阶段取自探针准备消息时，接收标记取自目标端加锁写记录时。标记中的 `ipv6_grant` 指明本次开放 IPv6 的起始阶段。普通应用的 IPv6 权限一旦撤销，先前的消息即使在重新开启双栈后送达也会使测试失败。排查时结合实例、连接、序号及出口，区分在途消息、接收端处理延迟和限制生效后的违规发送。
 
@@ -211,7 +211,7 @@ VM 套件聚焦系统模块、持久拓扑、网络控制面与核心服务的�
 
 `vm-network-local` 在要求联网和手动断开两种状态下，分别停用再启用 NetworkManager 连接、拔出再插回虚拟网线。拔插由 QEMU 控制，测试核对 `eth1` 的 carrier、网络观察器识别的物理链路和代理状态。插回网线后，要求联网的系统须自行恢复 IPv4、IPv6 的直连和代理通信，手动断开的系统须保留断开意图，代理保持停止。
 
-手动断开命令执行期间，通信仍须经过授权出口。命令成功返回时，客户机在同一次调用中原子发布阻断标记。即使物理链路恢复，普通应用和经 Exit Node 转发的应用仍须保持阻断。测试驱动明确请求 `connect` 时，先在共享目录写入待执行的恢复阶段，再切换各发送端的阶段，随即发起连接，无需等待探针完成新一轮发送。接收端直到命令实际发起时才重新允许送达。请求重连前发出的消息一律不得迟到。
+手动断开命令（`net lock`）执行期间，通信仍须经过授权出口。命令成功返回时，客户机在同一次调用中原子发布阻断标记。即使物理链路恢复，普通应用和经 Exit Node 转发的应用仍须保持阻断。测试驱动明确请求 `net protect` 时，先在共享目录写入待执行的恢复阶段，再切换各发送端的阶段，随即发起连接，无需等待探针完成新一轮发送。接收端直到命令实际发起时才重新允许送达。请求重连前发出的消息一律不得迟到。
 
 每次意外掉线后，重连前检查 Lockdown 状态、内核出站和转发链的默认丢弃策略及实际阻断效果。掉线前已建立的 TCP 连接可以在保护恢复后经原授权出口续传一条待确认消息。发送实例、通信流、两端连接身份、对端地址和端口必须吻合，序号须紧接上一条。
 

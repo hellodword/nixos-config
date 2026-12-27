@@ -94,6 +94,7 @@ let
     dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
     sing_box = lib.getExe pkgs.sing-box;
     provider = cfg.providerFile;
+    clash_port = if cfg.clash.enable then cfg.clash.port else null;
     clash_secret = if cfg.clash.enable then cfg.clash.secretFile else null;
     selections = "${
       if cfg.runtimeRouteDirectory != null then
@@ -166,15 +167,55 @@ let
       )
     }:$PATH
     export MULLVAD_RPC_SOCKET_PATH=/run/site-network-control/mullvad.sock
-    if [ "$EUID" -ne 0 ]; then echo 'network-policy requires root' >&2; exit 1; fi
-    ${pkgs.coreutils}/bin/install -d -m 0750 -g site-network-policy ${runtimeRoot}
+    if [ "$EUID" -ne 0 ]; then echo 'Network policy operations require root' >&2; exit 1; fi
+    ${pkgs.coreutils}/bin/install -d -m 0755 -g site-network-policy ${runtimeRoot}
     ${pkgs.coreutils}/bin/install -d -m 0755 ${runtimeRoot}/sandbox
     exec ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py "$@" --config ${runtimeConfig}
+  '';
+
+  dnsClient = pkgs.writeText "dnsdist-client.conf" ''
+    local keyFile = assert(io.open('${runtimeRoot}/dnsdist-control.key', 'r'))
+    setKey(assert(keyFile:read('*l')))
+    keyFile:close()
+    controlSocket('127.0.0.1:${toString (effective.controlPort or 5309)}')
+  '';
+  netConfig = json.generate "net-config.json" {
+    inherit runtimeConfig dnsClient;
+    inherit (cfg) runtimeCommand;
+    excludePolicy = cfg.exclude.policy;
+    excludeScript = "${scripts}/exclude.py";
+    journalctl = "${pkgs.systemd}/bin/journalctl";
+    systemctl = "${pkgs.systemd}/bin/systemctl";
+    resolvectl = "${pkgs.systemd}/bin/resolvectl";
+    tail = "${pkgs.coreutils}/bin/tail";
+    regexTool = "${import ../../nix/route-regex.nix { inherit pkgs; }}/bin/route-regex";
+  };
+  net = pkgs.runCommand "net" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
+    mkdir -p "$out/bin" "$out/lib" "$out/share/bash-completion/completions"
+    ${pkgs.python3}/bin/python3 -IS -c \
+      'import py_compile, sys; py_compile.compile(sys.argv[1], sys.argv[2], doraise=True)' \
+      ${scripts}/net_cli.py "$out/lib/net_cli.pyc"
+    cat > "$out/bin/net" <<'PY'
+    #!${pkgs.python3}/bin/python3 -IS
+    import sys
+    sys.path[:0] = ["@lib@", "${scripts}", "${pkgs.python3Packages.dnspython}/${pkgs.python3.sitePackages}"]
+    import net_cli
+    sys.exit(net_cli.main(sys.argv[1:], "${netConfig}", __file__))
+    PY
+    substituteInPlace "$out/bin/net" --replace-fail '@lib@' "$out/lib"
+    chmod +x "$out/bin/net"
+    shellcheck --shell=bash ${scripts}/net-completion.bash
+    cp ${scripts}/net-completion.bash "$out/share/bash-completion/completions/net"
   '';
 
 in
 {
   options.site.network = {
+    runtimeCommand = lib.mkOption {
+      type = lib.types.path;
+      internal = true;
+      readOnly = true;
+    };
     enable = lib.mkEnableOption "integrated transparent DNS, proxy and Lockdown stack";
     purposeGroups = lib.mkOption {
       type = lib.types.listOf (lib.types.strMatching "[a-z][a-z0-9-]*");
@@ -338,9 +379,14 @@ in
         }
       );
     };
+    site.network.runtimeCommand = runtimeCommand;
+    environment.etc."site-network/purposes.txt".text = lib.concatMapStrings (name: name + "\n") (
+      [ "proxy" ] ++ cfg.purposeGroups
+    );
     site.network.activePolicy = "${runtimeRoot}/current";
     environment.etc."site-network/ipv6.json".source = json.generate "network-ipv6.json" {
       inherit (cfg.ipv6) mode;
+      clashPort = if cfg.clash.enable then cfg.clash.port else null;
       enable = cfg.ipv6.mode == "on";
       dnsIngress = cfg.dns.ingressIPv6;
       dnsPort = effective.frontPort or 5300;
@@ -390,33 +436,29 @@ in
         RemainAfterExit = true;
         ExecStart = "${runtimeCommand} bootstrap";
         RuntimeDirectory = "site-network-policy";
-        RuntimeDirectoryMode = "0750";
+        RuntimeDirectoryMode = "0755";
         RuntimeDirectoryPreserve = "yes";
         Group = "site-network-policy";
         UMask = "0027";
       };
     };
-    environment.systemPackages = [
-      (pkgs.writeShellApplication {
-        name = "network-policy";
-        runtimeInputs = [ pkgs.systemd ];
-        text = ''exec ${runtimeCommand} "$@"'';
-      })
-      (pkgs.writeShellApplication {
-        name = "network-ipv6";
-        text = ''
-          if [ "$#" -gt 1 ]; then
-            echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' >&2
-            exit 2
-          fi
-          case "''${1:-status}" in
-            on|underlay|off|status) exec ${runtimeCommand} ipv6 "''${1:-status}" ;;
-            -h|--help) echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' ;;
-            *) echo 'Usage: sudo network-ipv6 [on|underlay|off|status]' >&2; exit 2 ;;
-          esac
-        '';
-      })
-    ];
+    environment.systemPackages = [ net ];
+    systemd.services.site-network-status = {
+      description = "Refresh the public network status snapshot";
+      after = [ "site-network-policy.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${runtimeCommand} refresh-status";
+      };
+    };
+    systemd.timers.site-network-status = {
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnBootSec = "15s";
+        OnUnitActiveSec = "15s";
+        AccuracySec = "5s";
+      };
+    };
     systemd.services.site-network-address-family = {
       description = "Initialize the host network address family";
       wantedBy = [ "network-pre.target" ];

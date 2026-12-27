@@ -2,6 +2,7 @@
 """Black-box tests of dnsdist classification, cache ownership and sequential retry."""
 import argparse
 import contextlib
+import io
 import json
 from pathlib import Path
 import tempfile
@@ -15,9 +16,10 @@ import dns.rcode
 from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, plain_server
 from tests.fixtures.network_fixture import PortReservations, TCP, UDP
-from tests.fixtures.dns_stack import console, control, marker, processes, query, running, status
+from tests.fixtures.dns_stack import control, marker, processes, query, running, status
 from tests.support import ROOT, load_script
 
+net = load_script("network/net_cli.py")
 exclude = load_script("network/exclude.py")
 
 
@@ -222,7 +224,23 @@ def main():
                     f"dns-cn-{i}", upstream["protocol"], f"127.0.0.1:{upstream['port']}", "UP")
             entries, hits, misses, retries = pools["cn"]
             assert entries > 0 and hits > 0 and misses > 0 and retries == 13, pools
-            assert int(console(args, first, "flushAllCaches()")) == sum(stats[0] for stats in pools.values())
+            client = root / "dnsdist-client.conf"
+            client.write_text(
+                f"local keyFile = assert(io.open('{config['controlKeyFile']}', 'r'))\n"
+                "setKey(assert(keyFile:read('*l')))\nkeyFile:close()\n"
+                f"controlSocket('127.0.0.1:{config['controlPort']}')\n"
+            )
+            direct = root / "exclude.json"
+            direct.write_text(json.dumps({"state": str(root), "upstreams": ["tls://resolver.test"]}))
+            cli = {"dnsdist": args.dnsdist, "dnsClient": str(client), "excludePolicy": str(direct),
+                   "systemctl": "false"}
+            with contextlib.redirect_stdout(io.StringIO()) as report:
+                assert net.dns("status", cli) == 0
+                assert net.dns("flush", cli) == 0
+            expected_count = sum(stats[0] for stats in pools.values())
+            for marker_text in ("DoH", "DoT", "failovers=13", "hit-rate=", "tls://resolver.test",
+                                f"expunged {expected_count} entries"):
+                assert marker_text in report.getvalue(), report.getvalue()
             assert all(stats[0] == 0 for stats in status(args, first)[1].values())
             assert marker(query(port, "healthy.false.cn.test")) == "192.0.2.11"
             assert len(calls(resolvers["cn"][0], "healthy.false.cn.test")) == 2

@@ -15,7 +15,7 @@ let
         fileset =
           pkgs.lib.fileset.intersection
             (pkgs.lib.fileset.fileFilter (
-              file: file.hasExt "py" || file.hasExt "toml" || file.hasExt "json"
+              file: file.hasExt "py" || file.hasExt "toml" || file.hasExt "json" || file.hasExt "bash"
             ) ../.)
             (
               pkgs.lib.fileset.unions (
@@ -460,7 +460,7 @@ rec {
       ''
         report=$out
         if [[ -d $out ]]; then report=$out/protocols; fi
-        python3 -m tests.unit.test_network -v
+        PATH=${pkgs.bashInteractive}/bin:$PATH python3 -m tests.unit.test_network -v
         python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist > "$report"
         python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist >> "$report"
       '';

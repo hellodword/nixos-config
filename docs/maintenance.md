@@ -23,7 +23,7 @@ sudo nixos-rebuild boot --flake ".#${host}"
 sudo bootctl list
 ```
 
-重启后检查 `sudo sbctl status`、`systemctl --failed`、`systemctl --user --failed` 与 `backup-status`。启用 `site.network.enable` 时，再用 `sudo network-ipv6 status` 核对地址族与服务状态。构建缓存的持久配置见[构建缓存](cache.md)。
+重启后检查 `sudo sbctl status`、`systemctl --failed`、`systemctl --user --failed` 与 `backup-status`。启用 `site.network.enable` 时，再用 `net` 与 `net ipv6 status` 核对门禁、地址族与服务状态。构建缓存的持久配置见[构建缓存](cache.md)。
 
 ## Flake 输入与子 Flake 依赖更新
 
@@ -68,7 +68,7 @@ journalctl -b -u "home-manager-${login_user}.service"
    - 将离线保存的 SOPS age 私钥安装到 `/mnt/persist/var/lib/sops-nix/keys.txt`（`root:root`、`0600`），供首次启动解密登录密码、Wi-Fi、备份与身份密文；
    - 将初始代理节点配置安装到 `/mnt/persist/usr/local/etc/sing-box/outbounds.json`（`root:root`、`0600`），使 Lockdown 与代理链路在首次启动即可连通；
    - 使用离线 Restic 凭据将最新快照恢复至临时目录校验后，按原属主与权限拷回 `/mnt/persist`（含 `/etc/ssh`、`tailscale`、`~/.gnupg`、KWallet、Fcitx5 及核心应用数据）。
-4. **系统安装与启动验收**：运行 `sudo nixos-install --no-root-passwd --flake ".#${host}"`，重启后核对 `sudo sbctl status`、`systemctl --failed`、`sudo network-policy check`、`ssh-add -L` 与 `backup-status`。
+4. **系统安装与启动验收**：运行 `sudo nixos-install --no-root-passwd --flake ".#${host}"`，重启后核对 `sudo sbctl status`、`systemctl --failed`、`net`、`net check`、`ssh-add -L` 与 `backup-status`。
 
 ## Docker 维护
 

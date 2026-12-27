@@ -16,7 +16,8 @@ def read_json(path, tool="hujsonfmt"):
     """Standardize JSONC with HuJSON while leaving the editable source intact."""
     result = subprocess.run([tool, "-s"], input=path.read_bytes(), capture_output=True, timeout=30)
     if result.returncode:
-        raise ValueError(f"{path.name}: invalid JSONC")
+        reason = result.stderr.decode(errors="replace").splitlines()
+        raise ValueError(f"{path.name}: invalid JSONC" + (": " + reason[0] if reason else ""))
     return json.loads(result.stdout)
 
 
@@ -125,6 +126,12 @@ def rule_set(definition, location, config, *, native_binary=False):
     return {"type": "inline", "tag": definition["tag"], "rules": document["rules"]}
 
 
+def provenance_entry(location, rule):
+    match = {k: v for k, v in rule.items() if k not in {"action", "outbound"}}
+    return {"rule": location, "outbound": rule.get("outbound", rule.get("action", "route")),
+            "match": json.dumps(match, sort_keys=True, ensure_ascii=False)}
+
+
 def compile_policy(config, directory=None, connection_directory=None, include_connections=True):
     outbounds = OUTBOUNDS | set(config.get("purposeGroups", []))
     shared, sources = fragments(config, "routeFragments", directory)
@@ -160,7 +167,7 @@ def compile_policy(config, directory=None, connection_directory=None, include_co
         else:
             raise ValueError(f"{location}: use route to a bound outbound or reject")
         compiled.append(result)
-        provenance.append({"rule": location, "outbound": result.get("outbound", "reject")})
+        provenance.append(provenance_entry(location, result))
     def patterns(rule):
         return rule.get("domain_regex", []) + [re.escape(word) for word in rule.get("domain_keyword", [])] + [
             pattern for child in rule.get("rules", []) for pattern in patterns(child)]
@@ -191,7 +198,7 @@ def compile_policy(config, directory=None, connection_directory=None, include_co
             location = f"{name}/rules/{index}"
             selected = shared_rules[location] if is_shared else rule
             connection_rules.append(selected)
-            connection_provenance.append({"rule": location, "outbound": selected.get("outbound", selected.get("action", "route"))})
+            connection_provenance.append(provenance_entry(location, selected))
         for definition in value.get("rule_set", []):
             tag = definition["tag"]
             if tag in connection_sets:

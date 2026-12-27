@@ -196,7 +196,7 @@ def apply(root, mode, *, tailscale=None, tailscale_interface=None, nft="nft", ru
     root = Path(root)
     ts_enabled, ts_interface, _ = _resolve_options(tailscale, tailscale_interface)
     with policy_state.locked(root / ".veto.lock"):
-        return _apply_locked(
+        ruleset = _apply_locked(
             root,
             mode,
             tailscale=ts_enabled,
@@ -204,6 +204,14 @@ def apply(root, mode, *, tailscale=None, tailscale_interface=None, nft="nft", ru
             nft=nft,
             runner=runner,
         )
+    refresh_status(root)
+    return ruleset
+
+
+def refresh_status(root):
+    if managed_root(root):
+        import public_status
+        public_status.refresh(root)
 
 
 def downgrade_from_protect(root=ROOT, *, tailscale=None, tailscale_interface=None, nft="nft", runner=None):
@@ -222,7 +230,8 @@ def downgrade_from_protect(root=ROOT, *, tailscale=None, tailscale_interface=Non
             nft=nft,
             runner=runner,
         )
-        return True
+    refresh_status(root)
+    return True
 
 
 def sync_if_managed(root, mode, *, tailscale=None, tailscale_interface=None, nft="nft", runner=None):

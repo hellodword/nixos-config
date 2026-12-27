@@ -102,7 +102,7 @@ Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距
 
 中间显示本屏活动窗口的标题，每个标题最多显示约 35 个半角字符的宽度，悬浮可查看完整标题。未聚焦的屏幕可能留空。按 Super+A 聚焦父容器时，栏中可能同时显示多个窗口标题。
 
-右侧显示 CPU、内存、根 tmpfs 和持久磁盘用量、系统/用户失败单元数、网络、Tailscale、音量、电量与充电状态。四个时钟分别显示本地时间（`clock#local`）、协调世界时（`UTC`）、美西时间（`America/Los_Angeles`、`LA`）与中国时间（`Asia/Shanghai`、`CN`）。
+右侧显示 CPU、内存、根 tmpfs 和持久磁盘用量、系统/用户失败单元数、有线/Wi-Fi、网络保护门禁（`custom/net`，读取 `/run/site-network-policy/public-status.json` 展示 `Protect` / `Lock` / `Closed` 与异常提示）、Tailscale、音量、电量与充电状态。四个时钟分别显示本地时间（`clock#local`）、协调世界时（`UTC`）、美西时间（`America/Los_Angeles`、`LA`）与中国时间（`Asia/Shanghai`、`CN`）。
 
 Waybar 标题右侧的眼睛按钮可在演示时阻止空闲锁屏，初始关闭；再次点击恢复空闲锁屏。手动锁屏仍然可用。
 
@@ -118,7 +118,7 @@ Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个�
 
 `firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`。默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey。`firefox-origin` 使用独立的空白 `origin` 资料，显式传入 `--profile` 或 `-P` 可选择其他资料。
 
-启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 使用 `~/.config/mozilla/firefox/direct` 与基础隐私偏好，`google-chrome-direct` 使用独立的 `~/.config/google-chrome-direct` 和 `~/.cache/google-chrome-direct`。这两个入口在各自的 Firejail 沙箱中经 `network-exclude` 访问物理网络与排除环境 DNS。见[网络指南](network.md#临时排除应用与-shell)。
+启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 与 `google-chrome-direct` 使用各自独立持久化的配置与缓存目录，经 `net direct` 访问物理网络与排除环境 DNS。见[网络指南](network.md#直连排除环境net-direct)。
 
 VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化，并启用 `remote.containers.mountWaylandSocket = true` 向 Dev Containers 转发宿主 Wayland 套接字。
 
@@ -209,13 +209,13 @@ Kitty 中 Ctrl+Shift+N / Ctrl+Shift+T 从当前目录打开新窗口 / 标签。
 
 提示符按 `git backup` 写入的本地绝对路径检查推送目录。手动设置相对路径或 `file://` URL 时，`[NO BACKUP]` 的判断可能不准确。
 
-Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与 [home/cli-packages.nix](../home/cli-packages.nix)，开发容器、临时端口转发与隔离应用包装器集中在 [home/containers.nix](../home/containers.nix)。其中 `sing-box-log` 查看 `network` 命名空间的 journal，`sing-box-config` 查看已生成的运行配置。
+Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与 [home/cli-packages.nix](../home/cli-packages.nix)，开发容器、临时端口转发与隔离应用包装器集中在 [home/containers.nix](../home/containers.nix)。其中 `net logs` 与 `sing-box-log` 查看网络服务日志，`sing-box-config` 查看已生成的运行配置。
 
 先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将会话 token 留在当前 shell 的 `BW_SESSION`。`bw-lock` 清理变量并锁定 CLI。token 不写入命令历史或提示符，也不会传给提示符的 Git 查询和 zoxide。
 
 `nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
 
-笔记本默认运行 `usbmuxd`，iPhone 信任这台电脑后，配对记录持久保存在宿主的 `/var/lib/lockdown`。开启 iPhone USB 个人热点时，可用宿主的 `sudo network-policy status` 查看当前物理出口。
+笔记本默认运行 `usbmuxd`，iPhone 信任这台电脑后，配对记录持久保存在宿主的 `/var/lib/lockdown`。开启 iPhone USB 个人热点时，可用宿主的 `net` 查看当前物理出口。
 
 `devc` 是个人日常使用的轻量开发容器启动包装器（特意不维护独立自动化测试套件）：校验并拒绝指向工作区外部或为符号链接的 `.devcontainer` / `.devcontainer.json`，将两处配置及 `agents-misc` 共享规则只读挂载（`:ro`）入容器，与 `devcontainer-cache-prune` 通过文件锁协调空闲回收，并按单用户工作站效率模型在容器间共享 `CARGO_HOME`、`GRADLE_USER_HOME`、`CCACHE_DIR`、本地 `trusted=1` Nix 二进制缓存及宿主编码 Agent 配置目录（`~/.codex`、`~/.gemini`、OpenCode 等），支持按需直通 Wayland、`--android` 与 `--ios` 调试能力。
 

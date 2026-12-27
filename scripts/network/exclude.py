@@ -346,10 +346,11 @@ def main():
                 process.wait(timeout=5)
     if args[:1] == ["--privileged"]:
         return privileged(policy, args[1])
-    parser = argparse.ArgumentParser(prog="network-exclude", description=__doc__,
-                                     epilog="Shared DNS: network-exclude dns {show,reset,set SERVER...}")
+    parser = argparse.ArgumentParser(prog="net direct", description=__doc__,
+                                     epilog="Shared DNS: net direct dns {show,reset,set SERVER...}")
     if args[:1] == ["dns"]:
-        parser.add_argument("action", choices=["show", "reset", "set"])
+        parser.prog = "net direct dns"
+        parser.add_argument("action", nargs="?", default="show", choices=["show", "reset", "set"])
         parser.add_argument("servers", nargs="*")
         parsed = parser.parse_args(args[1:])
         if (parsed.action == "set") != bool(parsed.servers):
@@ -368,10 +369,15 @@ def main():
             os.execvpe(command[0], command, os.environ)
         request = {"action": "run", "dns": parsed.dns, "command": command,
                    "cwd": os.getcwd(), "environment": dict(os.environ)}
+    for server in request["dns"] or []:
+        try:
+            parse_server(server, policy["knownUpstreams"])
+        except ValueError as error:
+            parser.error(str(error))
     # sudo/pkexec transports only the request filename. User environment is restored
     # after dropping privileges, including PATH and SSH_AUTH_SOCK.
     runtime_dir = os.environ.get("XDG_RUNTIME_DIR") if os.geteuid() != 0 else None
-    with tempfile.NamedTemporaryFile(mode="w", prefix="network-exclude-", suffix=".json",
+    with tempfile.NamedTemporaryFile(mode="w", prefix="net-direct-", suffix=".json",
                                      dir=runtime_dir) as handle:
         json.dump(request, handle)
         handle.flush()
@@ -393,7 +399,7 @@ def main():
             message = "Authentication requires a terminal (sudo) or an active desktop Polkit agent."
             notify_send = policy.get("notifySend")
             if notify_send and (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")):
-                subprocess.run([notify_send, "-u", "critical", "network-exclude", message], check=False)
+                subprocess.run([notify_send, "-u", "critical", "net direct", message], check=False)
             raise RuntimeError(message)
         return wait_command(subprocess.Popen(command, env=child_env))
 
@@ -402,5 +408,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
-        print(f"network-exclude: {error}", file=sys.stderr)
+        print(f"net direct: {error}", file=sys.stderr)
         sys.exit(1)

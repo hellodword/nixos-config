@@ -507,7 +507,7 @@ in
         )
 
         def local_ipv4_healthy():
-            client.wait_until_succeeds("network-ipv6 status", timeout=60)
+            client.wait_until_succeeds("net ipv6 status", timeout=60)
             harness.ipv4_only_node_healthy(client)
             if harness.containers_active:
                 container_web(ipv6=False)
@@ -561,10 +561,9 @@ in
             "systemctl is-active chronyd.service && chronyc -n sources | grep -F '192.0.2.30'",
             timeout=60,
         )
-        harness.user("dig @127.0.0.1 -p 5300 +short cache.nixos.org A | grep -Fx 198.51.100.30")
+        client.succeed("dig @127.0.0.1 -p 5300 +short cache.nixos.org A | grep -Fx 198.51.100.30")
         assert harness.http("cache.nixos.org") in {"192.168.1.20", "2001:db8:10::20"}
-        dns_log = "journalctl --namespace=network -u site-dns-events -o cat --no-pager | network-dns-log --name "
-        harness.check_log(checks, dns_log + "cache.nixos.org", "40-purpose-", retry=retry)
+        harness.check_log(checks, "net trace cache.nixos.org", "40-purpose-", retry=retry)
 
         container_start()
         runpy.run_path("${./network_exclude.py}")["run"](client, target, container_request)
@@ -609,7 +608,7 @@ in
         client.succeed("systemctl start site-notification-network.service", timeout=120)
         bark.check_notification_recovery("分流出口通知", checks, ready_timeout=180, send_timeout=180)
 
-        with subtest("Docker bridges and unauthenticated Tailscale follow network-ipv6 mode transitions"):
+        with subtest("Docker bridges and unauthenticated Tailscale follow net ipv6 mode transitions"):
             harness.traffic_checkpoint("transition")
             harness.set_ipv6("underlay")
             client.succeed(
@@ -688,33 +687,31 @@ in
             harness.healthy()
 
         with subtest("live policy hot-update, invalid rejection, and atomic activation rollback"):
-            client.succeed("network-policy check")
+            client.succeed("net check")
             generation = client.succeed("readlink /run/site-network-policy/current")
             client.succeed(
                 "install -d -m700 /var/lib/network-policy/route.d; "
                 "printf '%s' '{\"rules\":[{\"rule_set\":\"missing\",\"outbound\":\"direct\"}]}' > /var/lib/network-policy/route.d/05-local.json"
             )
-            client.fail("network-policy apply")
+            client.fail("net apply")
             assert generation == client.succeed("readlink /run/site-network-policy/current")
 
             override = {"rules": [{"domain": ["live.policy.example"], "outbound": "direct"}]}
             client.succeed(
                 "printf '%s' " + shlex.quote(json.dumps(override)) + " > /var/lib/network-policy/route.d/05-local.json; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
-            harness.user("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
+            client.succeed("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("live.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
 
             def dns_processes():
                 aliases = json.loads(client.succeed("cat /run/site-network-policy/current/dns-groups.json"))
                 groups = (aliases["cn"], aliases["global"])
                 assert groups[0] != groups[1] and all(aliases[name] == name for name in groups), groups
-                units = ["site-dns", *("site-dns-race-" + name for name in groups)]
-                output = client.succeed("systemctl show -p MainPID --value " + shlex.join(units))
-                pids = tuple(map(int, output.split()))
-                assert len(pids) == len(units) and min(pids) > 0, (units, pids)
-                return pids
+                pid = int(client.succeed("systemctl show -p MainPID --value site-dns"))
+                assert pid > 0, pid
+                return pid
 
             dns_pids = dns_processes()
             provider["outbounds"][0]["tag"] = "second-node"
@@ -727,25 +724,25 @@ in
                 "install -d -m700 /var/lib/network-policy/connection.d; "
                 "printf '%s' " + shlex.quote(connection) + " > /var/lib/network-policy/connection.d/03-work.jsonc; "
                 "echo " + provider_text + " > /run/provider.json; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
-            harness.user("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
+            client.succeed("dig @127.0.0.1 -p 5300 +short live.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("live.policy.example") in {"192.168.1.20", "2001:db8:10::20"}
             checks.expect(dns_processes() == dns_pids, "restart", "connection update")
 
             client.succeed(
                 "mv /var/lib/network-policy/connection.d/03-work.jsonc /var/lib/network-policy/connection.d/60-work.jsonc; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
             assert harness.http("live.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
-            client.succeed("rm /var/lib/network-policy/connection.d/60-work.jsonc; network-policy apply")
+            client.succeed("rm /var/lib/network-policy/connection.d/60-work.jsonc; net apply")
 
             reject_override = {"rules": [{"domain": "live.policy.example", "action": "reject"}]}
             client.succeed(
                 "printf '%s' " + shlex.quote(json.dumps(reject_override)) + " > /var/lib/network-policy/route.d/05-local.json; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
             harness.user("dig live.policy.example | grep NXDOMAIN")
@@ -755,7 +752,7 @@ in
             client.succeed(
                 "rm -f /var/lib/network-policy/route.d/05-local.json; "
                 "echo " + provider_text + " > /run/provider.json; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
 
@@ -767,22 +764,22 @@ in
             }
             client.succeed(
                 "printf '%s' " + shlex.quote(json.dumps(same_ip_split)) + " > /var/lib/network-policy/connection.d/04-fakeip.json; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
             for name in ("foo.proxy.test", "bar.proxy.test"):
-                harness.user(f"dig @127.0.0.1 -p 5300 +short {name} A | grep -Fx 198.51.100.30")
+                client.succeed(f"dig @127.0.0.1 -p 5300 +short {name} A | grep -Fx 198.51.100.30")
             for kind in ("A", "AAAA"):
                 first, second = (fake_address(client, name, kind) for name in ("foo.proxy.test", "bar.proxy.test"))
                 assert first != second
                 harness.opaque_egress(first, {"192.168.1.10", "2001:db8:10::10"})
                 harness.opaque_egress(second, {"192.168.1.20", "2001:db8:10::20"})
-            client.succeed("rm /var/lib/network-policy/connection.d/04-fakeip.json; network-policy apply")
+            client.succeed("rm /var/lib/network-policy/connection.d/04-fakeip.json; net apply")
 
             exclusions = {"domain": ["real.proxy.test"], "domain_suffix": ["native.proxy.test"]}
             client.succeed(
                 "printf '%s' " + shlex.quote(json.dumps(exclusions)) + " > /var/lib/network-policy/fakeip-exclude.jsonc; "
-                "network-policy apply"
+                "net apply"
             )
             harness.healthy()
             for name in ("real.proxy.test", "app.native.proxy.test"):
@@ -802,7 +799,7 @@ in
             persistent_fake6 = fake_address(client, "web.direct.test", "AAAA")
 
             client.succeed("echo '{\"outbounds\":[]}' > /run/provider.json")
-            client.fail("network-policy apply")
+            client.fail("net apply")
             client.succeed("echo " + provider_text + " > /run/provider.json")
 
             client.succeed("systemctl stop site-network-underlay")
@@ -815,7 +812,7 @@ in
                 )
                 client.fail("systemctl restart sing-box")
                 client.wait_until_succeeds("test $(systemctl show sing-box -p ActiveState --value) = " + state)
-                client.succeed("rm /run/systemd/system/sing-box.service.d/recovery-fixture.conf; systemctl daemon-reload; network-policy apply")
+                client.succeed("rm /run/systemd/system/sing-box.service.d/recovery-fixture.conf; systemctl daemon-reload; net apply")
                 checks.expect(dns_processes() == dns_pids, "restart", "proxy recovery")
                 harness.healthy()
             client.succeed("systemctl start site-network-underlay")
@@ -838,8 +835,8 @@ in
                 }
             ]
             client.succeed("echo " + shlex.quote(json.dumps(bad_provider)) + " > /run/provider.json")
-            client.succeed("network-policy check")
-            code, activation_failure = client.execute("network-policy apply 2>&1")
+            client.succeed("net check")
+            code, activation_failure = client.execute("net apply 2>&1")
             assert code == 1, code
             diagnostic = json.loads(client.succeed("cat /run/site-network-policy/last-error.json"))
             assert diagnostic["phase"] == "policy activation" and "sing-box.service" in diagnostic["summary"], diagnostic
@@ -850,30 +847,23 @@ in
             client.succeed("echo " + provider_text + " > /run/provider.json")
             harness.healthy()
 
-        # Journal namespace isolation and same-day maxsize 16M Mullvad log rotation.
+        # Verify operator diagnostics and same-day maxsize 16M Mullvad log rotation.
         client.succeed("printf '%s\\n' backup-history-fixture | systemd-cat -t backup-history-fixture")
-        client.succeed("printf '%s\\n' network-history-fixture | systemd-cat --namespace=network -t network-history-fixture")
-        namespaces = client.succeed("systemctl show -p LogNamespace --value site-dns-events site-dns-race-cn sing-box")
-        assert namespaces.split() == ["network"] * 3, namespaces
-        harness.user("dig @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
-        harness.check_log(checks, dns_log + "direct.test", "40-fixture.json/rules/0", retry=retry)
-        harness.check_log(checks, "journalctl --namespace=network -u site-dns-race-cn -o cat --no-pager", "direct.test", retry=retry)
+        client.succeed("printf '%s\\n' network-history-fixture | systemd-cat -t network-history-fixture")
+        client.succeed("dig @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
+        harness.check_log(checks, "net trace direct.test", "40-fixture.json/rules/0", retry=retry)
         client.succeed(
-            "python3 -c 'import dns.message,dns.query; from pathlib import Path; "
+            "python3 -c 'import dns.message,dns.query; "
             "r=dns.query.tcp(dns.message.make_query(\"large.direct.test\",\"TXT\"),\"127.0.0.1\",port=5300); "
-            "assert r.answer[0][0].strings==(b\"x\"*200,)*200; "
-            "Path(\"/run/large-answer.wire\").write_bytes(r.to_wire(max_size=65535))'"
+            "assert r.answer[0][0].strings==(b\"x\"*200,)*200'"
         )
-        harness.check_log(
-            checks, dns_log + "large.direct.test | "
-            "python3 -c 'import sys,json,dns.message; from pathlib import Path; "
-            "expected=dns.message.from_wire(Path(\"/run/large-answer.wire\").read_bytes()).answer; "
-            "events=[json.loads(line) for line in sys.stdin]; "
-            "print(any(e[\"identity\"]==\"dnsdist-client\" and dns.message.from_text(e[\"dns\"]).answer==expected for e in events))'",
-            "True", retry=retry,
-        )
-        harness.check_log(checks, "journalctl --namespace=network -u sing-box -o cat --no-pager", "DEBUG")
-        harness.check_log(checks, "journalctl -u mullvad-daemon -o cat --no-pager", "DEBUG", feature="mullvad_log")
+        dns_status = client.succeed("net dns status")
+        for marker in ("POOL", "SRV", "DoH", "DoT", "UP", "failovers=", "hit-rate=", "site-network-exclude-dns"):
+            assert marker in dns_status, dns_status
+        assert "expunged" in client.succeed("net dns flush")
+        client.succeed("net logs dns -n 10", "net logs -n 10")
+        harness.check_log(checks, "net logs proxy -n 200", "DEBUG")
+        harness.check_log(checks, "net logs tunnel -n 200", "DEBUG", feature="mullvad_log")
 
         def rotate():
             code, _ = client.execute("systemctl start site-network-logrotate")
@@ -900,14 +890,13 @@ in
         check_archive("gzip -t")
         harness.healthy()
         assert pids == client.succeed("systemctl show mullvad-daemon sing-box site-dns -p MainPID")
-        client.succeed("journalctl --namespace=network --sync", "journalctl --namespace=network --rotate")
+        client.succeed("journalctl --sync", "journalctl --rotate")
         client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
-        network_history = "journalctl --namespace=network -t network-history-fixture -o cat --no-pager | grep -Fx network-history-fixture"
+        network_history = "journalctl -t network-history-fixture -o cat --no-pager | grep -Fx network-history-fixture"
         client.succeed(network_history)
-        assert not client.succeed("journalctl -q _SYSTEMD_UNIT=site-dns-events.service + SYSLOG_IDENTIFIER=network-history-fixture -o cat --no-pager").strip()
-        harness.user("dig @127.0.0.1 -p 5300 +short after-rotation.direct.test A | grep -Fx 192.0.2.30")
-        harness.check_log(checks, dns_log + "after-rotation.direct.test", "192.0.2.30", retry=retry)
-        harness.user("dig +tcp @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
+        client.succeed("dig @127.0.0.1 -p 5300 +short after-rotation.direct.test A | grep -Fx 192.0.2.30")
+        harness.check_log(checks, "net trace after-rotation.direct.test", "192.0.2.30", retry=retry)
+        client.succeed("dig +tcp @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
         upstream.succeed("python3 -c " + shlex.quote(
             "import errno, socket; s=socket.socket(); s.settimeout(2); "
             "result=s.connect_ex(('192.168.1.10',5300)); assert result == errno.ECONNREFUSED, result"
@@ -962,7 +951,7 @@ in
 
         for change, cable in link_changes:
             with subtest(f"manual disconnect survives {change}"):
-                offline = harness.disconnect("network-lockdown disconnect")
+                offline = harness.disconnect("net lock")
                 harness.proxy_inactive()
                 harness.blocked(hold=True)
                 if cable:
@@ -979,13 +968,12 @@ in
                     client.succeed("nmcli connection up underlay")
                 harness.ready_underlay()
                 if not cable:
-                    client.succeed("network-policy reconcile-runtime")
+                    client.succeed("systemctl restart site-network-underlay")
                 harness.proxy_inactive()
                 harness.disconnected(checks)
-                checks.expect("Connection intent: disconnected" in client.succeed("network-policy status").splitlines(),
-                              "status", "connection intent")
+                checks.expect("intent=lock" in client.succeed("net status"), "status", "connection intent")
                 harness.blocked(hold=True)
-                harness.reconnect("network-lockdown connect", offline)
+                harness.reconnect("net protect", offline)
                 harness.healthy()
 
         with subtest("abrupt mullvad-daemon loss preserves lockdown"):
@@ -1034,9 +1022,9 @@ in
         persistent = {"rules": [{"domain": "persisted.policy.example", "outbound": "direct"}]}
         client.succeed(
             "printf '%s' " + shlex.quote(json.dumps(persistent)) + " > /var/lib/network-policy/route.d/05-local.json; "
-            "network-policy apply"
+            "net apply"
         )
-        client.succeed("journalctl --namespace=network --sync; journalctl --sync")
+        client.succeed("journalctl --sync")
 
         harness.audit_ingress()
         for preserve_fakeip in (True, False):
@@ -1054,19 +1042,19 @@ in
             client.wait_until_succeeds("test -e /sys/class/net/tailscale0", timeout=30)
             client.wait_for_unit("site-network-exclude-dns.service")
             harness.boot_underlay(checks)
-            assert harness.user("network-exclude dig +time=3 +tries=1 +short web.proxy.test A").strip() == "198.51.100.30"
+            assert harness.user("net direct dig +time=3 +tries=1 +short web.proxy.test A").strip() == "198.51.100.30"
             client.succeed(network_history)
-            harness.check_log(checks, dns_log + "after-rotation.direct.test", "192.0.2.30")
             client.succeed("journalctl -t backup-history-fixture -o cat --no-pager | grep -Fx backup-history-fixture")
             check_archive("test -s")
             harness.proxy_inactive()
             harness.blocked(hold=True)
             harness.ready_underlay()
             harness.activate_provider(provider_text)
+            harness.check_log(checks, "net trace after-rotation.direct.test", "192.0.2.30")
             local_ipv4_healthy()
             harness.set_ipv6("on")
             harness.healthy()
-            client.succeed("network-ipv6 status")
+            client.succeed("net ipv6 status")
             container_local()
             if preserve_fakeip:
                 harness.opaque_egress(persistent_fake4, {"192.168.1.10", "2001:db8:10::10"})
@@ -1076,7 +1064,7 @@ in
             else:
                 for kind in ("A", "AAAA"):
                     harness.opaque_egress(fake_address(client, "web.direct.test", kind), {"192.168.1.10", "2001:db8:10::10"})
-            harness.user("dig @127.0.0.1 -p 5300 +short persisted.policy.example A | grep -Fx 192.0.2.30")
+            client.succeed("dig @127.0.0.1 -p 5300 +short persisted.policy.example A | grep -Fx 192.0.2.30")
             assert harness.http("persisted.policy.example") in {"192.168.1.10", "2001:db8:10::10"}
 
         harness.audit_final_observations()

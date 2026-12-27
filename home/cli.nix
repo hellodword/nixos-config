@@ -83,7 +83,7 @@ in
         "sha3-256sum" = "openssl dgst -sha3-256";
         "sha3-384sum" = "openssl dgst -sha3-384";
         "sha3-512sum" = "openssl dgst -sha3-512";
-        "sing-box-log" = "sudo journalctl --namespace=network -fu sing-box.service";
+        "sing-box-log" = "sudo journalctl -fu sing-box.service";
         "sing-box-config" = "sudo jq . /run/sing-box/config.json";
         "code." = "code .";
         "ffmpeg" = "ffmpeg -hide_banner";

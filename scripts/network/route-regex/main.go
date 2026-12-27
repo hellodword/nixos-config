@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"regexp"
 	"regexp/syntax"
 	"unicode"
 )
@@ -78,6 +79,26 @@ func main() {
 	if err := json.NewDecoder(os.Stdin).Decode(&patterns); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
+	}
+	// Trace the same RE2 expressions as the active policy, including Go
+	// syntax and case folding that other regular expression engines lack.
+	if len(os.Args) == 3 && os.Args[1] == "--match" {
+		matched := []string{}
+		for _, pattern := range patterns {
+			expression, err := regexp.Compile(pattern)
+			if err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			if expression.MatchString(os.Args[2]) {
+				matched = append(matched, pattern)
+			}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(matched); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	result := make(map[string]string, len(patterns))
 	for _, pattern := range patterns {

@@ -14,12 +14,14 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import tomllib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from tests.fixtures import vm_network_fixture as fixture
+from tests.fixtures.network_fixture import dns_server, serve, socks_server
 from tests.support import ROOT, load_script
 from tests.upgrade import Checks, checks
 from tests.vm.network_common import NetworkHarness, audit_observations, continuous_records
@@ -34,6 +36,8 @@ run_excluded = load_script("network/run_excluded.py")
 ipv6_mod = load_script("network/ipv6.py")
 docker_network = load_script("network/docker_network.py")
 boot_veto = load_script("network/boot_veto.py")
+net = load_script("network/net_cli.py")
+public = runtime.public_status
 
 
 @contextmanager
@@ -399,7 +403,7 @@ class TrafficAudit(unittest.TestCase):
             harness = NetworkHarness(client=client, peer=peer, target=SimpleNamespace(shared_dir=root),
                                      upstream=None, runtime=None, ca_cert=None, continuous_probes=probes)
             harness.exit_continuous = True
-            harness.traffic_checkpoint("recovery", resume="network-lockdown connect")
+            harness.traffic_checkpoint("recovery", resume="net protect")
 
         with self.subTest("slow command and staggered readiness"):
             run(last_ready=4)
@@ -1867,11 +1871,11 @@ class IPv6Transition(unittest.TestCase):
         config.write_text(json.dumps(paths | {"root": str(self.root), "policy": str(policy), "tailscale": False}))
         self.enterContext(mock.patch.object(runtime.os, "geteuid", return_value=0))
         diagnostics = self.enterContext(redirect_stderr(io.StringIO()))
-        with mock.patch("sys.argv", ["network-policy", "ipv6", "invalid", "--config", str(config)]):
+        with mock.patch("sys.argv", ["network-policy-command", "ipv6", "invalid", "--config", str(config)]):
             with self.assertRaises(SystemExit) as usage:
                 runtime.main()
             self.assertEqual(usage.exception.code, 2)
-        with mock.patch("sys.argv", ["network-policy", "ipv6", "underlay", "--config", str(config)]):
+        with mock.patch("sys.argv", ["network-policy-command", "ipv6", "underlay", "--config", str(config)]):
             self.assertEqual(runtime.main(), 1)
         checks.expect("underlay mode requires Tailscale" in diagnostics.getvalue(), "diagnostic")
         self.assertEqual(ipv6_mod.mode(self.root), "off")
@@ -2015,6 +2019,388 @@ class ProxyActivation(unittest.TestCase):
             self.assertEqual(unit_states[dns_unit]["ActiveState"], "active")
             self.assertIn(("start", dns_unit), actions)
             self.assertLess(actions.index(("probe", dns_unit)), actions.index(("probe", runtime.PROXY)))
+
+
+class NetOperator(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.current = self.root / "generation-test"
+        self.current.mkdir()
+        runtime.publish(self.root, self.current)
+        self.pins = self.root / "selections.json"
+        self.config = self.root / "net-config.json"
+        self.runtime_config = self.root / "runtime.json"
+        self.snapshot = self.root / "public-status.json"
+        self.enterContext(mock.patch.object(net, "PUBLIC_STATUS", self.snapshot))
+        self.enterContext(mock.patch.object(os, "geteuid", return_value=0))
+        self.save("net-config.json", {"runtimeConfig": str(self.runtime_config), "runtimeCommand": "/store/command",
+                                     "excludeScript": "/store/exclude.py",
+                                     "excludePolicy": str(self.root / "exclude.json"), "dnsClient": "/store/client.conf",
+                                     "systemctl": "systemctl", "resolvectl": "resolvectl", "journalctl": "journalctl",
+                                     "tail": "tail", "regexTool": "route-regex"})
+        self.save("exclude.json", {"state": str(self.root), "upstreams": ["tls://default.test"]})
+        self.runtime = {"root": str(self.root), "selections": str(self.pins), "dnsdist": "dnsdist",
+                        "sing_box": "sing-box", "clash_port": None}
+        self.save("runtime.json", self.runtime)
+        self.save("intent.json", {"connected": True})
+        self.save("veto-state.json", {"mode": "protect"})
+        self.save("ipv6-state.json", {"mode": "underlay", "phase": "ready"})
+        self.save("underlay.json", {"interface": "eth1", "gateway": "192.168.1.1", "ipv4": "192.168.1.10",
+                                    "ignored": "private-link-data"})
+        self.enterContext(mock.patch.object(public.underlay, "STATE", self.root / "underlay.json"))
+        self.enterContext(mock.patch.object(public.ipv6, "guard_status", return_value="underlay"))
+        self.services = {"site_dns": "active", "sing_box": "active", "mullvad": "connected", "tailscale": "active"}
+        self.enterContext(mock.patch.object(public, "service_states", side_effect=lambda _ts: self.services.copy()))
+        self.groups = {"proxy": {"exits": ["edge", "west"]}, "ai": "proxy",
+                       "video": {"exits": ["west"]}}
+        self.save("current/summary.json", {"generation": "7f3a9c12e4b08d11"})
+        self.save("current/provider.json", {"groups": {"proxy": {"exits": ["edge"]}},
+                                            "outbounds": [{"server": "private.test", "password": "not-public"}]})
+        self.save("current/purposes-meta.json", public.purpose_metadata(self.groups, ["extra"], {"ai": "edge"}))
+        self.assertTrue(public.refresh(self.root))
+
+    def save(self, name, value):
+        runtime.policy_state.save(self.root / name, value)
+
+    def cli(self, *args, code=0):
+        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            try:
+                result = net.main(list(args), self.config, "/store/net")
+            except SystemExit as exit_:
+                result = exit_.code
+        self.assertEqual(result, code, (args, out.getvalue(), err.getvalue()))
+        if code == 0:
+            self.assertEqual(err.getvalue(), "")
+        return out.getvalue(), err.getvalue()
+
+    def clash_server(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        calls = []
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_GET(self):
+                calls.append((self.path, self.headers["Authorization"]))
+                proxies = {"proxy": {"now": "自动 · edge"}, "自动 · edge": {"now": "node"},
+                           "node": {"history": [{"delay": 99}, {"delay": 18}]},
+                           "video": {"now": "private.test"}, "private.test": {"history": [{"delay": 0}]}}
+                connections = [{"id": "1", "metadata": {"host": "Search.test", "destinationIP": "192.0.2.1",
+                                                        "destinationPort": "443"},
+                                "rule": "Domain", "rulePayload": "example", "chains": ["east", "auto"],
+                                "upload": 30, "download": 100}]
+                data = {"proxies": proxies} if self.path == "/proxies" else {"connections": connections}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(data).encode())
+
+        server = self.enterContext(serve(ThreadingHTTPServer(("127.0.0.1", 0), Handler)))
+        port = server.server_address[1]
+        self.save("runtime.json", self.runtime | {"clash_port": port})
+        (self.root / "clash-secret").write_text("synthetic-bearer-token\n")
+        return port, calls
+
+    def test_atomic_public_snapshot_uses_only_public_labels_and_leaf_latency(self):
+        port, calls = self.clash_server()
+        self.save("last-error.json", {"phase": "candidate validation", "summary": "private-log-body"})
+        old = self.snapshot.open()
+        with old:
+            self.assertTrue(public.refresh(self.root, clash_port=port))
+            self.assertNotEqual(os.fstat(old.fileno()).st_ino, self.snapshot.stat().st_ino)
+            self.assertIsNone(json.load(old)["issue"])
+        self.assertEqual(calls, [("/proxies", "Bearer synthetic-bearer-token")])
+        self.assertEqual(self.snapshot.stat().st_mode & 0o777, 0o644)
+        for name in ("intent.json", "veto-state.json", "ipv6-state.json", "last-error.json"):
+            self.assertEqual((self.root / name).stat().st_mode & 0o777, 0o600)
+        raw = self.snapshot.read_text()
+        for sensitive in ("private.test", "not-public", "private-link-data", "synthetic-bearer-token", "private-log-body"):
+            self.assertNotIn(sensitive, raw)
+        data = json.loads(raw)
+        self.assertRegex(data["updated_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        self.assertEqual(data["suggested_action"], "net check")
+        expected = {"active": "自动 · edge", "latency_ms": 18, "pinned": "edge",
+                    "target": "proxy", "exits": ["edge", "west"]}
+        for alias in ("ai", "proxy", "extra"):
+            self.assertEqual(data["purposes"][alias], expected)
+        self.assertIsNone(data["purposes"]["video"]["latency_ms"])
+        self.assertEqual(public.selection({"a": {"now": "b"}, "b": {"now": "a"}}, "a"), ("b", None))
+        self.assertTrue(boot_veto.downgrade_from_protect(self.root, runner=mock.Mock()))
+        self.assertEqual(json.loads(self.snapshot.read_text())["gate"], "lock")
+        boot_veto.apply(self.root, "closed", runner=mock.Mock())
+        self.assertEqual(json.loads(self.snapshot.read_text())["gate"], "closed")
+
+    def test_fast_unprivileged_status_json_waybar_and_color(self):
+        with (mock.patch.object(os, "geteuid", return_value=1000),
+              mock.patch.object(subprocess, "Popen", side_effect=AssertionError("status spawned a child")),
+              mock.patch.object(os, "execv", side_effect=AssertionError("status tried sudo"))):
+            for command in ((), ("status",), ("status", "--json")):
+                start = time.perf_counter()
+                text, _ = self.cli(*command)
+                self.assertLess(time.perf_counter() - start, 0.030)
+                if "--json" in command:
+                    self.assertEqual(text, self.snapshot.read_text())
+                else:
+                    self.assertNotIn("\033", text)
+                    for marker in ("Gate", "Underlay", "Services", "Purposes", "Issue", "Action", "eth1", "IPv6"):
+                        self.assertIn(marker, text)
+            data = json.loads(self.snapshot.read_text())
+            data["purposes"]["proxy"]["latency_ms"] = 18
+            for gate, intent, issue, text, style in (
+                ("protect", "protect", None, " Protect · 18ms", "protected"),
+                ("lock", "lock", None, " Lock", "locked"),
+                ("closed", "protect", None, " Closed", "critical"),
+                ("lock", "protect", None, " Lock !", "degraded"),
+                ("protect", "protect", "<test & value>", " Protect !", "degraded"),
+            ):
+                data.update(gate=gate, intent=intent, issue=issue)
+                self.save("public-status.json", data)
+                output, _ = self.cli("status", "--waybar")
+                self.assertEqual(len(output.splitlines()), 1)
+                result = json.loads(output)
+                self.assertEqual((result["class"], result["text"]), (style, text))
+                if issue:
+                    self.assertIn("&lt;test &amp; value&gt;", result["tooltip"])
+            with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(io.StringIO()) as stream:
+                stream.isatty = lambda: True
+                self.assertEqual(net.status([]), 0)
+                self.assertEqual(stream.getvalue().count("\033["), 2)
+                os.environ["NO_COLOR"] = ""
+                stream.seek(0)
+                stream.truncate()
+                net.status([])
+                self.assertNotIn("\033", stream.getvalue())
+        self.snapshot.unlink()
+        self.assertIn("net status", self.cli("status", code=1)[1])
+
+    def test_usage_and_privilege_paths(self):
+        for argv in (["unknown"], ["status", "--json", "--waybar"], ["watch", "--interval", "nan"],
+                     ["watch", "--interval", "0"], ["trace", "a:70000"], ["trace", "bad host"],
+                     ["ipv6", "maybe"], ["logs", "-n", "-1"], ["exit", "set", "ai"], ["lock", "now"]):
+            self.assertIn("usage:", self.cli(*argv, code=2)[1])
+        with (mock.patch.object(os, "geteuid", return_value=1000), mock.patch("sys.stdin.isatty", return_value=False) as tty,
+              mock.patch.object(subprocess, "run") as probe, mock.patch.object(os, "execv", side_effect=SystemExit(0)) as run):
+            probe.return_value.returncode = 1
+            self.assertEqual(self.cli("lock", code=1), ("", "net lock: root privileges required "
+                                                          "(run in an interactive terminal or via sudo)\n"))
+            run.assert_not_called()
+            probe.return_value.returncode = 0
+            self.cli("check")
+            run.assert_called_once_with(net.SUDO, ["sudo", "-n", "--", "/store/net", "check"])
+            tty.return_value = True
+            self.cli("ipv6", "off")
+            run.assert_called_with(net.SUDO, ["sudo", "--", "/store/net", "ipv6", "off"])
+            self.cli("direct", "--dns", "tls://1.1.1.1", "--", "echo", "ok")
+            self.assertEqual(run.call_args.args[1][-5:], ["--dns", "tls://1.1.1.1", "--", "echo", "ok"])
+            self.assertTrue(run.call_args.args[1][2].endswith("/exclude.py"))
+
+    def test_lock_protect_and_runtime_return_codes(self):
+        with mock.patch.object(subprocess, "run") as command:
+            self.assertIn("Protect", self.cli("protect")[0])
+            command.assert_called_with(["/store/command", "lockdown", "connect"], check=True)
+            self.assertIn("expected lock", self.cli("lock", code=1)[1])
+            self.save("veto-state.json", {"mode": "lock"})
+            self.save("intent.json", {"connected": False})
+            self.services.update(sing_box="inactive", mullvad="disconnected")
+            public.refresh(self.root)
+            self.assertIn("Lock", self.cli("lock")[0])
+            command.assert_called_with(["/store/command", "lockdown", "disconnect"], check=True)
+            self.assertIn("expected inactive", self.cli("status")[0])
+            for args in (["check"], ["apply"], ["ipv6"], ["ipv6", "on"], ["ipv6", "off"], ["ipv6", "underlay"]):
+                for code in (0, 1):
+                    command.return_value.returncode = code
+                    self.cli(*args, code=code)
+                    expected = ["ipv6", "status"] if args == ["ipv6"] else args
+                    command.assert_called_with(["/store/command", *expected])
+
+    def test_watch_bearer_filter_and_rates(self):
+        _, calls = self.clash_server()
+        with mock.patch.object(os, "geteuid", return_value=1000), mock.patch.object(subprocess, "run") as sudo:
+            for term in ("seaRCH", "192.0.2.1:443", "domain", "EAST"):
+                table, _ = self.cli("watch", term, "--once")
+                for word in ("Search.test", "192.0.2.1:443", "Domain", "east", "↑", "↓"):
+                    self.assertIn(word, table)
+            self.assertNotIn("Search.test", self.cli("watch", "absent")[0])
+            sudo.assert_not_called()
+        self.assertEqual(calls, [("/connections", "Bearer synthetic-bearer-token")] * 5)
+        connection = {"metadata": {}, "id": "abc", "upload": 250, "download": 350}
+        table, _ = net.connection_table([connection], "", {"abc": (50, 100)}, 2)
+        self.assertRegex(table, r"100\s+125$")
+
+    def test_exit_authorization_aliases_and_atomic_rollback(self):
+        observed = []
+        def apply(command, **kwargs):
+            if command[-1] == "apply":
+                observed.append(json.loads(self.pins.read_bytes()))
+                self.assertEqual(self.pins.stat().st_mode & 0o777, 0o600)
+        with mock.patch.object(subprocess, "run", side_effect=apply):
+            self.cli("exit", "set", "unknown", "edge", code=2)
+            self.cli("exit", "set", "video", "edge", code=2)
+            self.assertFalse(self.pins.exists())
+            self.cli("exit", "set", "proxy", "edge")
+            with self.pins.open() as original:
+                self.cli("exit", "set", "ai", "west")
+                self.assertEqual(json.load(original), {"proxy": "edge"})
+            self.assertIn("pinned=west", self.cli("exit")[0])
+            self.assertIn("exits=edge, west", self.cli("exit", "status")[0])
+            self.cli("exit", "set", "video", "west")
+            self.cli("exit", "reset", "ai")
+            self.cli("exit", "reset", "all")
+        self.assertEqual(observed, [{"proxy": "edge"}, {"proxy": "west"}, {"proxy": "west", "video": "west"},
+                                    {"video": "west"}, {}])
+        for old in (b'{ "proxy" : "edge" }\n', None):
+            if old:
+                self.pins.write_bytes(old)
+            else:
+                self.pins.unlink()
+            with mock.patch.object(subprocess, "run", side_effect=[subprocess.CalledProcessError(1, "apply"), None]) as run:
+                self.cli("exit", "set", "ai", "west", code=1)
+                run.assert_called_with(["/store/command", "refresh-status"], check=False)
+            self.assertEqual(self.pins.read_bytes() if self.pins.exists() else None, old)
+
+    def test_trace_matches_active_policy_and_uses_both_dns_views_and_socks5h(self):
+        import net_trace
+        from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server
+        client, queries = self.enterContext(dns_server("198.18.0.10", "2001:2::10"))
+        front, real = self.enterContext(dns_server("192.0.2.11", "2001:db8::11"))
+        key, cert = certificate(self.root)
+        tls = self.enterContext(encrypted_server(Resolver("cn", 0), "tls", key, cert))
+        mixed, calls = self.enterContext(socks_server(tls, 8080))
+        policy = {"routeFragments": {
+            "00.json": {"final": "proxy"},
+            "10.json": {"rules": [{"domain_suffix": "test", "outbound": "direct"},
+                                 {"domain": "bad.invalid", "action": "reject"}]}},
+            "connectionFragments": {"05.json": {"rules": [
+                {"domain": "hello.test", "network": "tcp", "port": 8080, "outbound": "video"},
+                {"ip_cidr": ["192.0.2.0/24"], "outbound": "direct"}]}}}
+        model = compiler.compile_policy(policy)
+        network = {"route": model["connection_route"], "inbounds": [{"tag": "mixed", "listen_port": mixed}],
+                   "dns": {"servers": [{"tag": "dns-client", "server_port": client},
+                                       {"tag": "dns-policy", "server_port": front}]}}
+        self.save("current/summary.json", model["summary"])
+        self.save("current/network.json", network)
+        self.save("current/dns-groups.json", {"cn": "cn", "global": "global"})
+        self.save("current/fakeip-exclude.json", {"domain": ["resolver.test"]})
+        self.save("current/ipv6-mode.json", {"ipv4_only": False})
+        text, _ = self.cli("trace", "--connect", "http://HELLO.test:8080/path")
+        for part in ("10.json/rules/0", "pool=cn", "FakeIP=allocated", "05.json/rules/0 → video",
+                     "198.18.0.10 TTL=", "192.0.2.11 TTL=", "2001:2::10", "2001:db8::11", "ms", "SOCKS5h"):
+            self.assertIn(part, text)
+        self.assertEqual(calls, [("hello.test", 8080)])
+        self.assertEqual(queries, [("hello.test", 1), ("hello.test", 28)])
+        self.assertEqual(real, queries)
+        self.save("current/ipv6-mode.json", {"ipv4_only": True})
+        context = net_trace.ssl.create_default_context(cafile=cert)
+        with mock.patch.object(net_trace.ssl, "create_default_context", return_value=context):
+            text, _ = self.cli("trace", "--connect", f"tls://resolver.test:{tls}")
+        self.assertIn("FakeIP=excluded", text)
+        self.assertIn("TLSv1.", text)
+        self.assertNotIn("AAAA", text)
+        self.assertIn("FakeIP=local", self.cli("trace", "bad.invalid")[0])
+        self.assertIn("00.json/final → proxy", self.cli("trace", "other.example")[0])
+        count = len(queries)
+        self.assertIn("05.json/rules/1 → direct", self.cli("trace", "192.0.2.10")[0])
+        self.assertEqual(len(queries), count)
+        self.assertIn("CONNECT failed", self.cli("trace", "--connect", "192.0.2.10:81", code=1)[1])
+        self.assertEqual(net_trace.parse_target("[2001:db8::11]:80"), ("", "2001:db8::11", 80))
+        self.assertEqual(net_trace.parse_target("https://example.org"), ("https", "example.org", 443))
+
+    def test_dns_status_and_flush(self):
+        self.save("dns.json", ["tls://override.test"])
+        result = "SRV|cn|one|1|https|192.0.2.1:443|UP|100|0\nSRV|cn|two|2|tls|192.0.2.2:853|DOWN|7|2\n"
+        result += "POOL|cn|4|3|1|2\nPOOL|global|0|0|0|0\n"
+        with mock.patch.object(subprocess, "run") as run:
+            run.return_value.stdout = result
+            text, _ = self.cli("dns")
+            self.assertEqual(run.call_args.args[0], ["dnsdist", "-C", "/store/client.conf", "-c", "-e", "dumpDnsStatus()"])
+            for part in ("order=1 DoH 192.0.2.1:443", "DOWN", "UP", "order=2 DoT", "queries=7 drops=2",
+                         "entries=4", "75.0%", "failovers=2", "tls://override.test"):
+                self.assertIn(part, text)
+            self.assertNotIn("default.test", text)
+            run.return_value.stdout = "4\n"
+            run.return_value.returncode = 0
+            self.assertIn("expunged 4 entries", self.cli("dns", "flush")[0])
+            self.assertEqual(run.call_args_list[-3].args[0][-1], "flushAllCaches()")
+            run.assert_called_with(["resolvectl", "flush-caches"], check=True)
+            run.return_value.returncode = 3
+            self.cli("dns", "flush")
+            self.assertEqual(run.call_args.args[0][-1], "systemd-resolved.service")
+
+    def test_log_unit_selection_tail_and_follow(self):
+        with (mock.patch.object(net, "DAEMON_LOG", str(self.root / "daemon.log")),
+              mock.patch.object(subprocess, "run") as run, mock.patch.object(subprocess, "Popen") as popen):
+            (self.root / "daemon.log").touch()
+            self.cli("logs", "dns", "-n", "20")
+            self.assertEqual(run.call_args.args[0], ["journalctl", "--no-pager", "-n", "20", "-u", "site-dns.service",
+                                                      "-u", "site-network-exclude-dns.service"])
+            self.cli("logs", "proxy", "--follow")
+            self.assertEqual(run.call_args.args[0][-3:], ["-u", "sing-box.service", "-f"])
+            self.cli("logs", "tunnel", "-f")
+            self.assertIn("site-network-routing.service", run.call_args.args[0])
+            self.assertIn("site-network-underlay.service", run.call_args.args[0])
+            self.assertIn("site-container-network.service", run.call_args.args[0])
+            self.assertIn(net.DAEMON_LOG, popen.call_args.args[0])
+            popen.return_value.terminate.assert_called_once()
+            self.cli("logs", "--lines", "5")
+            units = run.call_args_list[-2].args[0]
+            for unit in ("site-dns", "sing-box", "mullvad-daemon", "site-network-policy", "site-network-connect",
+                         "site-network-veto-reconcile", "site-network-exclude-dns"):
+                self.assertIn(unit + ".service", units)
+            run.assert_called_with(["tail", "-n", "5", net.DAEMON_LOG], check=True)
+
+    def test_check_and_apply_print_rule_and_final_changes(self):
+        previous, candidate = self.current, self.root / "generation-next"
+        candidate.mkdir()
+        for path, name in ((previous, "direct"), (candidate, "proxy")):
+            model = compiler.compile_policy({"routeFragments": {"10.json": {
+                "final": name, "rules": [{"domain": "one.test", "outbound": name}]}}})
+            runtime.policy_state.save(path / "summary.json", model["summary"])
+        for action, label in (("check", "Validated"), ("apply", "Applied")):
+            args = SimpleNamespace(root=self.root, action=action, sing_box=True)
+            if action == "apply":
+                runtime.publish(self.root, candidate)
+            with redirect_stdout(io.StringIO()) as output:
+                runtime.show_policy(args, candidate, previous if action == "apply" else None)
+            text = output.getvalue()
+            for marker in (label, "10.json (declarative)", "- 10.json/rules/0 -> direct", "+ 10.json/rules/0 -> proxy",
+                           "- 10.json/final -> direct", "+ 10.json/final -> proxy"):
+                self.assertIn(marker, text)
+
+    def test_failed_prepare_keeps_private_log_and_reports_sanitized_location(self):
+        args = SimpleNamespace(root=self.root, group="network", ipv4_only=False,
+                               config=self.config, prepare_command="prepare", action="check")
+        message = b"ValueError: 05-bad.json/rules/2: unknown rule_set tag password=private-fixture\n"
+        failure = subprocess.CalledProcessError(1, "prepare", b"private stdout\n", message)
+        with (mock.patch.object(runtime.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=42)),
+              mock.patch.object(runtime.os, "chown"), mock.patch.object(runtime, "stage_inputs"),
+              mock.patch.object(runtime, "command", side_effect=failure), redirect_stderr(io.StringIO()) as diagnostics):
+            with self.assertRaisesRegex(ValueError, "Candidate validation failed"):
+                runtime.validate_candidate(args, self.root / "candidate")
+        log = self.root / "last-prepare.log"
+        self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(log.read_bytes(), failure.stdout + message)
+        self.assertIn("05-bad.json/rules/2: unknown rule_set tag", diagnostics.getvalue())
+        self.assertNotIn("private", diagnostics.getvalue())
+
+    def test_bash_completion_uses_public_exits_and_delegates_command(self):
+        script = (ROOT / "scripts/network/net-completion.bash").read_text()
+        script = script.replace("/run/site-network-policy/public-status.json", str(self.snapshot))
+        script += """
+_command_offset() { COMPREPLY=("delegated-$1"); }
+COMP_WORDS=(net "$@")
+COMP_CWORD=$#
+_net_complete
+printf '%s\\n' "${COMPREPLY[@]}"
+"""
+        def complete(*words):
+            return subprocess.check_output(["bash", "-c", script, "bash", *words], text=True).splitlines()
+        self.assertEqual(complete("tra"), ["trace"])
+        self.assertEqual(complete("status", "--w"), ["--waybar"])
+        self.assertEqual(complete("exit", "set", "v"), ["video"])
+        self.assertEqual(complete("exit", "set", "ai", ""), ["edge", "west"])
+        self.assertIn("all", complete("exit", "reset", ""))
+        self.assertEqual(complete("direct", "--dns", "tls://1.1.1.1", "--", "ec"), ["delegated-5"])
+        self.assertEqual(complete("logs", "--l"), ["--lines"])
+        self.assertEqual(complete("ipv6", "und"), ["underlay"])
 
 
 if __name__ == "__main__":

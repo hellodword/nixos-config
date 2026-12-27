@@ -39,17 +39,23 @@ def read(path, default=None):
         return json.load(handle)
 
 
-def save(path, value):
+def save(path, value, *, public=False):
+    save_bytes(path, json.dumps(value).encode(), public=public)
+
+
+def save_bytes(path, data, *, public=False):
     if not path.parent.exists():
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     if path.is_symlink():
         raise ValueError(f"policy state destination is a symlink: {path}")
     fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}-")
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(value, handle)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
             handle.flush()
-            os.fchmod(handle.fileno(), 0o600)
+            if public and os.getuid() == 0:
+                os.fchown(handle.fileno(), 0, 0)
+            os.fchmod(handle.fileno(), 0o644 if public else 0o600)
             os.fsync(handle.fileno())
         os.replace(temporary, path)
         parent = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

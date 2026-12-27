@@ -275,7 +275,7 @@ let
         echo "$message" >&2
         exit 1
       fi
-      /run/current-system/sw/bin/network-exclude "''${dns[@]}" -- ${command} "$@" || {
+      /run/current-system/sw/bin/net direct "''${dns[@]}" -- ${command} "$@" || {
         status=$?
         if [[ ! -t 2 ]]; then
           ${pkgs.libnotify}/bin/notify-send -u critical "${name}" "Failed to launch excluded browser (exit $status)." || true
