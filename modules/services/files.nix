@@ -11,6 +11,8 @@ let
   hardening = import ../../lib/service-hardening.nix;
   home = config.users.users.${cfg.user}.home;
   state = "/var/lib/site-files";
+  httpsPort = 8443;
+  temporaryPort = 8444;
   sambaSettings = {
     global = {
       "server role" = "standalone server";
@@ -91,7 +93,7 @@ let
       tcp-request inspect-delay 5s
       tcp-request content accept if { req.ssl_hello_type 1 }
       tcp-request content accept if HTTP
-      use_backend temporary_tls if { req.ssl_hello_type 1 } { dst_port ${toString cfg.temporaryPort} }
+      use_backend temporary_tls if { req.ssl_hello_type 1 } { dst_port ${toString temporaryPort} }
       use_backend files_tls if { req.ssl_hello_type 1 }
       default_backend plaintext
 
@@ -119,7 +121,7 @@ let
       log-format "%{+json,+utf8}o %(time)trg %(port)fp %(client)ci %(method)HM %(host)[var(txn.host)] %(url)[var(txn.url)] %(path)[var(txn.path)] %(request_headers)[var(txn.request_headers)] %(request_body)[var(txn.request_body)] %(status)ST %(response_headers)[var(txn.response_headers)] %(request_bytes)U %(response_bytes)B %(duration_ms)Ta %(upstream_status)[var(txn.upstream_status)] %(upstream_ms)Tr %(termination)ts"
       bind /run/site-files-web/files-tls.sock mode 660 accept-proxy ssl crt @files/server verify required ca-file /run/credentials/site-files-web.service/client-ca
       bind /run/site-files-web/temporary-tls.sock mode 660 accept-proxy ssl crt @files/server verify none
-      acl temporary dst_port ${toString cfg.temporaryPort}
+      acl temporary dst_port ${toString temporaryPort}
       acl device_present ssl_c_used
       acl device_verified ssl_c_verify 0
       acl device_allowed ssl_c_der,sha2(256),hex -m str -f /run/credentials/site-files-web.service/devices
@@ -241,14 +243,6 @@ in
       type = lib.types.str;
       description = "Private runtime file containing newline-delimited certificate SAN entries.";
     };
-    httpsPort = lib.mkOption {
-      type = lib.types.port;
-      default = 8443;
-    };
-    temporaryPort = lib.mkOption {
-      type = lib.types.port;
-      default = 8444;
-    };
     temporary = {
       blockedNames = lib.mkOption {
         type = lib.types.listOf (lib.types.strMatching "[^/\n\r]+");
@@ -334,7 +328,7 @@ in
     };
     programs.chromium.extraOpts.AutoSelectCertificateForUrls = [
       (builtins.toJSON {
-        pattern = "https://*:${toString cfg.httpsPort}";
+        pattern = "https://*:${toString httpsPort}";
         filter.ISSUER.CN = "File service device CA";
       })
     ];
@@ -344,7 +338,7 @@ in
       (tools.httpserver {
         inherit (cfg) user;
         inherit home;
-        port = cfg.temporaryPort;
+        port = temporaryPort;
         inherit (config.site.storage) persistRoot;
         inherit (cfg.temporary) blockedNames blockedPaths;
       })
@@ -610,8 +604,8 @@ in
           };
         })
         {
-          site-files-https = cfg.httpsPort;
-          site-files-temporary = cfg.temporaryPort;
+          site-files-https = httpsPort;
+          site-files-temporary = temporaryPort;
           site-files-smb-proxy = 445;
         };
   };

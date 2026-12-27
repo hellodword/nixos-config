@@ -149,7 +149,7 @@ nix-env -p /nix/var/nix/profiles/system --switch-generation "$generation" &&
 systemctl reboot
 ```
 
-各节点内置每日 `site-vps-gc.timer`（系统激活及换证成功后亦自动触发）：`site-vps-gc.service` 清理 `/var/lib/site-vps/releases/*`，非特权 `site-vps-certificate-gc.service`（以 `site-vps-certificate` 用户、空权限集运行）清理 `/var/lib/site-vps-certificate/*` 下未引用的 `<certificateId>` 目录及活跃目录中已淘汰的旧 `<sha256>` 私钥包；两者均扫描当前运行系统与 `/nix/var/nix/profiles/system-*-link` 引用的路径（遇到代次或单元读取异常时中止删除），保留所有可回退代次所需的凭据。
+各节点内置每日 `site-vps-gc.timer`（系统激活及换证重载成功后亦自动触发）：`site-vps-gc.service` 清理 `/var/lib/site-vps/releases/*`，非特权 `site-vps-certificate-gc.service`（排在 `site-vps-certificate-reload.service` 之后，以 `site-vps-certificate` 用户、空权限集运行）清理 `/var/lib/site-vps-certificate/*` 下未引用的 `<certificateId>` 目录及活跃目录中除 `current`、`previous`、`pending` 三代以外已淘汰的旧 `<sha256>` 私钥包；两者均扫描当前运行系统与 `/nix/var/nix/profiles/system-*-link` 引用的路径（遇到代次或单元读取异常时中止删除），保留所有可回退代次所需的凭据。
 
 ## 初次部署与救援写盘
 
@@ -287,4 +287,4 @@ ssh "$ssh_host" 'systemctl reboot'
 ## 服务端 DNS 与泛域名证书更新
 
 - **DNS**：VPS 宿主系统服务使用 `systemd-resolved` 严格 DoT（`resolvectl status` 查看）；代理目标的域名解析由承载 VPS 的 `sing-box` 经对应逻辑出口并发查询 [vps-dns.json](../data/network/vps-dns.json)（或 `exits.*.dns`）。
-- **证书更新**：证书 Worker 在 Cloudflare Edge 从 Porkbun 拉取泛域名证书，各节点 `site-vps-certificate` 持各自的 Bearer token（常量时间比对）拉取并校验链、SAN、私钥匹配与有效期（首次无完整已装证书包时允许安装未过期的短期有效证书，后续续期要求剩余不少于 7 天；若当前软链目标下的 `tls.crt` 或 `tls.key` 缺失亦自动重建修复），在原子切换 `current` 软链前先落盘 `changed` 标记，随后通过 `onSuccess` 触发 `site-vps-certificate-reload.service` 对 `site-vps-proxy` 与 `nginx` 执行 `reset-failed` 并重启或拉起已停止/失败的服务，全部就绪后再清除 `changed` 标记；Porkbun API 密钥仅保存在证书 Worker 的 secret binding 中。
+- **证书更新**：证书 Worker 在 Cloudflare Edge 从 Porkbun 拉取泛域名证书，各节点 `site-vps-certificate` 持各自的 Bearer token（常量时间比对）拉取并校验链、SAN、私钥匹配与有效期（首次无完整已装证书包时允许安装未过期的短期有效证书，后续续期要求剩余不少于 7 天；若当前软链目标下的 `tls.crt` 或 `tls.key` 缺失亦自动原地重建且不覆盖 `previous`），切换期间依次维护 `pending`、`previous` 与 `current` 软链并先落盘 `changed` 标记，随后通过 `onSuccess` 触发 `site-vps-certificate-reload.service` 对 `site-vps-proxy` 与 `nginx` 执行 `reset-failed` 并重启或拉起已停止/失败的服务，全部就绪后清除 `changed` 与 `pending` 标记并串行触发 `site-vps-certificate-gc.service`；Porkbun API 密钥仅保存在证书 Worker 的 secret binding 中。

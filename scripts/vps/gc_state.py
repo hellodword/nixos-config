@@ -77,18 +77,19 @@ def prune_directory(base, keep, *, grace_seconds=900, now=None):
 def prune_certificate_bundles(cert_dir, *, grace_seconds=900, now=None):
     if not cert_dir.is_dir() or cert_dir.is_symlink():
         return []
-    current = cert_dir / "current"
-    if not current.is_symlink():
-        return []
-    target = current.readlink()
-    if len(target.parts) != 1 or target.name in {".", ".."}:
-        return []
-    return prune_directory(
-        cert_dir,
-        {target.name, "current", ".current-next", "changed"},
-        grace_seconds=grace_seconds,
-        now=now,
-    )
+    keep = {"changed"}
+    for name in ("current", "previous", "pending"):
+        keep.update((name, f".{name}-next"))
+        link = cert_dir / name
+        if not link.is_symlink():
+            if name == "current":
+                return []
+            continue
+        target = link.readlink()
+        if target.is_absolute() or len(target.parts) != 1 or target.name in {".", ".."}:
+            return []
+        keep.add(target.name)
+    return prune_directory(cert_dir, keep, grace_seconds=grace_seconds, now=now)
 
 
 def main():

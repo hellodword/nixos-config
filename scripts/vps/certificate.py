@@ -33,6 +33,13 @@ def intact_bundle(directory):
     return directory.is_dir() and regular_file(directory / "tls.crt") and regular_file(directory / "tls.key")
 
 
+def replace_symlink(link, target):
+    next_link = link.with_name(f".{link.name}-next")
+    next_link.unlink(missing_ok=True)
+    next_link.symlink_to(target)
+    os.replace(next_link, link)
+
+
 def mark_changed(state):
     fd = os.open(state / "changed", os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
@@ -78,8 +85,11 @@ def refresh(request_file, state, ca_file):
         identity = hashlib.sha256(cert.read_bytes() + key.read_bytes()).hexdigest()
         destination = state / identity
         destination_intact = not destination.is_symlink() and intact_bundle(destination)
-        if current.is_symlink() and current.readlink() == Path(identity) and destination_intact:
+        old_target = current.readlink() if current.is_symlink() else None
+        if old_target == Path(identity) and destination_intact:
             return False
+        pending = state / "pending"
+        replace_symlink(pending, identity)
         if not destination_intact:
             staged = Path(tempfile.mkdtemp(prefix=".stage-", dir=state))
             try:
@@ -97,10 +107,15 @@ def refresh(request_file, state, ca_file):
                 raise
         else:
             mark_changed(state)
-        pending = state / ".current-next"
+        if (
+            old_target is not None
+            and not old_target.is_absolute()
+            and len(old_target.parts) == 1
+            and old_target.name not in {".", "..", identity}
+        ):
+            replace_symlink(state / "previous", old_target)
+        replace_symlink(current, identity)
         pending.unlink(missing_ok=True)
-        pending.symlink_to(identity)
-        os.replace(pending, current)
         return True
 
 

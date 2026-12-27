@@ -129,21 +129,36 @@ class InventoryProtocol(unittest.TestCase):
             gc_state.prune_directory(certs_dir, found_cert, grace_seconds=900, now=2000)
             self.assertEqual({p.name for p in releases_dir.iterdir()}, {"rel-v1", "rel-v2", "rel-fresh"})
             self.assertEqual({p.name for p in certs_dir.iterdir()}, {"cert-a", "cert-b"})
-            bundle_active = certs_dir / "cert-a/active-hash"
-            bundle_stale = certs_dir / "cert-a/stale-hash"
-            bundle_fresh = certs_dir / "cert-a/.candidate-live"
-            for bundle in (bundle_active, bundle_stale, bundle_fresh):
-                bundle.mkdir()
-            os.utime(bundle_stale, (100, 100))
-            os.utime(bundle_fresh, (1950, 1950))
-            (certs_dir / "cert-a/changed").touch()
-            os.utime(certs_dir / "cert-a/changed", (100, 100))
-            (certs_dir / "cert-a/current").symlink_to("active-hash")
-            gc_state.prune_certificate_bundles(certs_dir / "cert-a", grace_seconds=900, now=2000)
+            cert_dir = certs_dir / "cert-a"
+            generations = {"current": "active-hash", "previous": "previous-hash", "pending": "pending-hash"}
+            for name, target in generations.items():
+                (cert_dir / target).mkdir()
+                (cert_dir / name).symlink_to(target)
+                (cert_dir / f".{name}-next").symlink_to(target)
+            (cert_dir / "stale-hash").mkdir()
+            (cert_dir / "changed").touch()
+            for entry in cert_dir.iterdir():
+                os.utime(entry, (100, 100), follow_symlinks=False)
+            (cert_dir / ".candidate-live").mkdir()
+            os.utime(cert_dir / ".candidate-live", (1950, 1950))
+            removed = gc_state.prune_certificate_bundles(cert_dir, grace_seconds=900, now=2000)
+            self.assertEqual(removed, ["stale-hash"])
             self.assertEqual(
-                {p.name for p in (certs_dir / "cert-a").iterdir()},
-                {"active-hash", ".candidate-live", "changed", "current"},
+                {p.name for p in cert_dir.iterdir()},
+                {
+                    "active-hash", "previous-hash", "pending-hash", ".candidate-live", "changed",
+                    "current", "previous", "pending", ".current-next", ".previous-next", ".pending-next",
+                },
             )
+            for name, invalid in (("previous", ".."), ("pending", "nested/bundle")):
+                with self.subTest(link=name):
+                    link = cert_dir / name
+                    link.unlink()
+                    link.symlink_to(invalid)
+                    self.assertEqual(gc_state.prune_certificate_bundles(cert_dir, grace_seconds=0), [])
+                    self.assertTrue((cert_dir / ".candidate-live").is_dir())
+                    link.unlink()
+                    link.symlink_to(generations[name])
             with patch.object(Path, "read_text", side_effect=PermissionError("denied")):
                 with self.assertRaises(PermissionError):
                     gc_state.referenced_ids(gc_state.system_roots(profiles, runtime))
@@ -269,6 +284,8 @@ class InventoryProtocol(unittest.TestCase):
             interrupt_after_current = True
 
             def observed_replace(src, dst):
+                if Path(dst) in (state / long_id, state / short_id):
+                    self.assertEqual((state / "pending").readlink(), Path(dst).relative_to(state))
                 if Path(dst) == state / "current":
                     changed_file = state / "changed"
                     marker_before_current.append(
@@ -283,11 +300,13 @@ class InventoryProtocol(unittest.TestCase):
                     cert_script.refresh(request_file, state, ca_cert)
             self.assertEqual(marker_before_current, [True])
             self.assertEqual((state / "current").readlink(), Path(long_id))
+            self.assertEqual((state / "pending").readlink(), Path(long_id))
             self.assertTrue((state / "changed").is_file())
             self.assertFalse(cert_script.refresh(request_file, state, ca_cert))
             self.assertTrue((state / "changed").is_file())
 
             (state / "changed").unlink()
+            (state / "pending").unlink()
             self.assertFalse(cert_script.refresh(request_file, state, ca_cert))
             self.assertFalse((state / "changed").exists())
 
@@ -301,6 +320,8 @@ class InventoryProtocol(unittest.TestCase):
             (state / long_id / "tls.key").unlink()
             self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
             self.assertEqual((state / "current").readlink(), Path(short_id))
+            self.assertEqual((state / "previous").readlink(), Path(long_id))
+            self.assertFalse((state / "pending").is_symlink())
             self.assertTrue((state / "changed").is_file())
 
             # Missing or non-regular files under the active target rebuild in place.
@@ -312,6 +333,8 @@ class InventoryProtocol(unittest.TestCase):
                 self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
             self.assertEqual(marker_before_current, [True])
             self.assertEqual((state / short_id / "tls.key").read_text(), short_key)
+            self.assertEqual((state / "previous").readlink(), Path(long_id))
+            self.assertFalse((state / "pending").is_symlink())
             self.assertTrue((state / "changed").is_file())
 
             (state / "changed").unlink()
@@ -322,6 +345,7 @@ class InventoryProtocol(unittest.TestCase):
             self.assertTrue(cert_script.refresh(request_file, state, ca_cert))
             self.assertFalse((state / short_id / "tls.crt").is_symlink())
             self.assertEqual((state / short_id / "tls.crt").read_text(), short_cert)
+            self.assertEqual((state / "previous").readlink(), Path(long_id))
             self.assertTrue((state / "changed").is_file())
 
     def test_mobile_direct_dns_races_and_routing(self):

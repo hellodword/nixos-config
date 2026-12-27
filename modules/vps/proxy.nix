@@ -30,7 +30,7 @@ let
         fi
       fi
     done
-    rm -f ${certState}/changed
+    rm -f ${certState}/changed ${certState}/pending
   '';
 in
 {
@@ -110,10 +110,7 @@ in
     description = "Fetch the VPS TLS certificate";
     wants = [ "network-online.target" ];
     after = [ "network-online.target" ];
-    onSuccess = [
-      "site-vps-certificate-reload.service"
-      "site-vps-certificate-gc.service"
-    ];
+    onSuccess = [ "site-vps-certificate-reload.service" ];
     path = [ pkgs.openssl ];
     environment.SSL_CERT_FILE = config.security.pki.caBundle;
     serviceConfig = hardened // {
@@ -134,6 +131,7 @@ in
   systemd.services.site-vps-certificate-reload = {
     description = "Reload VPS services after TLS certificate update";
     after = [ "site-vps-certificate.service" ];
+    onSuccess = [ "site-vps-certificate-gc.service" ];
     serviceConfig = {
       Type = "oneshot";
       ExecStart = reload;
@@ -220,7 +218,9 @@ in
     after = [
       "site-vps-proxy.service"
       "site-vps-certificate.service"
-    ];
+      "site-vps-certificate-reload.service"
+    ]
+    ++ lib.optional (web != { }) "nginx.service";
     serviceConfig = hardened // {
       Type = "oneshot";
       DynamicUser = false;
