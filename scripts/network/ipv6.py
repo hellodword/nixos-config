@@ -8,6 +8,7 @@ import time
 
 import policy_state
 import underlay
+import boot_veto
 from mullvad_contract import CT_MARK_HEX
 
 ROOT = Path("/run/site-network-policy")
@@ -359,6 +360,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
         status = tailscale_status()
         tail_running = (status is not None and status.get("BackendState") == "Running") or tailscale_routed(False)
     guard("off", allow_loopback=target != "off")
+    boot_veto.sync_if_managed(root, "closed", tailscale=tailscale)
     policy_state.save(root / "ipv6-state.json", current)
     step = "stopping network services"
     try:
@@ -383,6 +385,10 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
             if tail_running:
                 step = "waiting for Tailscale"
                 wait_tailscale(target != "on")
+            step = "verifying protected DNS readiness"
+            boot_veto.reconcile_if_managed(root, tailscale=tailscale, underlay_path=underlay.STATE, require_protect=True)
+        else:
+            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
         current["phase"] = "ready"
         policy_state.save(root / "ipv6-state.json", current)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -390,6 +396,10 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
         current = dict(previous or {"override": None}, mode=previous_mode,
                        phase="incomplete", failed_step=step)
         policy_state.save(root / "ipv6-state.json", current)
+        try:
+            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as veto_recovery:
+            error.add_note("Restoring boot veto lock: " + error_summary(veto_recovery))
         try:
             guard("off", allow_loopback=previous_mode != "off")
             configure_family(previous_mode)

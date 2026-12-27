@@ -31,6 +31,7 @@ lockdown = load_script("network/lockdown.py")
 run_excluded = load_script("network/run_excluded.py")
 ipv6_mod = load_script("network/ipv6.py")
 docker_network = load_script("network/docker_network.py")
+boot_veto = load_script("network/boot_veto.py")
 
 
 @contextmanager
@@ -1410,6 +1411,195 @@ for line in sys.stdin:
             return result
 
         yield run
+
+
+class BootVeto(unittest.TestCase):
+    def test_closed_lock_and_protect_rulesets_compile_and_persist_in_lkl_kernel(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        nft = self.enterContext(nft_kernel())
+
+        def chain_policies():
+            table = json.loads(nft("-j", "list", "table", "inet", boot_veto.TABLE).stdout)["nftables"]
+            return {
+                chain["name"]: (chain["hook"], chain["prio"], chain["policy"])
+                for item in table
+                if (chain := item.get("chain")) and "hook" in chain
+            }
+
+        for mode, tailscale, expected_policy in (
+            ("closed", False, "drop"),
+            ("lock", False, "drop"),
+            ("lock", True, "drop"),
+            ("protect", True, "accept"),
+            ("closed", True, "drop"),
+        ):
+            with self.subTest(mode=mode, tailscale=tailscale):
+                ruleset = boot_veto.apply(
+                    root,
+                    mode,
+                    tailscale=tailscale,
+                    tailscale_interface="tailscale0",
+                    runner=nft,
+                )
+                self.assertEqual(boot_veto.current_mode(root), mode)
+                nft_file = root / "veto-state.nft"
+                json_file = root / "veto-state.json"
+                self.assertEqual(nft_file.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(json_file.stat().st_mode & 0o777, 0o600)
+                self.assertEqual(nft_file.read_text(), ruleset)
+                self.assertEqual(
+                    chain_policies(),
+                    {
+                        "input": ("input", 5, expected_policy),
+                        "output": ("output", 5, expected_policy),
+                        "forward": ("forward", 5, expected_policy),
+                    },
+                )
+                listed = nft("list", "table", "inet", boot_veto.TABLE).stdout
+                if mode in {"closed", "lock"}:
+                    self.assertIn("nd-neighbor-solicit", listed)
+                    self.assertIn("mld2-listener-report", listed)
+                if mode == "lock":
+                    self.assertIn("0x00080000", listed)
+                    self.assertIn("0x6d6f6c65", listed)
+                    self.assertIn("0x6c6f636c", listed)
+                    self.assertIn("0x00000f41", listed)
+                    self.assertEqual("tailscale0" in listed, tailscale)
+
+        # Simulate nftables.service reload loading static Closed, then ExecReload re-applying veto-state.nft.
+        boot_veto.apply(root, "protect", tailscale=True, runner=nft)
+        static_closed = boot_veto.render_ruleset("closed")
+        nft("-f", "-", data=static_closed)
+        self.assertEqual(chain_policies()["output"][2], "drop")
+        nft("-f", "-", data=(root / "veto-state.nft").read_text())
+        self.assertEqual(chain_policies()["output"][2], "accept")
+
+        # ExecStopPost downgrades Protect -> Lock, while preserving Closed during family transitions.
+        self.assertTrue(boot_veto.downgrade_from_protect(root, tailscale=True, runner=nft))
+        self.assertEqual(boot_veto.current_mode(root), "lock")
+        self.assertEqual(chain_policies()["output"][2], "drop")
+        self.assertFalse(boot_veto.downgrade_from_protect(root, tailscale=True, runner=nft))
+        boot_veto.apply(root, "closed", tailscale=True, runner=nft)
+        self.assertFalse(boot_veto.downgrade_from_protect(root, tailscale=True, runner=nft))
+        self.assertEqual(boot_veto.current_mode(root), "closed")
+
+    def test_dns_wire_probe_and_reconcile_gate_protect_entry(self):
+        import struct
+
+        txid, query = boot_veto.build_dns_query("cloudflare.com", txid=0x4242)
+        question = query[12:]
+        answer = b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("1.1.1.1")
+        valid_reply = struct.pack("!HHHHHH", txid, 0x8180, 1, 1, 0, 0) + question + answer
+        self.assertTrue(boot_veto.validate_dns_reply(valid_reply, txid))
+        self.assertFalse(boot_veto.validate_dns_reply(valid_reply, txid ^ 1))
+        servfail = struct.pack("!HHHHHH", txid, 0x8182, 1, 1, 0, 0) + question + answer
+        self.assertFalse(boot_veto.validate_dns_reply(servfail, txid))
+        empty_noerror = struct.pack("!HHHHHH", txid, 0x8180, 1, 0, 0, 0) + question
+        self.assertFalse(boot_veto.validate_dns_reply(empty_noerror, txid))
+
+        # Verify real loopback UDP and TCP fallback probes against ephemeral sockets.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp_srv, \
+             socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp_srv:
+            udp_srv.bind(("127.0.0.1", 0))
+            port = udp_srv.getsockname()[1]
+            tcp_srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            tcp_srv.bind(("127.0.0.1", port))
+            tcp_srv.listen(2)
+            truncate_udp = False
+            stop = threading.Event()
+
+            def udp_worker():
+                udp_srv.settimeout(0.1)
+                while not stop.is_set():
+                    try:
+                        req, peer = udp_srv.recvfrom(512)
+                    except OSError:
+                        continue
+                    qid = struct.unpack("!H", req[:2])[0]
+                    qbody = req[12:]
+                    flags = 0x8380 if truncate_udp else 0x8180
+                    resp = struct.pack("!HHHHHH", qid, flags, 1, 0 if truncate_udp else 1, 0, 0) + qbody
+                    if not truncate_udp:
+                        resp += b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 30, 4) + socket.inet_aton("104.16.132.229")
+                    udp_srv.sendto(resp, peer)
+
+            def tcp_worker():
+                tcp_srv.settimeout(0.1)
+                while not stop.is_set():
+                    try:
+                        conn, _ = tcp_srv.accept()
+                    except OSError:
+                        continue
+                    with conn:
+                        (size,) = struct.unpack("!H", conn.recv(2))
+                        req = conn.recv(size)
+                        qid = struct.unpack("!H", req[:2])[0]
+                        qbody = req[12:]
+                        resp = (
+                            struct.pack("!HHHHHH", qid, 0x8180, 1, 1, 0, 0)
+                            + qbody
+                            + b"\xc0\x0c"
+                            + struct.pack("!HHIH", 1, 1, 30, 4)
+                            + socket.inet_aton("104.16.132.229")
+                        )
+                        conn.sendall(struct.pack("!H", len(resp)) + resp)
+
+            threads = [threading.Thread(target=fn, daemon=True) for fn in (udp_worker, tcp_worker)]
+            for thread in threads:
+                thread.start()
+            try:
+                self.assertTrue(boot_veto.probe_dns_once("127.0.0.1", port, "cloudflare.com", timeout=1.0))
+                truncate_udp = True
+                self.assertTrue(boot_veto.probe_dns_once("127.0.0.1", port, "cloudflare.com", timeout=1.0))
+            finally:
+                stop.set()
+                for thread in threads:
+                    thread.join(timeout=2)
+
+            root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+            nft = self.enterContext(nft_kernel())
+            underlay_path = root / "underlay.json"
+            (root / "current").mkdir()
+            (root / "current/provider.json").write_text("{}")
+            boot_veto.policy_state.save(underlay_path, {"interface": "eth0", "ipv4": "192.0.2.2"})
+            units = {u: "active" for u in boot_veto.CRITICAL_UNITS}
+            tunnel = "connected"
+            probe_ok = False
+
+            def reconcile(require_protect=False):
+                return boot_veto.reconcile(
+                    root,
+                    tailscale=True,
+                    underlay_path=underlay_path,
+                    require_protect=require_protect,
+                    timeout=0.05,
+                    poll_interval=0.01,
+                    runner=nft,
+                    unit_state_fn=lambda u: units[u],
+                    tunnel_state_fn=lambda: tunnel,
+                    probe_fn=lambda _domain, _timeout: probe_ok,
+                )
+
+            # Probe failing keeps Lock (and raises when require_protect=True).
+            self.assertEqual(reconcile(), "lock")
+            self.assertEqual(boot_veto.current_mode(root), "lock")
+            with self.assertRaises(RuntimeError):
+                reconcile(require_protect=True)
+
+            # Probe passing, tunnel connected, and all units active enters Protect.
+            probe_ok = True
+            self.assertEqual(reconcile(require_protect=True), "protect")
+            self.assertEqual(boot_veto.current_mode(root), "protect")
+
+            # Any missing precondition drops back to Lock.
+            tunnel = "connecting"
+            self.assertEqual(reconcile(), "lock")
+            tunnel = "connected"
+            units["site-dns.service"] = "inactive"
+            self.assertEqual(reconcile(), "lock")
+            units["site-dns.service"] = "active"
+            boot_veto.policy_state.save(root / "intent.json", {"connected": False})
+            self.assertEqual(reconcile(), "lock")
 
 
 class IPv6Transition(unittest.TestCase):

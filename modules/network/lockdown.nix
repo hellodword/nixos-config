@@ -9,10 +9,22 @@ let
   mullvad = import ../../nix/mullvad.nix { inherit pkgs; };
   command = "${pkgs.python3}/bin/python3 ${../../scripts/network}/lockdown.py";
   controlEnvironment = {
-    MULLVAD_SETTINGS_DIR = "/var/lib/site-network/mullvad";
-    MULLVAD_CACHE_DIR = "/var/lib/site-network/mullvad-cache";
+    MULLVAD_SETTINGS_DIR = "/run/site-network/mullvad";
+    MULLVAD_CACHE_DIR = "/run/site-network/mullvad-cache";
     MULLVAD_RPC_SOCKET_PATH = "/run/site-network-control/mullvad.sock";
   };
+  bootVeto = "${pkgs.python3}/bin/python3 ${../../scripts/network}/boot_veto.py --nft ${pkgs.nftables}/bin/nft";
+  restoreBootVeto = pkgs.writeShellScript "restore-site-boot-veto" ''
+    set -eu
+    state=/run/site-network-policy/veto-state.nft
+    if [ ! -L /run/site-network-policy ] && [ -f "$state" ] && [ ! -L "$state" ]; then
+      exec ${pkgs.nftables}/bin/nft -f "$state"
+    fi
+  '';
+  dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto" ''
+    set -eu
+    exec ${bootVeto} downgrade-lock
+  '';
   tools = [
     pkgs.iproute2
     pkgs.wireguard-tools
@@ -50,13 +62,37 @@ in
     services.mullvad-vpn = {
       enable = true;
       package = mullvad;
-      enableEarlyBootBlocking = true;
+      enableEarlyBootBlocking = false;
       enableExcludeWrapper = false;
       gui.enable = false;
     };
     boot.kernelModules = [
       "wireguard"
     ];
+    networking.nftables.tables.site_boot_veto = {
+      family = "inet";
+      content = ''
+        chain input {
+          type filter hook input priority 5; policy drop;
+          iifname "lo" accept
+          meta nfproto ipv4 udp sport 67 udp dport 68 accept
+          ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept
+          ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } accept
+          ip6 saddr { ::, fe80::/10 } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept
+        }
+        chain output {
+          type filter hook output priority 5; policy drop;
+          oifname "lo" accept
+          meta nfproto ipv4 udp sport 68 udp dport 67 accept
+          ip6 saddr fe80::/10 ip6 daddr { fe80::/10, ff02::1:2, ff05::1:3 } udp sport 546 udp dport 547 accept
+          ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
+          ip6 saddr { ::, fe80::/10 } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept
+        }
+        chain forward {
+          type filter hook forward priority 5; policy drop;
+        }
+      '';
+    };
     networking.nftables.tables.site-source-guard = {
       family = "inet";
       content = ''
@@ -78,16 +114,16 @@ in
       '';
     };
     systemd.services = {
-      mullvad-early-boot-blocking = {
-        environment = controlEnvironment;
-        requires = [ "site-network-prepare.service" ];
-        after = [ "site-network-prepare.service" ];
+      nftables.serviceConfig = {
+        ExecStartPost = lib.mkAfter [ restoreBootVeto ];
+        ExecReload = lib.mkAfter [ restoreBootVeto ];
       };
       mullvad-daemon = {
         environment = controlEnvironment;
         requires = [ "site-network-prepare.service" ];
         after = [ "site-network-prepare.service" ];
         serviceConfig = {
+          ExecStopPost = [ "${dropBootVeto}" ];
           LogRateLimitIntervalSec = 0;
           RuntimeDirectory = "site-network-control";
           RuntimeDirectoryMode = "0700";
@@ -98,7 +134,6 @@ in
         description = "Create local peer identity and seed protected first-start settings";
         after = [ "local-fs.target" ];
         before = [
-          "mullvad-early-boot-blocking.service"
           "mullvad-daemon.service"
           "shutdown.target"
         ];
@@ -107,8 +142,9 @@ in
         path = tools;
         serviceConfig = {
           Type = "oneshot";
-          StateDirectory = "site-network";
-          StateDirectoryMode = "0700";
+          RuntimeDirectory = "site-network";
+          RuntimeDirectoryMode = "0700";
+          RuntimeDirectoryPreserve = "yes";
           ExecStart = "${command} prepare";
           UMask = "0077";
         };
@@ -118,7 +154,6 @@ in
         wantedBy = [ "multi-user.target" ];
         requires = [ "site-network-prepare.service" ];
         after = [
-          "mullvad-early-boot-blocking.service"
           "site-network-prepare.service"
           "nftables.service"
         ];
@@ -130,7 +165,10 @@ in
           RuntimeDirectory = "site-network-routing";
           RuntimeDirectoryMode = "0700";
           ExecStart = "${command} start";
-          ExecStopPost = "${command} stop";
+          ExecStopPost = [
+            "${dropBootVeto}"
+            "${command} stop"
+          ];
           UMask = "0077";
         };
       };
@@ -149,6 +187,7 @@ in
         serviceConfig = {
           Type = "oneshot";
           ExecStart = "${command} connect";
+          ExecStartPost = "${pkgs.systemd}/bin/systemctl --no-block start site-network-veto-reconcile.service";
           Restart = "on-failure";
           RestartSec = "5s";
           UMask = "0077";

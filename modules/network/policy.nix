@@ -48,7 +48,7 @@ let
   base = json.generate "network-transport.json" (
     lib.recursiveUpdate
       (import ../../lib/network-policy.nix { inherit lib; } {
-        inherit (cfg) directNetworks blockedNetworks ipRuleSets;
+        inherit (cfg) directNetworks;
         tailscaleInterface = config.services.tailscale.interfaceName;
         tailscale = config.services.tailscale.enable;
         dnsPort = effective.frontPort or 5300;
@@ -75,6 +75,10 @@ let
     "sing-box.service"
   ]
   ++ map (name: "site-dns-race-${name}.service") raceGroups;
+  dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto-policy" ''
+    set -eu
+    exec ${pkgs.python3}/bin/python3 ${scripts}/boot_veto.py --nft ${pkgs.nftables}/bin/nft downgrade-lock
+  '';
   runtimeConfig = json.generate "runtime-config.json" {
     inherit policy base;
     root = runtimeRoot;
@@ -83,13 +87,20 @@ let
     dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
     sing_box = lib.getExe pkgs.sing-box;
     provider = cfg.providerFile;
-    selections = cfg.selectionsFile;
+    selections = "${
+      if cfg.runtimeRouteDirectory != null then
+        builtins.dirOf cfg.runtimeRouteDirectory
+      else
+        "/usr/local/etc/network-policy"
+    }/selections.json";
     fragments = cfg.runtimeRouteDirectory;
     connections = cfg.runtimeConnectionDirectory;
     fakeip_exclude = cfg.dns.fakeIP.excludeFile;
-    wireguard_key = "/var/lib/site-network/gateway.key";
-    wireguard_peer = "/var/lib/site-network/client.pub";
+    wireguard_key = "/run/site-network/gateway.key";
+    wireguard_peer = "/run/site-network/client.pub";
     tailscale = config.services.tailscale.enable;
+    tailscale_interface = config.services.tailscale.interfaceName;
+    front_port = effective.frontPort or 5300;
   };
   prepareCommand = pkgs.writeShellScript "prepare-network-policy" ''
     set -eu
@@ -161,11 +172,6 @@ in
       type = lib.types.listOf (lib.types.strMatching "[a-z][a-z0-9-]*");
       default = [ ];
       description = "Additional provider purposes sharing domain routing and resolver selection.";
-    };
-    selectionsFile = lib.mkOption {
-      type = lib.types.str;
-      default = "/var/lib/site-network/selections.json";
-      description = "Persistent JSON object mapping purposes to authorized physical exits.";
     };
     ipv6.enable = lib.mkOption {
       type = lib.types.bool;
@@ -340,12 +346,30 @@ in
       inherit (cfg.ipv6) mode;
       enable = cfg.ipv6.mode == "on";
       dnsIngress = cfg.dns.ingressIPv6;
+      dnsPort = effective.frontPort or 5300;
+      tailscale = config.services.tailscale.enable;
       tailscaleInterface = config.services.tailscale.interfaceName;
       inherit (cfg) tailscalePorts;
     };
     users.groups.site-network-policy = { };
     networking.nftables.enable = true;
     networking.nftables.flushRuleset = false;
+    systemd.services.site-dns.serviceConfig = {
+      ExecStartPost = [
+        "+${pkgs.systemd}/bin/systemctl --no-block start site-network-veto-reconcile.service"
+      ];
+      ExecStopPost = [ "+${dropBootVeto}" ];
+    };
+    systemd.services.site-network-veto-reconcile = {
+      description = "Converge early-boot network veto after protected services start";
+      after = [ "site-network-policy.service" ];
+      requires = [ "site-network-policy.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${runtimeCommand} reconcile-veto";
+        UMask = "0027";
+      };
+    };
     systemd.services.site-network-policy = {
       description = "Validate and publish the initial network policy";
       before = consumers;

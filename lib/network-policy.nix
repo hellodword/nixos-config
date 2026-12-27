@@ -6,8 +6,6 @@
   bootstrapPort ? 5301,
   mixedPort ? 10800,
   directNetworks ? [ ],
-  blockedNetworks ? [ ],
-  ipRuleSets ? [ ],
   tailscale ? false,
   tailscaleInterface ? "tailscale0",
 }:
@@ -179,10 +177,6 @@ in
         action = "resolve";
         server = "dns-policy";
         strategy = "prefer_ipv4";
-      }
-      ++ lib.optional (blockedNetworks != [ ]) {
-        ip_cidr = blockedNetworks;
-        action = "reject";
       };
   };
   _fakeIP = fakeIP;
@@ -254,18 +248,6 @@ in
         outbound = "direct";
       }
     ];
-  }
-  // lib.optionalAttrs (ipRuleSets != [ ]) {
-    "98-geoip.json" = {
-      rule_set = ipRuleSets;
-      rules = [
-        {
-          rule_set = map (r: r.tag) ipRuleSets;
-          action = "route";
-          outbound = "direct";
-        }
-      ];
-    };
   };
   experimental.cache_file = {
     enabled = true;

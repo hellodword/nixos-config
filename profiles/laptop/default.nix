@@ -12,6 +12,7 @@
     ./network.nix
   ];
   site = {
+    network.dns.fakeIP.excludeFile = lib.mkDefault "/usr/local/etc/network-policy/fakeip-exclude.jsonc";
     network.runtimeConnectionDirectory = lib.mkDefault "/usr/local/etc/network-policy/connection.d";
     network.runtimeRouteDirectory = lib.mkDefault "/usr/local/etc/network-policy/route.d";
     core.enable = lib.mkDefault true;

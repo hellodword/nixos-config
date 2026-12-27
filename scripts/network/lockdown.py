@@ -137,7 +137,7 @@ def connect(state):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["prepare", "start", "stop", "connect"])
-    parser.add_argument("--state", type=Path, default=Path("/var/lib/site-network"))
+    parser.add_argument("--state", type=Path, default=Path("/run/site-network"))
     parser.add_argument("--runtime", type=Path, default=Path("/run/site-network-routing"))
     args = parser.parse_args()
     if os.geteuid() != 0:

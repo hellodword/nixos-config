@@ -107,10 +107,6 @@ in
       "/usr/local/etc/sing-box"
       "/usr/local/etc/network-policy"
       {
-        directory = "/var/lib/site-network";
-        mode = "0700";
-      }
-      {
         directory = "/var/lib/tailscale";
         mode = "0700";
       }

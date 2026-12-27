@@ -6,7 +6,10 @@
 }:
 let
   cfg = config.site.network;
-  json = pkgs.formats.json { };
+  dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto-sing-box" ''
+    set -eu
+    exec ${pkgs.python3}/bin/python3 ${../../scripts/network}/boot_veto.py --nft ${pkgs.nftables}/bin/nft downgrade-lock
+  '';
   render = pkgs.writeShellScript "render-split-network" ''
     umask 077
     export PATH=${lib.makeBinPath [ pkgs.hujsonfmt ]}:$PATH
@@ -40,16 +43,6 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ ];
       description = "Direct IP ranges in the ordered 97-direct-ip.json connection fragment.";
-    };
-    blockedNetworks = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = [ ];
-      description = "IP networks denied before domain fallbacks.";
-    };
-    ipRuleSets = lib.mkOption {
-      type = lib.types.listOf json.type;
-      default = [ ];
-      description = "Native sing-box rule sets in the ordered 98-geoip.json connection fragment.";
     };
   };
   config = lib.mkIf (cfg.enable or false) {
@@ -99,8 +92,8 @@ in
         SupplementaryGroups = [ "site-network-policy" ];
         LoadCredential = [
           "provider:${cfg.activePolicy}/provider.json"
-          "wireguard-key:/var/lib/site-network/gateway.key"
-          "wireguard-peer:/var/lib/site-network/client.pub"
+          "wireguard-key:/run/site-network/gateway.key"
+          "wireguard-peer:/run/site-network/client.pub"
           "underlay:/run/site-network-policy/active-underlay.json"
         ]
         ++ lib.optional cfg.clash.enable "clash-secret:${cfg.clash.secretFile}";
@@ -119,6 +112,10 @@ in
           + "--inh-caps=-all,+net_admin,+net_raw --ambient-caps=-all,+net_admin,+net_raw "
           + "--bounding-set=-setuid,-setgid,-setpcap "
           + "${lib.getExe pkgs.sing-box} run -D /var/lib/sing-box -c /run/sing-box/config.json";
+        ExecStartPost = [
+          "+${pkgs.systemd}/bin/systemctl --no-block start site-network-veto-reconcile.service"
+        ];
+        ExecStopPost = [ "+${dropBootVeto}" ];
         Restart = "on-failure";
         RestartSec = "5s";
         UMask = "0077";

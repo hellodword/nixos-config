@@ -23,6 +23,7 @@ from provider_groups import apply_selections
 import ipv6
 import underlay
 import policy_state
+import boot_veto
 
 SERVICE_FILES = {
     "sing-box.service": ["network.json", "provider.json"],
@@ -248,14 +249,17 @@ def stop_proxy(root):
     (root / "active-underlay.json").unlink(missing_ok=True)
 
 
-def disconnect_runtime(root):
+def disconnect_runtime(root, *, veto_mode="lock"):
+    if veto_mode is not None:
+        boot_veto.sync_if_managed(root, veto_mode)
     command("mullvad", "lockdown-mode", "set", "on")
     stop_proxy(root)
     command("systemctl", "stop", CONNECT)
     command("mullvad", "disconnect")
 
 
-def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False):
+def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False,
+                      update_veto=True, tailscale=None, tailscale_interface=None, dns_port=None):
     """Converge the tunnel and its credential binding while holding the policy lock."""
     intent = root / "intent.json"
     if mode is not None or not intent.exists():
@@ -287,6 +291,18 @@ def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, 
         except (OSError, subprocess.SubprocessError):
             stop_proxy(root)
             raise
+    if not bootstrap and update_veto:
+        if wanted:
+            boot_veto.reconcile_if_managed(
+                root,
+                tailscale=tailscale,
+                tailscale_interface=tailscale_interface,
+                dns_port=dns_port,
+                underlay_path=underlay.STATE,
+                require_protect=True,
+            )
+        else:
+            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
     baseline = 0 if replace else n_restarts
     return wanted, {PROXY: baseline} if wanted else {}
 
@@ -316,6 +332,10 @@ def activate(args, stage, consumers):
             start.append(unit)
 
     proxy_changed = family_change or before.get(PROXY) != after[PROXY]
+    tailscale = getattr(args, "tailscale", None)
+    tailscale_interface = getattr(args, "tailscale_interface", None)
+    dns_port = getattr(args, "front_port", None)
+
     def switch():
         if changed:
             command("systemctl", "stop", *changed)
@@ -323,13 +343,26 @@ def activate(args, stage, consumers):
         publish(root, stage)
         if start:
             command("systemctl", "start", *start)
-        proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+        proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change,
+                                            update_veto=False)
         ready(stage, start + ([PROXY] if proxy else []), command, restarts=restarts)
+        if not family_change:
+            if proxy:
+                boot_veto.reconcile_if_managed(
+                    root,
+                    tailscale=tailscale,
+                    tailscale_interface=tailscale_interface,
+                    dns_port=dns_port,
+                    underlay_path=underlay.STATE,
+                    require_protect=True,
+                )
+            else:
+                boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
         return proxy
 
     try:
         if family_change:
-            ipv6.transition(root, args.mode, lambda: disconnect_runtime(root), switch, args.tailscale)
+            ipv6.transition(root, args.mode, lambda: disconnect_runtime(root, veto_mode=None), switch, args.tailscale)
         else:
             switch()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -344,8 +377,20 @@ def activate(args, stage, consumers):
             with recovery_step(error):
                 command("systemctl", "start", *restore)
         with recovery_step(error):
-            proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change)
+            proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change,
+                                                update_veto=False)
             ready(previous, restore + ([PROXY] if proxy else []), command, restarts=restarts)
+            if family_change or not proxy:
+                boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
+            else:
+                boot_veto.reconcile_if_managed(
+                    root,
+                    tailscale=tailscale,
+                    tailscale_interface=tailscale_interface,
+                    dns_port=dns_port,
+                    underlay_path=underlay.STATE,
+                    require_protect=False,
+                )
         raise
     return previous
 
@@ -482,7 +527,7 @@ def show_status(args, consumers):
 def parse_arguments():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["bootstrap", "check", "apply", "prepare", "ipv6", "initialize",
-                                          "reconcile", "reconcile-runtime", "lockdown", "status"])
+                                          "reconcile", "reconcile-runtime", "reconcile-veto", "lockdown", "status"])
     parser.add_argument("mode", nargs="?")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--stage", type=Path)
@@ -529,14 +574,29 @@ def main():
             return show_ipv6_status()
         if args.action == "ipv6" and args.mode == "underlay" and not args.tailscale:
             raise ValueError("underlay mode requires Tailscale")
-        if args.action in {"initialize", "reconcile", "reconcile-runtime", "lockdown"}:
+        if args.action in {"initialize", "reconcile", "reconcile-runtime", "reconcile-veto", "lockdown"}:
             with policy_state.locked(lock_path):
                 if args.action == "initialize":
                     ipv6.initialize(args.root)
                 elif args.action == "reconcile":
                     ipv6.reconcile(args.root)
+                elif args.action == "reconcile-veto":
+                    boot_veto.reconcile_if_managed(
+                        args.root,
+                        tailscale=getattr(args, "tailscale", None),
+                        tailscale_interface=getattr(args, "tailscale_interface", None),
+                        dns_port=getattr(args, "front_port", None),
+                        underlay_path=underlay.STATE,
+                        require_protect=False,
+                    )
                 else:
-                    reconcile_runtime(args.root, mode=args.mode)
+                    reconcile_runtime(
+                        args.root,
+                        mode=args.mode,
+                        tailscale=getattr(args, "tailscale", None),
+                        tailscale_interface=getattr(args, "tailscale_interface", None),
+                        dns_port=getattr(args, "front_port", None),
+                    )
             return 0
 
         for attempt in range(VALIDATION_ATTEMPTS):
@@ -563,6 +623,12 @@ def main():
                         current = args.root / "current"
                         previous = current.resolve(strict=True) if current.is_symlink() else None
                         publish(args.root, stage)
+                        boot_veto.sync_if_managed(
+                            args.root,
+                            "lock",
+                            tailscale=getattr(args, "tailscale", None),
+                            tailscale_interface=getattr(args, "tailscale_interface", None),
+                        )
                         try:
                             reconcile_runtime(args.root, bootstrap=True)
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
