@@ -18,6 +18,11 @@ in
     group = "chrony";
   };
   users.groups.chrony.gid = config.ids.gids.chrony;
+  users.users.ncps = {
+    isSystemUser = true;
+    group = "ncps";
+  };
+  users.groups.ncps = { };
   users.users.sing-box = {
     isSystemUser = true;
     group = "sing-box";
@@ -80,6 +85,12 @@ in
       }
       "/var/lib/sddm"
       "/var/lib/docker"
+      {
+        directory = "/var/lib/ncps";
+        user = "ncps";
+        group = "ncps";
+        mode = "0700";
+      }
       {
         directory = "/var/lib/lockdown";
         inherit (config.services.usbmuxd) user group;

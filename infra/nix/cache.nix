@@ -37,7 +37,7 @@ let
       target ? null,
       privateTarget ? null,
       extraRepositories ? [ ],
-      listenAddress ? "172.17.0.1",
+      listenAddress ? "127.0.0.1",
       ciListenAddress ? "127.0.0.2",
       port ? 37515,
       optionalInclude ? null,

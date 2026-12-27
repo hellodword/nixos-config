@@ -602,7 +602,7 @@ def check_cache_config(work):
     }
     assert dual["public"]["settings"]["substituters"] == single["public"]["settings"]["substituters"]
     assert all(uri.startswith("https://") for uri in dual["public"]["settings"]["substituters"])
-    for scope, host in (("ci", "127.0.0.2"), ("local", "172.17.0.1")):
+    for scope, host in (("ci", "127.0.0.2"), ("local", "127.0.0.1")):
         uri = f"http://{host}:37515/ghcr.io/fixture/private"
         assert single[scope]["privateUri"] is None
         assert dual[scope]["privateUri"] == uri and dual[scope]["uri"] == single[scope]["uri"]
@@ -814,8 +814,8 @@ def _run_suite(args):
     public_fragment = run(
         ["bash", str(ROOT / "scripts/nix-cache.sh"), "print", "--public-only"]
     ).decode()
-    assert "http://172.17.0.1:37515/ghcr.io/hellodword/nixos-config-cache" in local_fragment
-    assert "http://172.17.0.1:37515/" not in public_fragment
+    assert "http://127.0.0.1:37515/ghcr.io/hellodword/nixos-config-cache" in local_fragment
+    assert "http://127.0.0.1:37515/" not in public_fragment
     assert "https://cache.nixos.org" in public_fragment
 
     # Verify mkPolicy excludes outer wrappers around license-restricted, extraRestricted, and extraExcluded payloads.

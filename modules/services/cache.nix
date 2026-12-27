@@ -14,12 +14,6 @@ let
     "127.0.0.1"
     "::1"
   ];
-  isWildcard = lib.elem cfg.listenAddress [
-    "0.0.0.0"
-    "::"
-  ];
-  exposeToBridge = config.virtualisation.docker.enable && !isLoopback;
-  needsDockerBridge = exposeToBridge && !isWildcard;
 in
 {
   imports = [ ../core/reserved-ports.nix ];
@@ -48,7 +42,7 @@ in
     listenAddress = lib.mkOption {
       type = lib.types.str;
       default = "127.0.0.1";
-      description = "Local IP address used by oranc and its Nix clients.";
+      description = "Host loopback address used by oranc and its Nix clients.";
     };
     port = lib.mkOption {
       type = lib.types.port;
@@ -67,6 +61,10 @@ in
     (lib.mkIf cfg.enable {
       site.reservedPorts = [ cfg.port ];
       assertions = [
+        {
+          assertion = isLoopback;
+          message = "OCI cache proxy exposes PUT routes and must bind only to host loopback.";
+        }
         {
           assertion = builtins.match "[a-z0-9_.-]+/[a-z0-9_.-]+" cfg.repository != null;
           message = "OCI cache requires an explicit owner/repository.";
@@ -97,30 +95,14 @@ in
       ];
       systemd.services.oranc = {
         wantedBy = [ "multi-user.target" ];
-        wants = [ "network-online.target" ] ++ lib.optional needsDockerBridge "docker.service";
-        after = [ "network-online.target" ] ++ lib.optional needsDockerBridge "docker.service";
+        wants = [ "network-online.target" ];
+        after = [ "network-online.target" ];
         serviceConfig = import ../../lib/service-hardening.nix // {
           ExecStart = "${oranc}/bin/oranc server --listen ${lib.escapeShellArg projectCache.listen}";
           Restart = "on-failure";
           RestartSec = "2s";
           TimeoutStopSec = "10s";
           MemoryDenyWriteExecute = true;
-        };
-      };
-      networking = lib.mkIf exposeToBridge {
-        nftables.enable = true;
-        firewall.extraInputRules = ''
-          iifname "docker0" tcp dport ${toString cfg.port} accept
-          iifname "br-*" tcp dport ${toString cfg.port} accept
-        '';
-        nftables.tables.site-oci-cache = {
-          family = "inet";
-          content = ''
-            chain input {
-              type filter hook input priority -20; policy accept;
-              iifname != "lo" iifname != "docker0" iifname != "br-*" tcp dport ${toString cfg.port} drop
-            }
-          '';
         };
       };
       nix.settings = lib.optionalAttrs (cfg.netrcFile != null) { netrc-file = cfg.netrcFile; };

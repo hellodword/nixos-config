@@ -44,7 +44,7 @@ in
   networking.hostName = "laptop2";
   time.timeZone = "America/New_York";
   virtualisation.docker.storageDriver = "btrfs";
-  virtualisation.docker.daemon.settings.bip = "${caches.project.listenAddress}/16";
+  virtualisation.docker.daemon.settings.bip = "${caches.bridgeAddress}/16";
   systemd.sleep.settings.Sleep = {
     AllowSuspend = false;
     AllowHibernation = false;

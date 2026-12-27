@@ -1,3 +1,6 @@
+# oranc serves OCI requests on host loopback :37515. On the Docker bridge,
+# harmonia exports the host store read-only on :37516 and ncps proxies upstream
+# caches and accepts signed container uploads on :37517.
 {
   config,
   lib,
@@ -15,6 +18,11 @@ let
   stateRoot = "${userHome}/.local/state/devcontainers";
   cacheRoot = "${stateRoot}/cache";
   persistRoot = config.site.storage.persistRoot;
+  orancEnabled = config.site.cache.enable or false;
+  bridgeCachePorts =
+    lib.optional cfg.hostStoreCache.enable cfg.hostStoreCache.port
+    ++ lib.optional cfg.sharedCache.enable cfg.sharedCache.port;
+  bridgeCachePortSet = "{ ${lib.concatMapStringsSep ", " toString bridgeCachePorts} }";
   pruneBin = pkgs.writeShellApplication {
     name = "devcontainer-cache-prune";
     runtimeInputs = [
@@ -60,6 +68,71 @@ in
         description = "Binary cache priority advertised in /nix-cache-info.";
       };
     };
+    sharedCache = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Serve upstream caches and signed container uploads via ncps on local Docker bridges.";
+      };
+      listenAddress = lib.mkOption {
+        type = lib.types.str;
+        default = caches.sharedCache.listenAddress;
+        description = "Container bridge IPv4 address bound by ncps.";
+      };
+      port = lib.mkOption {
+        type = lib.types.port;
+        default = caches.sharedCache.port;
+        description = "TCP port bound by ncps on the container bridge.";
+      };
+      priority = lib.mkOption {
+        type = lib.types.ints.positive;
+        default = caches.sharedCache.priority;
+        description = "Substituter priority for containers using ncps.";
+      };
+      publicKey = lib.mkOption {
+        type = lib.types.str;
+        default = caches.sharedCache.publicKey;
+        description = "Nix public key accepted by ncps for signed container uploads.";
+      };
+      uploadKeyFile = lib.mkOption {
+        type = lib.types.str;
+        default =
+          if persistRoot != "" then
+            "${persistRoot}/etc/nix/devcontainer-cache.sec"
+          else
+            caches.sharedCache.uploadKeyFile;
+        defaultText = lib.literalMD "`<persistRoot>/etc/nix/devcontainer-cache.sec` or `${caches.sharedCache.uploadKeyFile}` when the persistence root is empty";
+        description = "Runtime path to the signing key used by container upload clients.";
+      };
+      maxSize = lib.mkOption {
+        type = lib.types.str;
+        default = "30G";
+        description = "Maximum size of the local ncps cache.";
+      };
+      lruSchedule = lib.mkOption {
+        type = lib.types.str;
+        default = "15 * * * *";
+        description = "Cron schedule for evicting least recently used cache entries.";
+      };
+      netrcFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = if orancEnabled then config.site.cache.netrcFile else null;
+        defaultText = lib.literalExpression "if config.site.cache.enable then config.site.cache.netrcFile else null";
+        description = "Runtime netrc file loaded as a systemd credential for upstream requests.";
+      };
+      upstream = {
+        urls = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = caches.sharedCache.upstream.urls;
+          description = "Binary cache URLs queried by ncps.";
+        };
+        publicKeys = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = caches.sharedCache.upstream.publicKeys;
+          description = "Nix public keys used by ncps to verify upstream signatures.";
+        };
+      };
+    };
     sharedCachePrune = {
       enable = lib.mkOption {
         type = lib.types.bool;
@@ -95,7 +168,7 @@ in
             flags = [ "--filter=label!=org.nixos-config.service" ];
           };
           daemon.settings = {
-            bip = lib.mkDefault "${cfg.hostStoreCache.listenAddress}/16";
+            bip = lib.mkDefault "${caches.bridgeAddress}/16";
             live-restore = true;
             log-driver = "local";
             runtimes.runsc = {
@@ -130,7 +203,6 @@ in
         ];
       }
       (lib.mkIf cfg.hostStoreCache.enable {
-        site.reservedPorts = [ cfg.hostStoreCache.port ];
         assertions = [
           {
             assertion = config.nix.settings.require-sigs;
@@ -158,16 +230,80 @@ in
             TimeoutStopSec = "10s";
           };
         };
+      })
+      (lib.mkIf cfg.sharedCache.enable {
+        assertions = [
+          {
+            assertion = config.nix.settings.require-sigs;
+            message = "The shared container cache requires Nix signature verification.";
+          }
+          {
+            assertion = builtins.match "[^ :]+:[A-Za-z0-9+/]{43}=" cfg.sharedCache.publicKey != null;
+            message = "The shared container cache requires a 32-byte signing public key for uploads.";
+          }
+          {
+            assertion =
+              cfg.sharedCache.netrcFile == null
+              || (
+                lib.hasPrefix "/" cfg.sharedCache.netrcFile
+                && !lib.hasPrefix "/nix/store/" cfg.sharedCache.netrcFile
+              );
+            message = "The ncps netrc must be an absolute runtime path outside the Nix store.";
+          }
+          {
+            assertion =
+              !cfg.hostStoreCache.enable
+              || !(lib.any (
+                url: lib.hasInfix "${cfg.hostStoreCache.listenAddress}:${toString cfg.hostStoreCache.port}" url
+              ) cfg.sharedCache.upstream.urls);
+            message = "Harmonia must never be an ncps upstream.";
+          }
+        ];
+        services.ncps = {
+          enable = true;
+          server.addr = "${cfg.sharedCache.listenAddress}:${toString cfg.sharedCache.port}";
+          analytics.reporting.enable = false;
+          netrcFile =
+            if cfg.sharedCache.netrcFile != null then "/run/credentials/ncps.service/netrc" else null;
+          cache = {
+            hostName = config.networking.hostName;
+            inherit (cfg.sharedCache) maxSize upstream;
+            lru.schedule = cfg.sharedCache.lruSchedule;
+            signNarinfo = false;
+            allowPutVerb = true;
+            requireTrustedSignature = true;
+            trustedUploadKeys = [ cfg.sharedCache.publicKey ];
+          };
+        };
+        systemd.services.ncps = {
+          requires = [ "docker.service" ];
+          wants = lib.optional orancEnabled "oranc.service";
+          after = [
+            "docker.service"
+            "systemd-tmpfiles-setup.service"
+          ]
+          ++ lib.optional orancEnabled "oranc.service";
+          wantedBy = [ "docker.service" ];
+          serviceConfig = {
+            TimeoutStopSec = "10s";
+          }
+          // lib.optionalAttrs (cfg.sharedCache.netrcFile != null) {
+            LoadCredential = [ "netrc:${cfg.sharedCache.netrcFile}" ];
+          };
+        };
+      })
+      (lib.mkIf (bridgeCachePorts != [ ]) {
+        site.reservedPorts = bridgeCachePorts;
         networking.firewall.extraInputRules = ''
-          iifname "docker0" tcp dport ${toString cfg.hostStoreCache.port} accept
-          iifname "br-*" tcp dport ${toString cfg.hostStoreCache.port} accept
+          iifname "docker0" tcp dport ${bridgeCachePortSet} accept
+          iifname "br-*" tcp dport ${bridgeCachePortSet} accept
         '';
-        networking.nftables.tables.site-host-store-cache = {
+        networking.nftables.tables.site-container-caches = {
           family = "inet";
           content = ''
             chain input {
               type filter hook input priority -20; policy accept;
-              iifname != "lo" iifname != "docker0" iifname != "br-*" tcp dport ${toString cfg.hostStoreCache.port} drop
+              iifname != "lo" iifname != "docker0" iifname != "br-*" tcp dport ${bridgeCachePortSet} drop
             }
           '';
         };
