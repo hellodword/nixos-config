@@ -899,7 +899,7 @@ in
         client.succeed("dig +tcp @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
         upstream.succeed("python3 -c " + shlex.quote(
             "import errno, socket; s=socket.socket(); s.settimeout(2); "
-            "result=s.connect_ex(('192.168.1.10',5300)); assert result == errno.ECONNREFUSED, result"
+            "result=s.connect_ex(('192.168.1.10',5300)); assert result in (errno.EAGAIN, errno.ETIMEDOUT), result"
         ))
 
         # Single unbound UDP socket policy switch, ICMP lockdown, and nftables reload.

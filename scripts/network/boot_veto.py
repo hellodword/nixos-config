@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 import time
 
-from mullvad_contract import CT_MARK_HEX, MARK_HEX
+from mullvad_contract import CLIENT4, CLIENT6, CT_MARK_HEX, GATE4, GATE6, INTERFACE, MARK_HEX
 import policy_state
 
 TABLE = "site_boot_veto"
@@ -22,7 +22,7 @@ MODES = ("closed", "lock", "protect")
 CRITICAL_UNITS = ("mullvad-daemon.service", "site-dns.service", "sing-box.service")
 PROBE_DOMAINS = ("cloudflare.com", "doh.pub")
 DEFAULT_DNS_PORT = 5300
-PROBE_TIMEOUT = 15.0
+PROBE_TIMEOUT = 45.0
 LOCAL_MARK_HEX = "0x6c6f636c"
 TAILSCALE_MARK_MASK = "0xff0000"
 TAILSCALE_MARK_HEX = "0x80000"
@@ -81,15 +81,20 @@ table inet {TABLE} {{
 
     if mode == "lock":
         interface = json.dumps(tailscale_interface)
+        tunnel_interface = json.dumps(INTERFACE)
         input_rules.extend([
             f"meta mark & {TAILSCALE_MARK_MASK} == {TAILSCALE_MARK_HEX} accept",
             f"meta mark {{ {MARK_HEX}, {LOCAL_MARK_HEX} }} accept",
             f"ct mark {CT_MARK_HEX} accept",
+            f"iifname {tunnel_interface} ip saddr {GATE4} ip daddr {CLIENT4} icmp type echo-reply accept",
+            f"iifname {tunnel_interface} ip6 saddr {GATE6} ip6 daddr {CLIENT6} icmpv6 type echo-reply accept",
         ])
         output_rules.extend([
             f"meta mark & {TAILSCALE_MARK_MASK} == {TAILSCALE_MARK_HEX} accept",
             f"meta mark {{ {MARK_HEX}, {LOCAL_MARK_HEX} }} accept",
             f"ct state established,related ct mark {CT_MARK_HEX} accept",
+            f"oifname {tunnel_interface} ip saddr {CLIENT4} ip daddr {GATE4} icmp type echo-request accept",
+            f"oifname {tunnel_interface} ip6 saddr {CLIENT6} ip6 daddr {GATE6} icmpv6 type echo-request accept",
         ])
         if tailscale:
             input_rules.extend([
@@ -397,7 +402,9 @@ def reconcile(
     last_reason = "readiness deadline reached"
     while True:
         states = {unit: unit_state_fn(unit) for unit in CRITICAL_UNITS}
-        if not require_protect and any(state not in {"active", "activating", "reloading"} for state in states.values()):
+        if not require_protect and any(
+            state not in {"active", "activating", "reloading", "deactivating"} for state in states.values()
+        ):
             return lock()
         inactive = [unit for unit, state in states.items() if state != "active"]
         if inactive:

@@ -694,8 +694,26 @@ let
           wait "$!"
         fi
         mount_host_path() {
-          local path=$1 entry
-          if [[ -v ro["$path"] ]]; then args+=(--ro-bind "$path" "$path"); fi
+          local path=$1 entry localtime_real zone_rel zone_root
+          if [[ -v ro["$path"] ]]; then
+            if [[ $path == /etc/localtime && -L /etc/localtime ]] &&
+               localtime_real=$(realpath -e -- /etc/localtime 2>/dev/null) &&
+               [[ $localtime_real == */zoneinfo/* ]]; then
+              zone_rel=''${localtime_real##*/zoneinfo/}
+              zone_root=''${localtime_real%"/$zone_rel"}
+              if [[ -n $zone_rel && -d $zone_root ]]; then
+                if [[ ! -v ro[/etc/zoneinfo] && ! -v rw[/etc/zoneinfo] &&
+                      ! -v views[/etc] && ! -v ro[/etc] && ! -v rw[/etc] ]]; then
+                  args+=(--ro-bind "$zone_root" /etc/zoneinfo)
+                fi
+                args+=(--symlink "/etc/zoneinfo/$zone_rel" /etc/localtime)
+              else
+                args+=(--ro-bind "$path" "$path")
+              fi
+            else
+              args+=(--ro-bind "$path" "$path")
+            fi
+          fi
           if [[ -v rw["$path"] ]]; then args+=(--bind "$path" "$path"); fi
           if [[ -v views["$path"] ]]; then
             args+=(--tmpfs "$path")

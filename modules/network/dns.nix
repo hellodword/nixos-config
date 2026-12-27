@@ -124,6 +124,8 @@ in
         chain input {
           type filter hook input priority -20; policy accept;
           iifname != "lo" meta l4proto { tcp, udp } th dport { ${internalPorts} } drop
+          iifname "lo" ct state established,related ip daddr ${resolver4} accept
+          iifname "lo" ct state established,related ip6 daddr ${resolver6} accept
           ip daddr ${resolver4} meta l4proto { tcp, udp } th dport 53 jump clients
           ip6 daddr ${resolver6} meta l4proto { tcp, udp } th dport 53 jump clients
           ip daddr ${resolver4} drop

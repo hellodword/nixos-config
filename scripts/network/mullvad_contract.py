@@ -6,6 +6,7 @@ from pathlib import Path
 _CONTRACT = json.loads(Path(__file__).with_name("mullvad_contract.json").read_text(encoding="utf-8"))
 _PEER = _CONTRACT["peer"]
 
+INTERFACE = _CONTRACT["interface"]
 TUNNEL_TABLE = _CONTRACT["table"]
 MARK_HEX = _CONTRACT["mark"]
 CT_MARK_HEX = _CONTRACT["ctMark"]

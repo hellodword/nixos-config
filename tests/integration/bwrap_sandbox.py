@@ -2031,6 +2031,13 @@ shopt -q promptvars || exit 1
         )
         self.assertEqual(probe_args.env["TZDIR"], f"{config['tzdata']}/share/zoneinfo")
         probe_args.index("--ro-bind", config["mesa"], config["mesa"])
+        localtime = Path("/etc/localtime")
+        if localtime.is_symlink() and "/zoneinfo/" in str(localtime.resolve()):
+            resolved = str(localtime.resolve())
+            zone_rel = resolved.rsplit("/zoneinfo/", 1)[1]
+            zone_root = resolved[: -len(zone_rel) - 1]
+            probe_args.index("--ro-bind", zone_root, "/etc/zoneinfo")
+            probe_args.index("--symlink", f"/etc/zoneinfo/{zone_rel}", "/etc/localtime")
         self.assertIn("wayland-secctx-launch", (output / "bin/sandbox-probe").read_text())
 
         # Per-binary override disabled waylandSocket and changed extraArgs on libexec/kdeconnectd.
@@ -2135,11 +2142,13 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
             [
                 config["real"]["roFileArgs"],
                 "-c",
-                'set -eu; test "$(cat "$1")" = png-bytes; test ! -e "$2"; '
+                'set -eu; test "$(cat "$1")" = png-bytes; '
+                'test ! -e "$(dirname "$1")/secret.json"; '
+                'test ! -e "$2"; '
                 'if touch "$1" 2>/dev/null; then exit 1; fi',
                 "probe",
                 str(live_shot),
-                str(live_secret),
+                str(self.home / ".ssh/config"),
             ],
             cwd=live_brain,
             env=self.env,

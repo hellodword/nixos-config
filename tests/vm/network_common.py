@@ -383,7 +383,7 @@ class NetworkHarness:
 
     def user(self, command, fail=False):
         runner = self.client.fail if fail else self.client.succeed
-        return runner("su -s /bin/sh desktop -c " + shlex.quote(command))
+        return runner("su -s /bin/sh desktop -c " + shlex.quote(command) + " </dev/null")
 
     def http(self, host):
         return self.user("curl --noproxy '*' --max-time 6 -sSf http://" + host + ":18080/check")
@@ -502,7 +502,7 @@ class NetworkHarness:
         assert public["gate"] == public["intent"] == "protect", public
         assert public["underlay"]["interface"] == "eth1", public
         assert json.loads(self.user("net status --waybar"))["class"] == "protected", public
-        self.client.fail("su -s /bin/sh desktop -c 'net lock'")
+        self.user("net lock", fail=True)
         for transport in ("", "+tcp"):
             query = f"dig {transport} +time=2 +tries=1 +short @127.0.0.1 -p 5300 direct.test A"
             self.user(query, fail=True)

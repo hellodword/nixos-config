@@ -207,12 +207,16 @@ def guard(target, *, allow_loopback=False):
     if target == "underlay":
         commands.append(underlay_guard())
     elif target == "off":
+        loopback_addrs = ["::1"]
+        if allow_loopback and (ingress := configuration().get("dnsIngress")):
+            loopback_addrs.append(ingress)
+        addr_expr = loopback_addrs[0] if len(loopback_addrs) == 1 else "{ " + ", ".join(loopback_addrs) + " }"
         commands.append(f"table inet {TABLE} {{")
         for chain in ("input", "output", "forward"):
             loopback = ""
             if allow_loopback and chain != "forward":
                 interface = "iifname" if chain == "input" else "oifname"
-                loopback = f'{interface} "lo" ip6 saddr ::1 ip6 daddr ::1 accept; '
+                loopback = f'{interface} "lo" ip6 saddr {addr_expr} ip6 daddr {addr_expr} accept; '
             commands.append(f"chain {chain} {{ type filter hook {chain} priority -310; policy accept; "
                             f"{loopback}meta nfproto ipv6 counter drop; }}")
         commands.append("}")
@@ -374,6 +378,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
         online = apply_policy()
         if target != "off":
             guard(target)
+        boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
         if tail_active:
             run("systemctl", "start", "tailscaled.service")
         if active("systemd-resolved.service"):
@@ -388,8 +393,6 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
                 wait_tailscale(target != "on")
             step = "verifying protected DNS readiness"
             boot_veto.reconcile_if_managed(root, tailscale=tailscale, underlay_path=underlay.STATE, require_protect=True)
-        else:
-            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
         current["phase"] = "ready"
         policy_state.save(root / "ipv6-state.json", current)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:

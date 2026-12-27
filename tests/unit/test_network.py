@@ -1574,11 +1574,15 @@ class BootVeto(unittest.TestCase):
                 if mode in {"closed", "lock"}:
                     self.assertIn("nd-neighbor-solicit", listed)
                     self.assertIn("mld2-listener-report", listed)
+                if mode == "closed":
+                    self.assertNotIn("wg0-mullvad", listed)
                 if mode == "lock":
                     self.assertIn("0x00080000", listed)
                     self.assertIn("0x6d6f6c65", listed)
                     self.assertIn("0x6c6f636c", listed)
                     self.assertIn("0x00000f41", listed)
+                    self.assertIn("wg0-mullvad", listed)
+                    self.assertIn("10.67.0.1", listed)
                     self.assertEqual("tailscale0" in listed, tailscale)
 
         # Simulate nftables.service reload loading static Closed, then ExecReload re-applying veto-state.nft.
@@ -1860,6 +1864,7 @@ class IPv6Transition(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "activating DNS and proxy configuration"):
             ipv6_mod.transition(self.root, "on", lambda: None, mock.Mock(side_effect=RuntimeError("DNS failed")))
         ipv6_mod.reconcile(self.root)
+        self.assertIn("fd53:53:53::53", nft("list", "table", "inet", ipv6_mod.TABLE).stdout)
         self.assertEqual((ipv6_mod.guard_status(), status()), ("active", 1))
         self.assertEqual((ipv6_mod.mode(self.root), ipv6_mod.state(self.root)["phase"]), ("underlay", "incomplete"))
 
