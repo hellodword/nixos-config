@@ -131,13 +131,14 @@ in
       ];
       systemd.user.services.swayidle.serviceConfig.ExecStart =
         lib.mkForce "${pkgs.swayidle}/bin/swayidle -w timeout 10 '${locker}/bin/desktop-lock' lock '${locker}/bin/desktop-lock' before-sleep '${locker}/bin/desktop-lock'";
-      programs.firejail.enable = true;
+      assertions = [
+        {
+          assertion = !config.programs.firejail.enable;
+          message = "vm-sway must not enable setuid Firejail.";
+        }
+      ];
       home-manager.users.desktop.site.apps.firefoxOnly = true;
       site.android.adb.enable = true;
-      environment.etc."site-test/firejail-profiles.json".source =
-        pkgs.writeText "firejail-profiles.json" (
-          builtins.toJSON config.home-manager.users.desktop.site.sandbox.firejailProfiles
-        );
       environment.systemPackages = [
         pkgs.glib
         pkgs.xdg-utils
@@ -814,12 +815,12 @@ in
         home = "/home/desktop"
         repo = home + "/dev/workspace/sandbox-fixture"
         public = repo + "/ordinary.txt"
-        persist = "/persist/firejail-canary.txt"
+        persist = "/persist/sandbox-canary.txt"
         ssh = home + "/.ssh/sandbox-canary"
         backup = home + "/backups/sandbox-canary"
         gnupg = "/run/user/1000/gnupg/sandbox-canary"
         private = [persist, ssh, backup, repo + "/.secrets/canary", repo + "/keys.txt"]
-        machine.succeed(f"printf firejail-persist-canary > {persist} && chmod 0644 {persist}")
+        machine.succeed(f"test ! -e /run/wrappers/bin/firejail && printf sandbox-persist-canary > {persist} && chmod 0644 {persist}")
         user(
             machine,
             f"git init -q {repo} && mkdir -p ~/.ssh ~/backups ~/Documents ~/Downloads ~/share "
@@ -832,26 +833,19 @@ in
             user(machine, f"test -s {path} && test -r {path}")
 
         firefox_exe = user(machine, 'realpath -e -- "$(command -v firefox)"').strip()
-        launch = user(machine, f"sed -n '/^exec /p' {shlex.quote(firefox_exe)}")
-        argv = shlex.split(launch)
-        assert argv[:2] == ["exec", "/run/wrappers/bin/firejail"], launch
-        (firefox_profile,) = [arg for arg in argv if arg.startswith("--profile=")]
-        user(
-            machine,
-            "${hostPkgs.python3}/bin/python3 -c "
-            + shlex.quote(
-                "import json, pathlib, subprocess\n"
-                "profiles = json.loads(pathlib.Path('/etc/site-test/firejail-profiles.json').read_text())\n"
-                f"assert {firefox_profile!r} == '--profile=' + profiles['firefox'], ({firefox_profile!r}, profiles['firefox'])\n"
-                "for name, profile in sorted(profiles.items()):\n"
-                "    result = subprocess.run(\n"
-                "        ['/run/wrappers/bin/firejail', '--quiet', f'--profile={profile}', '--',\n"
-                f"         '${hostPkgs.coreutils}/bin/test', '!', '-r', '/persist', '-a', '!', '-x', '/persist', '-a', '!', '-e', {persist!r}],\n"
-                "        capture_output=True, text=True,\n"
-                "    )\n"
-                "    assert result.returncode == 0, (name, result.returncode, result.stdout, result.stderr)\n"
-            ),
+        firefox_wrapper = user(machine, f"cat {shlex.quote(firefox_exe)}")
+        assert "/run/wrappers/bin/firejail" not in firefox_wrapper, firefox_wrapper
+        assert "-bwrap-exec" in firefox_wrapper and "/bin/bwrap" in firefox_wrapper, firefox_wrapper
+        firefox_fs_expr = (
+            "function exists(p) { const f = Cc['@mozilla.org/file/local;1'].createInstance(Ci.nsIFile); f.initWithPath(p); return f.exists(); } "
+            f"print(JSON.stringify({{ hidden: ['/persist', {persist!r}, {ssh!r}, {backup!r}, {(repo + '/.secrets/canary')!r}, {(repo + '/keys.txt')!r}, {gnupg!r}].filter(exists), "
+            f"downloads: exists({(home + '/Downloads')!r}), profile: exists({(home + '/.config/mozilla/firefox')!r}) }})); "
+            "quit(0);"
         )
+        firefox_fs = json.loads(
+            user(machine, f"cd {repo} && firefox --xpcshell -e {shlex.quote(firefox_fs_expr)} 2>/dev/null").strip().splitlines()[-1]
+        )
+        assert firefox_fs == {"hidden": [], "downloads": True, "profile": True}, firefox_fs
 
         user(
             machine,

@@ -77,7 +77,6 @@ in
         "ll" = "ls -alF";
         "ls" = "ls --color=auto";
         "7zaencrypt" = "7za -tzip -mem=AES256 -mx9 -p a";
-        "feh" = "feh --scale-down --auto-zoom";
         "bat" = "bat -p";
         "sha3-224sum" = "openssl dgst -sha3-224";
         "sha3-256sum" = "openssl dgst -sha3-256";
@@ -109,15 +108,23 @@ in
         nix-prefetch-patch() {
           nix build --no-link --expr "(import ${pkgs.path} { system = \"${hostSystem}\"; }).fetchpatch { url = \"$1\"; hash = \"sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\"; }"
         }
+        bw() {
+          if [[ -n ''${BW_SESSION-} ]]; then
+            BW_SESSION="$BW_SESSION" command bw "$@"
+          else
+            command bw "$@"
+          fi
+        }
         bw-unlock() {
           local session
-          session="$(bw unlock --raw)" || return "$?"
+          session="$(command bw unlock --raw)" || return "$?"
           [[ -n "$session" ]] || return 1
-          export BW_SESSION="$session"
+          BW_SESSION="$session"
+          export -n BW_SESSION
         }
         bw-lock() {
           local status=0
-          bw lock || status=$?
+          BW_SESSION="''${BW_SESSION-}" command bw lock || status=$?
           unset BW_SESSION
           return "$status"
         }

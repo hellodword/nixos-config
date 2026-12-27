@@ -187,6 +187,8 @@ rec {
             { waylandSocket = true; }
             { xwayland = true; }
             { dbus = { }; }
+            { disableUserns = false; }
+            { roFileArgsUnder = [ "$HOME/.gemini" ]; }
           ];
       invalidConfigRejects =
         builtins.all
@@ -217,7 +219,28 @@ rec {
               secretEnvironment = [ "BW_SESSION" ];
             }
             { appId = ""; }
+            {
+              mode = "hermetic";
+              roFileArgsUnder = [ "$HOME/.gemini" ];
+            }
+            { roFileArgsUnder = [ "/" ]; }
           ];
+      firejailEnableRejected =
+        let
+          eval = import ../home/sandbox.nix {
+            config = home;
+            inherit (pkgs) lib;
+            inherit pkgs;
+            nixosConfig = laptop.config // {
+              programs = (laptop.config.programs or { }) // {
+                firejail = {
+                  enable = true;
+                };
+              };
+            };
+          };
+        in
+        !(builtins.all (a: a.assertion) eval.config.content.assertions);
       waylandTestHelper =
         let
           protocolXml = "${pkgs.wayland-protocols}/share/wayland-protocols/staging/security-context/security-context-v1.xml";
@@ -344,7 +367,6 @@ rec {
           in
           "${wrapper}/bin/${opts.name or "sandbox-probe"}"
         ) modes;
-      profile = pkgs.writeText "sandbox-probe.profile" "quiet\n";
       toolFixture =
         opts:
         import ./tool-sandbox.nix { pkgs = recordedPkgs; } (
@@ -354,20 +376,60 @@ rec {
           }
           // opts
         );
-      firejail =
-        privateEtc:
-        import ./firejail.nix { inherit pkgs; } {
-          package = fixture;
-          inherit profile privateEtc;
-          binaries = [ "sandbox-probe" ];
-          optionalBinaries = [
-            "optional"
-            "missing"
-          ];
-          libexecBinaries = pkgs.lib.optional privateEtc "kdeconnectd";
-          optionalLibexecBinaries = [ "missing" ] ++ pkgs.lib.optional (!privateEtc) "kdeconnectd";
-          arguments = [ "two words" ];
-        };
+      chromeFixture =
+        pkgs.runCommand "google-chrome-fixture-1"
+          {
+            pname = "google-chrome";
+            version = "1";
+          }
+          ''
+            mkdir -p "$out"/{bin,share/applications}
+            ln -s ${pkgs.bash}/bin/bash "$out/bin/google-chrome"
+            ln -s ${pkgs.bash}/bin/bash "$out/bin/google-chrome-stable"
+            cat > "$out/share/applications/google-chrome.desktop" <<EOF
+            [Desktop Entry]
+            Name=Google Chrome
+            Exec=$out/bin/google-chrome-stable %U
+            EOF
+          '';
+      anytypeFixture =
+        pkgs.runCommand "anytype-fixture-1"
+          {
+            pname = "anytype";
+            version = "1";
+          }
+          ''
+            mkdir -p "$out"/{bin,share/applications}
+            ln -s ${pkgs.bash}/bin/bash "$out/bin/anytype"
+            cat > "$out/share/applications/anytype.desktop" <<EOF
+            [Desktop Entry]
+            Name=Anytype
+            Exec=anytype %U
+            EOF
+          '';
+      recordedDesktopEval =
+        (import ../home/sandbox.nix {
+          config = home;
+          inherit (pkgs) lib;
+          nixosConfig = laptop.config;
+          pkgs = recordedPkgs // {
+            google-chrome = chromeFixture;
+            anytype = anytypeFixture;
+          };
+        }).config.content;
+      recordedDesktopPackages = pkgs.buildEnv {
+        name = "recorded-desktop-packages";
+        paths = recordedDesktopEval.home.packages ++ [
+          recordedDesktopEval.services.kdeconnect.content.package
+        ];
+        pathsToLink = [
+          "/bin"
+          "/libexec"
+          "/etc/xdg/autostart"
+          "/share/applications"
+          "/share/dbus-1/services"
+        ];
+      };
       live = {
         inherit storeFile;
         bwrap = "${pkgs.bubblewrap}/bin/bwrap";
@@ -378,6 +440,22 @@ rec {
               project = false;
             }
           );
+          roFileArgs = pkgs.lib.getExe (bwrapLib {
+            package = fixture;
+            mode = "scoped";
+            roFileArgsUnder = [
+              "$HOME/.gemini"
+              "$HOME/.codex/generated_images"
+            ];
+            roBinds = [
+              "$HOME/dev"
+              "$PWD"
+            ];
+            rwBinds = [
+              "$HOME/Pictures"
+              "$HOME/share"
+            ];
+          });
         };
         realDevTools = {
           actionlint = pkgs.lib.getExe realDevToolsSet.actionlint;
@@ -388,7 +466,7 @@ rec {
       };
       contract = pkgs.writeText "sandbox-contract.json" (
         builtins.toJSON {
-          inherit fixture profile;
+          inherit fixture recordedDesktopPackages;
           inherit (live)
             bwrap
             storeFile
@@ -396,22 +474,35 @@ rec {
             realDevTools
             ;
           persistRoot = laptop.config.site.storage.persistRoot;
-          firejailProfiles = home.site.sandbox.firejailProfiles;
+          kdeconnectExecStart = home.systemd.user.services.kdeconnect.Service.ExecStart;
           kdeconnectIndicatorExecStart = home.systemd.user.services.kdeconnect-indicator.Service.ExecStart;
+          kdeconnectAutostartMask = home.xdg.configFile."autostart/org.kde.kdeconnect.daemon.desktop".text;
+          firefoxDirectUserJs = home.xdg.configFile."mozilla/firefox-direct/user.js".text;
+          mimeDefaults = home.xdg.mimeApps.defaultApplications;
+          bashAliases = home.programs.bash.shellAliases;
           userPackages = pkgs.buildEnv {
             name = "sandbox-user-packages";
             paths = builtins.filter (
               pkg:
-              builtins.elem (pkg.pname or (pkgs.lib.getName pkg)) [
+              builtins.elem (pkg.pname or "") [
                 "firefox"
-                "feh"
+                "imv"
                 "libreoffice"
                 "remmina"
                 "kdeconnect-kde"
+                "bitwarden-desktop"
+                "mpv-with-scripts"
+                "sqlitebrowser"
+              ]
+              || builtins.elem (pkg.name or "") [
+                "firefox-origin"
+                "firefox-direct"
+                "bw"
               ]
             ) home.home.packages;
             pathsToLink = [
               "/bin"
+              "/libexec"
               "/etc/xdg/autostart"
               "/share/applications"
               "/share/dbus-1/services"
@@ -441,8 +532,6 @@ rec {
             singBox = pkgs.lib.getExe devTools.sing-box;
           };
           recorded = wrappers recordedPkgs;
-          privateEtc = firejail true;
-          hostEtc = firejail false;
           wrangler = import ./wrangler.nix {
             pkgs = recordedPkgs // {
               wrangler = fixture;
@@ -541,7 +630,7 @@ rec {
         }
       );
     in
-    assert roFullRejects && invalidConfigRejects;
+    assert roFullRejects && invalidConfigRejects && firejailEnableRejected;
     import ../tests/upgrade.nix
       {
         inherit pkgs;

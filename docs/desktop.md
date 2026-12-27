@@ -20,7 +20,7 @@ Sway 的 Super+Shift+P 打开电源菜单，也可运行 `desktop-power`。菜�
 
 有上述工作时，关闭提示框，正常退出应用或等待任务结束，再次打开菜单。菜单不会结束这些进程，也不提供强制继续。检查通过后显示确认，默认选择 Cancel；确认执行前再次检查。进程检查用于提醒仍在运行的工作，不能判断文档是否已保存。重启与关机也遵守 logind 的 inhibitor。
 
-Log out 通过 `swaymsg exit` 注销并返回 SDDM。Super+Shift+E 打开 Sway 原生退出确认。
+Log out、Super+Shift+E 原生退出确认以及会话生命周期监控服务（`sway-session-watch`、`site-session-watch@`）在触发 `swaymsg exit` 或回收图形 target 前，都会先清理 `systemd --user` 与 D-Bus 激活环境中的 `WAYLAND_DISPLAY`、`SWAYSOCK`、`DISPLAY`，防止注销期间迟到的服务激活连接到即将退出的合成器套接字。
 
 注销会结束当前图形会话及其窗口，桌面专属服务、通知和 portal 随会话停止。系统服务和系统级备份任务不随图形注销停止。普通用户服务是否继续取决于其所属 target、其他登录会话和用户管理器生命周期；关闭桌面终端前，应将需要继续运行的任务放入适当的服务中。新桌面重新建立图形环境，应用的恢复能力由应用自身决定。
 
@@ -36,7 +36,7 @@ Sway 在空闲一分钟后锁屏，也可按 Super+semicolon 手动锁屏。两�
 
 ## 桌面密码钱包
 
-Chrome、VS Code 和 Bitwarden Desktop 通过标准 Secret Service 使用 KSecretD。KWallet Manager 可查看和管理条目。默认钱包为 `kdewallet`。钱包密码与系统登录密码一致时，SDDM 通过 PAM 传递解锁凭据，Sway 在显示环境就绪后完成自动解锁。自动登录时需手动解锁钱包。
+Chrome、VS Code、Bitwarden Desktop、Anytype 和 Remmina 通过标准 Secret Service 使用 KSecretD。KWallet Manager 可查看和管理条目。默认钱包为 `kdewallet`。钱包密码与系统登录密码一致时，SDDM 通过 PAM 传递解锁凭据；Sway 在显示环境就绪后先启动 `site-sway.target`（含 `swayidle` 自动锁屏）与壁纸调度，再执行钱包 PAM 解锁并容忍超时或异常，使钱包故障不会阻塞屏幕锁或图形会话启动。自动登录时需手动解锁钱包。
 
 钱包保存在 `~/.local/share/kwalletd/`，偏好保存在可写的 `~/.config/kwalletrc`，两者持久化并纳入 Restic。恢复钱包后使用其原密码解锁；修改系统登录密码后，可在 KWallet Manager 中同步修改钱包密码。
 
@@ -96,7 +96,7 @@ Sway 的快捷键：
 
 `rofi -show calc` 可计算，使用 Rofi 的接受自定义操作键复制结果；`rofi -show emoji` 选择后复制。截图按 `image/png` 写入 Wayland 系统剪贴板。`desktop-shot` 也可在命令行使用。
 
-Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距为零。mpv、feh 和 Emulator 窗口默认浮动。
+Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距为零。mpv、imv 和 Emulator 窗口默认浮动。
 
 每个显示器上的 Waybar 都会高亮本屏当前可见的工作区。点击工作区按钮或按 Super+1…9 切换工作区，在按钮上滚动不会切换。建议使用纯数字编号。数字和自定义名称混用时，按钮可能按文本顺序排列。名称中的 `&`、`<`、`>` 等字符可能导致标签显示异常。
 
@@ -106,7 +106,7 @@ Sway 默认使用标签布局、纵向切分方向和居中标题，窗口间距
 
 Waybar 标题右侧的眼睛按钮可在演示时阻止空闲锁屏，初始关闭；再次点击恢复空闲锁屏。手动锁屏仍然可用。
 
-启用完整桌面应用时，登录 Sway 会在 Firejail 中自动启动 KDE Connect 托盘指示器和后台服务。首次配对时，按 Super+D，在 Rofi 的应用列表中选择「KDE Connect」。有已配对的设备在线时，Waybar 显示图标，可通过托盘菜单操作设备。尚未配对或已配对的设备全部离线时，图标隐藏，指示器继续运行。
+启用完整桌面应用时，登录 Sway 会通过 `systemd --user` 常驻服务（`kdeconnect.service` 与 `kdeconnect-indicator.service`，同时屏蔽 XDG autostart 副本）在无特权 Bubblewrap 沙箱中自动启动 `kdeconnectd` 与托盘指示器；命令行 `kdeconnect-cli` 使用无 Wayland 的轻量 D-Bus 沙箱与守护进程通信。首次配对时，按 Super+D，在 Rofi 的应用列表中选择「KDE Connect」。有已配对的设备在线时，Waybar 显示图标，可通过托盘菜单操作设备。尚未配对或已配对的设备全部离线时，图标隐藏，指示器继续运行。
 
 注销时，Sway 可能先于 KDE Connect 退出。即使指示器和后台进程都已退出、托盘注册也已清除，systemd 仍可能将相应的用户服务标记为失败。
 
@@ -122,9 +122,9 @@ Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个�
 
 VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化，并启用 `remote.containers.mountWaylandSocket = true` 向 Dev Containers 转发宿主 Wayland 套接字。
 
-Sway 下的 VS Code、Bitwarden Desktop 和 Anytype 通过共享包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以 XWayland 模式运行（`unset NIXOS_OZONE_WL` 并注入 `--ozone-platform=x11`），同时显式设置 `GTK_IM_MODULE=fcitx` 并将 `GTK_IM_MODULE_FILE` 指向由 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 XWayland 的 Electron 进程必须附带上述 GTK3 模块配置才能在普通环境与 Firejail 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden、Anytype 输入框）。
+Sway 下的宿主 VS Code 通过包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以宿主 XWayland 模式运行，而沙箱化的 Bitwarden Desktop 和 Anytype 在各自的 Bubblewrap 沙箱内通过私有 `xwayland-satellite`（在私有 `/tmp` tmpfs 下建立 `01777` `/tmp/.X11-unix` 与一次性 128-bit `MIT-MAGIC-COOKIE-1` `/tmp/.Xauthority`）运行；两者均取消 `NIXOS_OZONE_WL`、注入 `--ozone-platform=x11`，并显式设置 `GTK_IM_MODULE=fcitx` 以及指向 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache` 的 `GTK_IM_MODULE_FILE`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 X11 的 Electron 进程必须附带上述 GTK3 模块配置才能在宿主环境与独立 `xwayland-satellite` 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden、Anytype 输入框）。
 
-该 XWayland 分支用于规避 Chromium `< 158.0.8106.0` 在 Sway + Fcitx5 下的原生 Wayland 启动竞态：窗口首次获得焦点时，Fcitx5 发送的输入法激活事件可能早于 Sway 下发的首份 XKB keymap 到达，触发 `xkb_state_update_mask()` 空指针崩溃（[Chromium commit `564344ab9eb8`](https://github.com/chromium/chromium/commit/564344ab9eb89b305366e60b4b4f8ab2f70e791c)，自 `158.0.8106.0` 起包含修复；当前锁定的 Electron 43 内置 `Chrome/150.0.7871.250`）。待对应应用的内置 Chromium 升级至 `158.0.8106.0` 及以上后可切回原生 Wayland。
+该 XWayland 分支用于规避 Chromium `< 158.0.8106.0` 在 Sway + Fcitx5 下的原生 Wayland 启动竞态：窗口首次获得焦点时，Fcitx5 发送的输入法激活事件可能早于 Sway 下发的首份 XKB keymap 到达，触发 `xkb_state_update_mask()` 空指针崩溃（[Chromium commit `564344ab9eb8`](https://github.com/chromium/chromium/commit/564344ab9eb89b305366e60b4b4f8ab2f70e791c)，自 `158.0.8106.0` 起包含修复；当前锁定的 Electron 内置 Chromium 仍低于 `158.0.8106.0`）。待对应应用的内置 Chromium 升级至 `158.0.8106.0` 及以上后可切回原生 Wayland。
 
 ## 音频与触控板
 
@@ -211,7 +211,7 @@ Kitty 中 Ctrl+Shift+N / Ctrl+Shift+T 从当前目录打开新窗口 / 标签。
 
 Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与 [home/cli-packages.nix](../home/cli-packages.nix)，开发容器、临时端口转发与隔离应用包装器集中在 [home/containers.nix](../home/containers.nix)。其中 `net logs` 与 `sing-box-log` 查看网络服务日志，`sing-box-config` 查看已生成的运行配置。
 
-先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将会话 token 留在当前 shell 的 `BW_SESSION`。`bw-lock` 清理变量并锁定 CLI。token 不写入命令历史或提示符，也不会传给提示符的 Git 查询和 zoxide。
+先用 `bw login` 登录账户，再调用 `bw-unlock` 解锁并将 token 保存在当前交互式 shell 的非导出变量 `BW_SESSION`（`export -n BW_SESSION`）。这种设计既保留提示符中的 `[BW]` 标记，又使普通子进程无法从继承环境中读取该 token；`bw` shell 包装函数仅在调用 `bw` CLI 时单次透传 `BW_SESSION`，再由沙箱包装器通过一次性密封 `memfd` 注入并在 `exec` 前关闭描述符。`bw-lock` 锁定 CLI 并清理 `BW_SESSION`。
 
 `nix-locate bin/rg` 可在离线索引中查询提供该文件的包。
 
@@ -225,26 +225,26 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 ## 应用隔离
 
-下列应用的常规启动入口经过 Firejail，访问范围由 [home/sandbox.nix](../home/sandbox.nix) 中的 profile 配置：
+桌面与配套 CLI 应用统一使用无特权 Bubblewrap 沙箱（[nix/bwrap.nix](../nix/bwrap.nix) 与 [home/sandbox.nix](../home/sandbox.nix)）：Wayland 连接经 `wayland-secctx-launch` 建立 `wp_security_context_v1` 隔离上下文并持有 `close_fd` 至沙箱退出，会话 D-Bus 经按应用最小授权的 `xdg-dbus-proxy` 过滤，X11 Electron 应用使用沙箱私有的 `xwayland-satellite`，各应用的挂载范围按需声明：
 
-| 应用 | 可用的个人文件范围 |
+| 应用 | 可用的个人文件与能力边界 |
 | --- | --- |
-| Firefox | 自身配置、缓存和下载目录；浏览器保持自身沙箱 |
-| Chrome | 可打开工作目录中的 PDF，并通过文件选择器上传文档和图片；浏览器保持自身沙箱 |
-| Bitwarden Desktop | 客户端配置；通过受限 D-Bus 访问桌面密钥环、输入法和文件选择器 |
-| Bitwarden CLI | CLI 配置和下载目录，导出文件可写到下载目录 |
-| mpv | 可播放工作目录、共享目录和个人媒体目录中的文件；截图保存到图片目录 |
-| feh | 可查看工作目录、共享目录及个人图片，也可打开 `~/.codex/generated_images` 与 `~/.gemini/{antigravity-cli,antigravity}/brain` 会话目录中的图片文件 |
-| SQLite Browser | 应用配置和文档目录 |
-| KDE Connect | 自身配置、下载目录和 `~/share`，允许局域网配对与传输 |
-| LibreOffice | 自身配置、文档、下载、图片、桌面与 `~/share` 可写，`~/dev` 只读；应用离线运行 |
-| Anytype | 自身配置与文档、下载目录 |
-| Remmina | 自身配置、只读 `~/.ssh` 与下载目录；SSH 公私钥用于远程连接认证 |
+| Firefox / `firefox-origin` / `firefox-direct` | 默认与 `origin` 共享 `~/.config/mozilla/firefox`、`~/.cache/mozilla/firefox` 与 `~/Downloads`；`firefox-direct` 使用独立持久化的 `~/.config/mozilla/firefox-direct` 与 `~/.cache/mozilla/firefox-direct`，两者互不可见；保留浏览器内部嵌套 userns 内容沙箱 |
+| Chrome / `google-chrome-direct` | 默认读写 `~/.config/google-chrome`、`~/.cache/google-chrome`，`google-chrome-direct` 读写独立的 `~/.config/google-chrome-direct` 与 `~/.cache/google-chrome-direct`；另共享 `~/.pki`、`~/Downloads`、`~/Documents`、`~/Pictures`、`~/share` 可写与 `~/dev` 只读，保留内部嵌套 userns 沙箱 |
+| Bitwarden Desktop | 私有 `xwayland-satellite`；读写 `~/.config/Bitwarden` 与 `~/Downloads`，通过受限 D-Bus 访问桌面密钥环、输入法、通知和 portal |
+| Bitwarden CLI (`bw`) | 纯 CLI 沙箱（无 Wayland/D-Bus/GPU），读写 `~/.config/Bitwarden CLI` 与 `~/Downloads`，`BW_SESSION` 经一次性密封 `memfd` 注入 |
+| mpv | 原生 Wayland；`~/dev` 与当前工作目录只读，`~/.config/mpv`、`~/.local/state/mpv`、个人媒体/文档/下载目录与 `~/share` 可写 |
+| imv | 原生 Wayland 离线看图工具（默认关联 PNG/JPEG）；`~/dev`、`~/.config/imv` 与当前工作目录只读，`~/Pictures`、`~/Downloads`、`~/Documents` 与 `~/share` 可写；命令行显式传入 `~/.gemini` 或 `~/.codex/generated_images` 下的单个图片文件时，仅将该目标文件单文件只读挂载，同目录其余文件不可见 |
+| SQLite Browser | 原生 Wayland 离线运行；`~/.config/sqlitebrowser`、`~/Documents`、`~/Downloads`、`~/share` 及安全工作目录可写（支持 SQLite `-wal`/`-shm` 旁路文件） |
+| KDE Connect | `kdeconnectd` 开放局域网通信与 `~/.config/kdeconnect`、`~/.local/share/kdeconnect`、`~/Downloads`、`~/share`；`kdeconnect-indicator` 与图形辅助工具无直接网络，经 D-Bus 与守护进程通信；`kdeconnect-cli` 为无 Wayland 的轻量 D-Bus 沙箱 |
+| LibreOffice | 原生 Wayland 离线运行；`~/.config/libreoffice`、`~/Documents`、`~/Downloads`、`~/Pictures`、`~/Desktop` 与 `~/share` 可写，`~/dev` 只读 |
+| Anytype | 私有 `xwayland-satellite`；读写 `~/.config/anytype`、`~/Documents` 与 `~/Downloads` |
+| Remmina | 原生 Wayland；读写 `~/.config/remmina`、`~/.local/share/remmina`、`~/.config/freerdp`、`~/Downloads` 与 `~/share`，只读挂载 `~/.ssh` 供远程连接认证 |
 
-Chrome、feh、mpv 和 LibreOffice 都能读取 `~/dev`，在沙箱内该目录为只读；需要保存修改时，可另存到 `~/share` 或下载目录。feh 对 `~/.codex/generated_images` 及 Antigravity 会话图片文件同样只读。`~/share` 可用于临时交接其他位置的文件。命令行接受白名单内的相对路径和绝对路径，含空格的路径用引号包裹；桌面入口使用同一访问范围。
+Chrome、imv、mpv 和 LibreOffice 都能读取 `~/dev`，在沙箱内该目录为只读（同时自动遮蔽仓库内的 `.secrets`、`keys.txt`、`*.key` 等敏感路径）；需要保存修改时，可另存到 `~/share` 或下载目录。`~/share` 可用于临时交接其他位置的文件。命令行接受已授权范围内的相对路径和绝对路径，含空格的路径用引号包裹；桌面 `.desktop` 与 D-Bus `.service` 入口重写指向同一沙箱包装器。
 
-`/run/current-system` 保留为 NixOS 共享资源入口，供 GTK 读取输入法模块缓存、主题和其他声明式资源。持久化目录通过正常的 home 路径使用，直接访问 `persistRoot` 受到限制。图形应用按需获得输入法、通知、文件选择器及密钥环的 D-Bus 通信权限。VS Code Dev Containers 和 Kitty 使用常规启动方式，保留开发环境访问能力。
+`/run/current-system`、`/etc/fonts`、`/etc/xdg` 与字体/图标/光标主题闭包只读挂载为共享桌面资源入口。持久化目录通过正常的 home 路径按应用显式挂载，`/persist` 及未授权的浏览器、钱包、SSH/GPG 与编码 Agent 目录一律隔离。图形应用仅获得其声明的输入法、通知、portal（限定 `/org/freedesktop/portal/desktop/{request,session}/*`）或密钥环 D-Bus 权限。宿主 VS Code 与 Kitty 使用常规启动方式，保留开发环境访问能力。
 
-这些入口用于限制应用对会话资源的访问；用户仍可显式启动 Nix store 中的原始程序。文件选择器可选择的实际范围由 profile 的文件系统视图决定。需要扩展某个应用的访问目录时，调整对应 profile，按实际用途开放路径。
+文件选择器可选择的实际范围由各应用 `scoped` 沙箱的文件系统视图与文档 portal 共同决定。需要扩展某个应用的访问目录时，在 [home/sandbox.nix](../home/sandbox.nix) 中调整对应包装器的 `roBinds` 或 `rwBinds`。
 
 Safe Eyes、显示器适配等后台服务使用 systemd 的文件系统与权限限制；对应服务只看到各自配置目录。组件选择及服务边界见[权限边界](architecture.md#权限边界)。

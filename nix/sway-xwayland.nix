@@ -9,9 +9,10 @@ let
   # 564344ab9eb89b305366e60b4b4f8ab2f70e791c, earliest release 158.0.8106.0).
   #
   # Because Sway unsets GTK_IM_MODULE so native Wayland clients use zwp_text_input_v3,
-  # routing Electron through XWayland (--ozone-platform=x11) must also export
-  # GTK_IM_MODULE=fcitx and GTK_IM_MODULE_FILE so the X11 GTK3 Fcitx5 bridge loads
-  # inside both host and Firejail environments.
+  # routing unsandboxed host Electron apps (programs.vscode) through XWayland
+  # (--ozone-platform=x11) must also export GTK_IM_MODULE=fcitx and GTK_IM_MODULE_FILE
+  # so the X11 GTK3 Fcitx5 bridge loads cleanly. Sandboxed Electron apps run in
+  # private bwrap xwayland-satellite instances instead.
   #
   # Retire per package only after inspecting the built binary (`strings ... | grep Chrome/`)
   # confirms Chrome >= 158.0.8106.0 (or an explicit nixpkgs backport) and verifying Fcitx5

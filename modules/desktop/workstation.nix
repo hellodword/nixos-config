@@ -236,7 +236,15 @@ in
         serviceConfig = {
           Type = "exec";
           ExecStart = "${pkgs.util-linux}/bin/waitpid --exited %i";
-          ExecStopPost = "${pkgs.systemd}/bin/systemctl --user --no-block stop graphical-session.target site-sway.target";
+          ExecStopPost = [
+            "-${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY"
+          ]
+          ++ lib.optional (
+            config.services.dbus.implementation == "dbus"
+          ) "-${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY="
+          ++ [
+            "${pkgs.systemd}/bin/systemctl --user --no-block stop graphical-session.target site-sway.target"
+          ];
         };
       };
       desktop-health = {
@@ -267,7 +275,15 @@ in
         unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=sway:X-Sway";
         serviceConfig = {
           ExecStart = "${swayPackage}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
-          ExecStopPost = "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target";
+          ExecStopPost = [
+            "-${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY"
+          ]
+          ++ lib.optional (
+            config.services.dbus.implementation == "dbus"
+          ) "-${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY="
+          ++ [
+            "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target"
+          ];
         };
       };
       waybar = lib.mkIf cfg.sway.enable (

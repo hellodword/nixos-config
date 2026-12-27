@@ -14,7 +14,6 @@ in
   options.site.productivity.enable = lib.mkEnableOption "desktop productivity applications";
   config = lib.mkMerge [
     (lib.mkIf config.site.productivity.enable {
-      programs.firejail.enable = true;
       nixpkgs.config.allowUnfreePackages = [
         "anytype"
         "anytype-heart"

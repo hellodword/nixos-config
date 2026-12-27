@@ -6,9 +6,7 @@
   ...
 }:
 let
-  profiles = "${pkgs.firejail}/etc/firejail";
-  wrap = import ../nix/firejail.nix { inherit pkgs; };
-  swayXwayland = import ../nix/sway-xwayland.nix { inherit pkgs; };
+  bwrap = import ../nix/bwrap.nix { inherit pkgs; };
   apps = (nixosConfig.site.apps.enable or false) && !(config.site.apps.firefoxOnly or false);
   firefoxEnabled = (nixosConfig.site.apps.enable or false) || (config.site.apps.firefoxOnly or false);
   productivity = nixosConfig.site.productivity.enable or false;
@@ -21,240 +19,293 @@ let
     "kdeconnect-sms"
     "kdeconnectd"
   ];
-  common = extra: ''
-    blacklist ${nixosConfig.site.storage.persistRoot}
-    whitelist /run/current-system
-    include ${profiles}/whitelist-run-common.inc
-    ${extra}
-  '';
-  profile =
-    name: extra:
-    pkgs.writeText "${name}.profile" (
-      common extra
-      + ''
-        include ${profiles}/${name}.profile
-      ''
-    );
-  desktopBus = ''
-    ignore dbus-user none
-    dbus-user filter
-    dbus-user.talk org.fcitx.Fcitx5
-    dbus-user.talk org.freedesktop.IBus
-    dbus-user.talk org.freedesktop.portal.*
-    dbus-user.talk org.freedesktop.Notifications
-  '';
-  keyring = "dbus-user.talk org.freedesktop.secrets\n";
-  geminiImageRules = lib.concatStringsSep "\n" (
-    lib.concatMap
-      (
-        dir:
-        map (ext: "whitelist \${HOME}/.gemini/${dir}/*.${ext}") [
-          "png"
-          "jpg"
-          "jpeg"
-          "webp"
-          "gif"
-        ]
-      )
+  etcSource = name: toString (nixosConfig.environment.etc.${name}.source or "");
+  desktopSandboxResources = pkgs.writeText "desktop-sandbox-resources" (
+    lib.concatStringsSep "\n" (
       [
-        "antigravity-cli/brain/*"
-        "antigravity-cli/brain/*/.user_uploaded"
-        "antigravity/brain/*"
-        "antigravity/brain/*/.user_uploaded"
+        (etcSource "fonts")
+        (etcSource "gtk-2.0/gtkrc")
+        (etcSource "xdg/gtk-3.0/settings.ini")
+        (etcSource "xdg/gtk-4.0/settings.ini")
+        (etcSource "xdg/kdeglobals")
       ]
+      ++ map toString (nixosConfig.fonts.packages or [ ])
+      ++ map toString (nixosConfig.fonts.fontconfig.confPackages or [ ])
+    )
   );
-  generatedProfiles = {
-    firefox = profile "firefox" desktopBus;
-    google-chrome = profile "google-chrome" (
-      desktopBus
-      + keyring
-      + ''
-        noblacklist ''${DOCUMENTS}
-        noblacklist ''${PICTURES}
-        mkdir ''${HOME}/dev
-        mkdir ''${HOME}/share
-        mkdir ''${HOME}/.pki
-        mkdir ''${HOME}/.config/google-chrome-direct
-        mkdir ''${HOME}/.cache/google-chrome-direct
-        whitelist ''${HOME}/dev
-        read-only ''${HOME}/dev
-        whitelist ''${HOME}/share
-        whitelist ''${DOCUMENTS}
-        whitelist ''${PICTURES}
-        whitelist ''${HOME}/.config/google-chrome-direct
-        whitelist ''${HOME}/.cache/google-chrome-direct
-      ''
-    );
-    kdeconnect = pkgs.writeText "kdeconnect.profile" (common ''
-      ${desktopBus}
-      dbus-user.own org.kde.kdeconnect.*
-      dbus-user.own org.kde.kdeconnect-indicator
-      dbus-user.talk org.kde.StatusNotifierWatcher
-      dbus-system none
-      caps.drop all
-      nonewprivs
-      noroot
-      seccomp
-      private-dev
-      private-tmp
-      private-etc @tls-ca,@x11,hosts,resolv.conf,nsswitch.conf,passwd,group,machine-id,localtime
-      restrict-namespaces
-      protocol unix,inet,inet6,netlink
-      rmenv SSH_AUTH_SOCK
-      noblacklist ''${HOME}/.config/kdeconnect
-      mkdir ''${HOME}/.config/kdeconnect
-      mkdir ''${DOWNLOADS}
-      mkdir ''${HOME}/share
-      whitelist ''${HOME}/.config/kdeconnect
-      whitelist ''${DOWNLOADS}
-      whitelist ''${HOME}/share
-      include ${profiles}/whitelist-common.inc
-      include ${profiles}/whitelist-runuser-common.inc
-      include ${profiles}/whitelist-var-common.inc
-      include ${profiles}/disable-common.inc
-      include ${profiles}/disable-programs.inc
-      blacklist ''${HOME}/.ssh
-      blacklist ''${HOME}/.gnupg
-      blacklist ''${HOME}/.codex
-      blacklist ''${HOME}/dev
-      blacklist /var/run/docker.sock
-      blacklist /run/docker.sock
-    '');
-    bitwarden = profile "bitwarden" (desktopBus + keyring);
-    bitwarden-cli = pkgs.writeText "bitwarden-cli.profile" ''
-      blacklist ${nixosConfig.site.storage.persistRoot}
-      noblacklist ''${HOME}/.config/Bitwarden CLI
-      mkdir ''${HOME}/.config/Bitwarden CLI
-      whitelist ''${HOME}/.config/Bitwarden CLI
-      whitelist ''${DOWNLOADS}
-      include ${profiles}/whitelist-common.inc
-      include ${profiles}/disable-common.inc
-      caps.drop all
-      nonewprivs
-      noroot
-      seccomp
-      private-dev
-      private-tmp
-      private-etc @tls-ca
-      restrict-namespaces
-      protocol unix,inet,inet6
-      dbus-user none
-      dbus-system none
-    '';
-    mpv = profile "mpv" (
-      desktopBus
-      + ''
-        mkdir ''${HOME}/dev
-        mkdir ''${HOME}/share
-        whitelist ''${HOME}/dev
-        read-only ''${HOME}/dev
-        whitelist ''${HOME}/share
-      ''
-    );
-    feh = profile "feh" ''
-      noblacklist ''${HOME}/.gemini
-      mkdir ''${HOME}/dev
-      mkdir ''${HOME}/share
-      mkdir ''${HOME}/.codex/generated_images
-      whitelist ''${HOME}/dev
-      read-only ''${HOME}/dev
-      whitelist ''${HOME}/share
-      whitelist ''${HOME}/.codex/generated_images
-      read-only ''${HOME}/.codex/generated_images
-      ${geminiImageRules}
-      read-only ''${HOME}/.gemini
-      whitelist ''${HOME}/.config/feh
-      whitelist ''${PICTURES}
-      whitelist ''${DOWNLOADS}
-      whitelist ''${DOCUMENTS}
-      include ${profiles}/whitelist-common.inc
-    '';
-    sqlitebrowser = profile "sqlitebrowser" desktopBus;
-    libreoffice = profile "libreoffice" ''
-      ${desktopBus}
-      rmenv SSH_AUTH_SOCK
-      net none
-      protocol unix
-      ignore protocol
-      ignore netfilter
-      ignore noblacklist ''${HOME}/.gnupg
-      blacklist ''${HOME}/.gnupg
-      blacklist ''${HOME}/.ssh
-      blacklist ''${HOME}/.codex
-      mkdir ''${HOME}/.config/libreoffice
-      mkdir ''${HOME}/share
-      mkdir ''${HOME}/dev
-      whitelist ''${HOME}/.config/libreoffice
-      whitelist ''${DOCUMENTS}
-      whitelist ''${DOWNLOADS}
-      whitelist ''${PICTURES}
-      whitelist ''${DESKTOP}
-      whitelist ''${HOME}/share
-      whitelist ''${HOME}/dev
-      read-only ''${HOME}/dev
-      include ${profiles}/whitelist-common.inc
-      include ${profiles}/whitelist-runuser-common.inc
-    '';
-    anytype = pkgs.writeText "anytype.profile" (
-      common (
-        desktopBus
-        + keyring
-        + ''
-
-          noblacklist ''${HOME}/.config/anytype
-          mkdir ''${HOME}/.config/anytype
-          whitelist ''${HOME}/.config/anytype
-          whitelist ''${DOCUMENTS}
-          whitelist ''${DOWNLOADS}
-          include ${profiles}/electron-common-hardened.inc.profile
-          include ${profiles}/electron-common.profile
-        ''
-      )
-    );
-    remmina = profile "remmina" (
-      desktopBus
-      + keyring
-      + ''
-
-        dbus-user.own org.remmina.Remmina
-        dbus-user.talk org.kde.StatusNotifierWatcher
-        mkdir ''${HOME}/.config/remmina
-        mkdir ''${HOME}/.local/share/remmina
-        mkdir ''${HOME}/.config/freerdp
-        noblacklist ''${HOME}/.config/freerdp
-        whitelist ''${HOME}/.config/remmina
-        whitelist ''${HOME}/.local/share/remmina
-        whitelist ''${HOME}/.config/freerdp
-        whitelist ''${HOME}/.ssh
-        read-only ''${HOME}/.ssh
-        whitelist ''${DOWNLOADS}
-        include ${profiles}/whitelist-common.inc
-      ''
-    );
+  cursorPackage =
+    if (config.home.pointerCursor.enable or false) then
+      (config.home.pointerCursor.package or null)
+    else
+      null;
+  chromiumPolicySource =
+    nixosConfig.environment.etc."chromium/policies/managed/extra.json".source or null;
+  desktopStorePaths = [
+    desktopSandboxResources
+    pkgs.kdePackages.breeze-icons
+    pkgs.adwaita-icon-theme
+  ]
+  ++ lib.optional (cursorPackage != null) cursorPackage;
+  desktopRoBinds = [
+    "/run/current-system"
+    "/etc/fonts"
+    "/etc/xdg"
+    "/etc/static/xdg"
+    "/etc/profiles"
+    "$HOME/.config/fontconfig"
+    "$HOME/.config/gtk-2.0"
+    "$HOME/.config/gtk-3.0"
+    "$HOME/.config/gtk-4.0"
+    "$HOME/.config/kdeglobals"
+    "$HOME/.config/dconf"
+  ];
+  basicDesktopDbus = {
+    portal = true;
+    talk = [
+      "org.fcitx.Fcitx5"
+      "org.freedesktop.Notifications"
+    ];
   };
-  firefox = wrap {
+  secretDesktopDbus = {
+    portal = true;
+    talk = [
+      "org.fcitx.Fcitx5"
+      "org.freedesktop.Notifications"
+      "org.freedesktop.secrets"
+    ];
+  };
+  firefoxDbus = basicDesktopDbus // {
+    own = [
+      "org.mozilla.firefox.*"
+      "org.mpris.MediaPlayer2.firefox.*"
+    ];
+  };
+  chromeDbus = secretDesktopDbus // {
+    own = [ "org.mpris.MediaPlayer2.chromium.*" ];
+  };
+  withWrappedOverrides =
+    overrides:
+    lib.foldlAttrs (
+      acc: name: value:
+      acc
+      // {
+        ${name} = value;
+        ".${name}-wrapped" = value;
+      }
+    ) { } overrides;
+
+  firefox = bwrap.wrapDesktop {
     package = config.programs.firefox.finalPackage;
     binaries = [ "firefox" ];
-    profile = generatedProfiles.firefox;
+    appId = "org.mozilla.firefox";
+    network = true;
+    disableUserns = false;
+    waylandSocket = true;
+    audioSocket = true;
+    gpuDevices = true;
+    extraEnvironment.MOZ_ENABLE_WAYLAND = "1";
+    dbus = firefoxDbus;
+    roBinds = desktopRoBinds;
+    rwBinds = [
+      "$HOME/.config/mozilla/firefox"
+      "$HOME/.cache/mozilla/firefox"
+      "$HOME/Downloads"
+    ];
+    storePaths = desktopStorePaths;
   };
-  chrome = wrap {
+  firefoxDirectBackend = bwrap {
+    package = config.programs.firefox.finalPackage;
+    name = "firefox";
+    executable = "firefox";
+    mode = "scoped";
+    appId = "org.mozilla.firefox.direct";
+    network = true;
+    disableUserns = false;
+    waylandSocket = true;
+    audioSocket = true;
+    gpuDevices = true;
+    passEnvironment = [
+      "TZ"
+      "XDG_CACHE_HOME"
+    ];
+    extraEnvironment = {
+      MOZ_ENABLE_WAYLAND = "1";
+      TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+    };
+    dbus = firefoxDbus;
+    roBinds = desktopRoBinds ++ [ "/etc/localtime" ];
+    rwBinds = [
+      "$HOME/.config/mozilla/firefox-direct"
+      "$HOME/.cache/mozilla/firefox-direct"
+      "$HOME/Downloads"
+    ];
+    storePaths = desktopStorePaths ++ [ pkgs.tzdata ];
+  };
+
+  chromeRoBinds = desktopRoBinds ++ [
+    "/etc/chromium"
+    "/etc/static/chromium"
+    "$HOME/dev"
+  ];
+  chromeStorePaths =
+    desktopStorePaths ++ lib.optional (chromiumPolicySource != null) chromiumPolicySource;
+  chrome = bwrap.wrapDesktop {
     package = pkgs.google-chrome;
-    arguments = [ "--password-store=gnome-libsecret" ];
     binaries = [ "google-chrome" ];
     optionalBinaries = [ "google-chrome-stable" ];
-    profile = generatedProfiles.google-chrome;
+    appId = "com.google.Chrome";
+    network = true;
+    disableUserns = false;
+    waylandSocket = true;
+    audioSocket = true;
+    gpuDevices = true;
+    extraArgs = [ "--password-store=gnome-libsecret" ];
+    extraEnvironment.NIXOS_OZONE_WL = "1";
+    dbus = chromeDbus;
+    roBinds = chromeRoBinds;
+    rwBinds = [
+      "$HOME/.config/google-chrome"
+      "$HOME/.cache/google-chrome"
+      "$HOME/.pki"
+      "$HOME/Downloads"
+      "$HOME/Documents"
+      "$HOME/Pictures"
+      "$HOME/share"
+    ];
+    storePaths = chromeStorePaths;
   };
-  kdeconnect = wrap {
+  chromeDirectBackend = bwrap {
+    package = pkgs.google-chrome;
+    name = "google-chrome";
+    executable = "google-chrome";
+    mode = "scoped";
+    appId = "com.google.Chrome.direct";
+    network = true;
+    disableUserns = false;
+    waylandSocket = true;
+    audioSocket = true;
+    gpuDevices = true;
+    extraArgs = [ "--password-store=gnome-libsecret" ];
+    passEnvironment = [ "TZ" ];
+    extraEnvironment = {
+      NIXOS_OZONE_WL = "1";
+      TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+    };
+    dbus = chromeDbus;
+    roBinds = chromeRoBinds ++ [ "/etc/localtime" ];
+    rwBinds = [
+      "$HOME/.config/google-chrome-direct"
+      "$HOME/.cache/google-chrome-direct"
+      "$HOME/.pki"
+      "$HOME/Downloads"
+      "$HOME/Documents"
+      "$HOME/Pictures"
+      "$HOME/share"
+    ];
+    storePaths = chromeStorePaths ++ [ pkgs.tzdata ];
+  };
+
+  kdeconnectRwBinds = [
+    "$HOME/.config/kdeconnect"
+    "$HOME/.local/share/kdeconnect"
+    "$HOME/Downloads"
+    "$HOME/share"
+  ];
+  kdeconnect = bwrap.wrapDesktop {
     package = pkgs.kdePackages.kdeconnect-kde;
     binaries = kdeconnectBinaries;
     # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
     optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
     optionalLibexecBinaries = [ "kdeconnectd" ];
-    profile = generatedProfiles.kdeconnect;
+    appId = "org.kde.kdeconnect.app";
+    network = false;
+    waylandSocket = true;
+    gpuDevices = true;
+    audioSocket = false;
+    dbus = {
+      portal = true;
+      talk = [
+        "org.fcitx.Fcitx5"
+        "org.freedesktop.Notifications"
+        "org.kde.kdeconnect"
+        "org.kde.kdeconnect.*"
+      ];
+    };
+    roBinds = desktopRoBinds;
+    rwBinds = kdeconnectRwBinds;
+    storePaths = desktopStorePaths;
+    binaryOverrides = withWrappedOverrides {
+      kdeconnectd = {
+        appId = "org.kde.kdeconnect.daemon";
+        network = true;
+        waylandSocket = true;
+        audioSocket = true;
+        gpuDevices = false;
+        dbus = {
+          portal = true;
+          talk = [
+            "org.freedesktop.Notifications"
+            "org.mpris.MediaPlayer2.*"
+          ];
+          own = [
+            "org.kde.kdeconnect"
+            "org.kde.kdeconnect.*"
+          ];
+        };
+        rwBinds = kdeconnectRwBinds;
+      };
+      kdeconnect-indicator = {
+        appId = "org.kde.kdeconnect.indicator";
+        network = false;
+        waylandSocket = true;
+        gpuDevices = true;
+        audioSocket = false;
+        dbus = {
+          portal = true;
+          talk = [
+            "org.fcitx.Fcitx5"
+            "org.freedesktop.Notifications"
+            "org.kde.StatusNotifierWatcher"
+            "org.kde.kdeconnect"
+            "org.kde.kdeconnect.*"
+          ];
+          own = [
+            "org.kde.kdeconnect-indicator"
+            "org.kde.StatusNotifierItem.*"
+          ];
+        };
+        rwBinds = kdeconnectRwBinds;
+      };
+      kdeconnect-cli = {
+        appId = "org.kde.kdeconnect.cli";
+        network = false;
+        waylandSocket = false;
+        gpuDevices = false;
+        audioSocket = false;
+        roBinds = [ "/etc/localtime" ];
+        rwBinds = [
+          "$HOME/Downloads"
+          "$HOME/share"
+        ];
+        storePaths = [ pkgs.tzdata ];
+        dbus = {
+          talk = [
+            "org.kde.kdeconnect"
+            "org.kde.kdeconnect.*"
+          ];
+        };
+      };
+    };
   };
+
   directBrowser =
-    name: command:
-    pkgs.writeShellScriptBin name ''
+    {
+      name,
+      backend,
+      command,
+      preLaunch ? "",
+    }:
+    (pkgs.writeShellScriptBin name ''
       dns=()
       while [[ "''${1:-}" == --dns ]]; do
         if [[ $# -lt 2 ]]; then
@@ -275,6 +326,7 @@ let
         echo "$message" >&2
         exit 1
       fi
+      ${preLaunch}
       /run/current-system/sw/bin/net direct "''${dns[@]}" -- ${command} "$@" || {
         status=$?
         if [[ ! -t 2 ]]; then
@@ -282,33 +334,51 @@ let
         fi
         exit "$status"
       }
-    '';
+    '').overrideAttrs
+      (old: {
+        passthru = (old.passthru or { }) // {
+          unwrapped = backend;
+        };
+      });
 in
 {
-  options.site.sandbox.firejailProfiles = lib.mkOption {
-    type = lib.types.attrsOf lib.types.package;
-    internal = true;
-    readOnly = true;
-    default = generatedProfiles;
-  };
   config = lib.mkIf (firefoxEnabled || productivity) {
     assertions = [
       {
-        assertion = nixosConfig.programs.firejail.enable or false;
-        message = "Sandboxed desktop applications require NixOS programs.firejail.enable = true.";
+        assertion = !(nixosConfig.programs.firejail.enable or false);
+        message = "Desktop application sandboxes use unprivileged Bubblewrap; disable programs.firejail.enable.";
       }
     ];
     services.kdeconnect = lib.mkIf kdeconnectIndicator {
+      enable = true;
       indicator = true;
       package = kdeconnect;
     };
-    systemd.user.services.kdeconnect-indicator = lib.mkIf kdeconnectIndicator {
-      # Let the portal finish its FUSE mount before Firejail checks mounts for the indicator and XDG daemon.
+    systemd.user.services.kdeconnect = lib.mkIf kdeconnectIndicator {
       Unit = {
         Wants = [ "xdg-desktop-portal.service" ];
         After = [ "xdg-desktop-portal.service" ];
-        Before = [ "app-org.kde.kdeconnect.daemon@autostart.service" ];
       };
+    };
+    systemd.user.services.kdeconnect-indicator = lib.mkIf kdeconnectIndicator {
+      Unit = {
+        Wants = [
+          "kdeconnect.service"
+          "xdg-desktop-portal.service"
+        ];
+        After = [
+          "kdeconnect.service"
+          "xdg-desktop-portal.service"
+        ];
+      };
+    };
+    xdg.configFile."autostart/org.kde.kdeconnect.daemon.desktop" = lib.mkIf kdeconnectIndicator {
+      text = ''
+        [Desktop Entry]
+        Type=Application
+        Name=KDE Connect
+        Hidden=true
+      '';
     };
     home.packages =
       lib.optionals firefoxEnabled [
@@ -317,49 +387,143 @@ in
           exec ${firefox}/bin/firefox --no-remote -P origin "$@"
         '')
       ]
-      ++ lib.optionals apps [
-        chrome
-        kdeconnect
-        (wrap {
-          package = swayXwayland {
+      ++ lib.optionals apps (
+        [
+          chrome
+        ]
+        ++ lib.optional (!kdeconnectIndicator) kdeconnect
+        ++ [
+          (bwrap.wrapDesktop {
             package = pkgs.bitwarden-desktop;
-            binary = "bitwarden";
-          };
-          arguments = [ "--password-store=gnome-libsecret" ];
-          binaries = [ "bitwarden" ];
-          profile = generatedProfiles.bitwarden;
-        })
-        (wrap {
-          package = pkgs.bitwarden-cli;
-          binaries = [ "bw" ];
-          profile = generatedProfiles.bitwarden-cli;
-        })
-        (wrap {
-          package = config.programs.mpv.finalPackage;
-          binaries = [ "mpv" ];
-          optionalBinaries = [
-            "umpv"
-            "mpv_identify.sh"
-          ];
-          profile = generatedProfiles.mpv;
-        })
-        (wrap {
-          package = pkgs.feh;
-          binaries = [ "feh" ];
-          profile = generatedProfiles.feh;
-        })
-        (wrap {
-          package = pkgs.sqlitebrowser;
-          binaries = [ "sqlitebrowser" ];
-          profile = generatedProfiles.sqlitebrowser;
-        })
-      ]
+            binaries = [ "bitwarden" ];
+            appId = "com.bitwarden.desktop";
+            network = true;
+            disableUserns = false;
+            xwayland = true;
+            gpuDevices = true;
+            extraArgs = [
+              "--ozone-platform=x11"
+              "--password-store=gnome-libsecret"
+            ];
+            dbus = secretDesktopDbus;
+            roBinds = desktopRoBinds;
+            rwBinds = [
+              "$HOME/.config/Bitwarden"
+              "$HOME/Downloads"
+            ];
+            storePaths = desktopStorePaths;
+          })
+          (bwrap {
+            package = pkgs.bitwarden-cli;
+            name = "bw";
+            executable = "bw";
+            mode = "scoped";
+            network = true;
+            secretEnvironment = [ "BW_SESSION" ];
+            rwBinds = [
+              "$HOME/.config/Bitwarden CLI"
+              "$HOME/Downloads"
+            ];
+          })
+          (bwrap.wrapDesktop {
+            package = config.programs.mpv.finalPackage;
+            binaries = [ "mpv" ];
+            optionalBinaries = [
+              "umpv"
+              "mpv_identify.sh"
+            ];
+            appId = "io.mpv.Mpv";
+            network = true;
+            waylandSocket = true;
+            audioSocket = true;
+            gpuDevices = true;
+            dbus = basicDesktopDbus // {
+              own = [ "org.mpris.MediaPlayer2.mpv.*" ];
+            };
+            roBinds = desktopRoBinds ++ [
+              "$HOME/dev"
+              "$PWD"
+            ];
+            rwBinds = [
+              "$HOME/.config/mpv"
+              "$HOME/.local/state/mpv"
+              "$HOME/Videos"
+              "$HOME/Music"
+              "$HOME/Pictures"
+              "$HOME/Downloads"
+              "$HOME/Documents"
+              "$HOME/share"
+            ];
+            storePaths = desktopStorePaths;
+          })
+          (bwrap.wrapDesktop {
+            package = pkgs.imv;
+            binaries = [
+              "imv"
+              "imv-wayland"
+            ];
+            optionalBinaries = [
+              "imv-dir"
+              "imv-msg"
+              "imv-x11"
+            ];
+            appId = "imv";
+            network = false;
+            waylandSocket = true;
+            gpuDevices = true;
+            roFileArgsUnder = [
+              "$HOME/.gemini"
+              "$HOME/.codex/generated_images"
+            ];
+            roBinds = desktopRoBinds ++ [
+              "$HOME/dev"
+              "$HOME/.config/imv"
+              "$PWD"
+            ];
+            rwBinds = [
+              "$HOME/Pictures"
+              "$HOME/Downloads"
+              "$HOME/Documents"
+              "$HOME/share"
+            ];
+            storePaths = desktopStorePaths;
+          })
+          (bwrap.wrapDesktop {
+            package = pkgs.sqlitebrowser;
+            binaries = [ "sqlitebrowser" ];
+            optionalBinaries = [ ".sqlitebrowser-wrapped" ];
+            appId = "org.sqlitebrowser.sqlitebrowser";
+            network = false;
+            waylandSocket = true;
+            gpuDevices = true;
+            dbus = basicDesktopDbus;
+            roBinds = desktopRoBinds;
+            rwBinds = [
+              "$HOME/.config/sqlitebrowser"
+              "$HOME/Documents"
+              "$HOME/Downloads"
+              "$HOME/share"
+              "$PWD"
+            ];
+            storePaths = desktopStorePaths;
+          })
+        ]
+      )
       ++ lib.optionals (apps && (nixosConfig.site.network.enable or false)) [
-        (directBrowser "firefox-direct" "${firefox}/bin/firefox --no-remote -P direct")
-        (directBrowser "google-chrome-direct" ''${chrome}/bin/google-chrome --user-data-dir="$HOME/.config/google-chrome-direct" --disk-cache-dir="$HOME/.cache/google-chrome-direct"'')
+        (directBrowser {
+          name = "firefox-direct";
+          backend = firefoxDirectBackend;
+          preLaunch = ''export XDG_CACHE_HOME="$HOME/.cache/mozilla/firefox-direct"'';
+          command = ''${firefoxDirectBackend}/bin/firefox --no-remote --profile "$HOME/.config/mozilla/firefox-direct"'';
+        })
+        (directBrowser {
+          name = "google-chrome-direct";
+          backend = chromeDirectBackend;
+          command = ''${chromeDirectBackend}/bin/google-chrome --user-data-dir="$HOME/.config/google-chrome-direct" --disk-cache-dir="$HOME/.cache/google-chrome-direct"'';
+        })
       ]
       ++ lib.optionals productivity [
-        (wrap {
+        (bwrap.wrapDesktop {
           package = pkgs.libreoffice;
           binaries = [
             "libreoffice"
@@ -380,22 +544,70 @@ in
             "lomath"
             "lobase"
           ];
-          profile = generatedProfiles.libreoffice;
+          appId = "org.libreoffice.LibreOffice";
+          network = false;
+          waylandSocket = true;
+          gpuDevices = true;
+          dbus = basicDesktopDbus;
+          roBinds = desktopRoBinds ++ [ "$HOME/dev" ];
+          rwBinds = [
+            "$HOME/.config/libreoffice"
+            "$HOME/Documents"
+            "$HOME/Downloads"
+            "$HOME/Pictures"
+            "$HOME/Desktop"
+            "$HOME/share"
+          ];
+          storePaths = desktopStorePaths;
         })
-        (wrap {
-          package = swayXwayland {
-            package = pkgs.anytype;
-            binary = "anytype";
-          };
+        (bwrap.wrapDesktop {
+          package = pkgs.anytype;
           binaries = [ "anytype" ];
-          arguments = [ "--password-store=gnome-libsecret" ];
-          profile = generatedProfiles.anytype;
+          appId = "io.anytype.anytype";
+          network = true;
+          disableUserns = false;
+          xwayland = true;
+          audioSocket = true;
+          gpuDevices = true;
+          extraArgs = [
+            "--ozone-platform=x11"
+            "--password-store=gnome-libsecret"
+          ];
+          dbus = secretDesktopDbus;
+          roBinds = desktopRoBinds;
+          rwBinds = [
+            "$HOME/.config/anytype"
+            "$HOME/Documents"
+            "$HOME/Downloads"
+          ];
+          storePaths = desktopStorePaths;
         })
-        (wrap {
+        (bwrap.wrapDesktop {
           package = pkgs.remmina;
           binaries = [ "remmina" ];
-          optionalBinaries = [ "remmina-file-wrapper" ];
-          profile = generatedProfiles.remmina;
+          optionalBinaries = [
+            "remmina-file-wrapper"
+            ".remmina-wrapped"
+            ".remmina-file-wrapper-wrapped"
+          ];
+          appId = "org.remmina.Remmina";
+          network = true;
+          waylandSocket = true;
+          audioSocket = true;
+          gpuDevices = true;
+          dbus = secretDesktopDbus // {
+            talk = secretDesktopDbus.talk ++ [ "org.kde.StatusNotifierWatcher" ];
+            own = [ "org.remmina.Remmina" ];
+          };
+          roBinds = desktopRoBinds ++ [ "$HOME/.ssh" ];
+          rwBinds = [
+            "$HOME/.config/remmina"
+            "$HOME/.local/share/remmina"
+            "$HOME/.config/freerdp"
+            "$HOME/Downloads"
+            "$HOME/share"
+          ];
+          storePaths = desktopStorePaths;
         })
       ];
   };

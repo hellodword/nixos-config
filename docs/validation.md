@@ -86,7 +86,7 @@ nix run ./infra#ci -- evaluate \
 | 检查 | 负责验证 |
 | --- | --- |
 | `lint` | 源码格式、静态检查、工作流及配置文件语法，见[基础检查](#基础检查) |
-| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，PTY 中的 Bash 提示符与 `bat` `ro-full` 只读视图和分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，以及全部声明式 Firejail `.profile` 与生产环境自由软件包的包装器、`.desktop`、自启及 D-Bus 入口校验 |
+| `sandbox` | Bubblewrap 的 namespace、挂载、凭据遮蔽与信号转发，`wp_security_context_v1` Wayland 安全上下文、`xdg-dbus-proxy` 总线过滤、一次性密封 `memfd` 环境变量注入、私有 `xwayland-satellite` 与单文件只读挂载原语，`nix/dev-tools.nix`（`actionlint`、`sing-box`、`oranc`、`nixfmt`）工具沙箱执行，PTY 中的 Bash 提示符、`bw-unlock` 非导出会话隔离与 `bat` `ro-full` 只读视图和分页，`adb-server` 监听与客户端包装，Restic 宿主 PID 与缓存，Colmena SSH 访问，以及全部生产桌面与 CLI 沙箱包的包装器、D-Bus 规则、`.desktop`、自启屏蔽与用户服务入口校验 |
 | `backup` | 文件选取、持久状态、调度、通知、真实 Restic 增量备份的父快照与文件复用、恢复、独立策略、中断、锁与损坏检测 |
 | `vps` | 分别使用 laptop 客户端和 VPS 服务端的真实 Trojan/Hysteria2 认证、订阅授权与换钥、出口 DNS 并发应答与缓存隔离、原生客户端配置、Wrangler HTTPS 交付与客户端识别、证书 Worker 边界 |
 | `identity` | 公钥推导、已有身份自动注册、SSH 签名、Git 验签，以及换钥期间新旧身份共存 |
@@ -173,7 +173,7 @@ cat "$out/upgrade-result.json"
 
 VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用 `ssh -n`，Colmena 调用关闭继承的标准输入。需要传入内容的命令使用自己的管道。远端操作设置与服务期限相符的命令超时，预期失败的场景确认具体退出状态和服务结果。诊断命令使用短超时，原始异常与诊断错误分别报告。
 
-后台调度由[测试配置](../tests/vm/background.nix)按场景安排，配置在启动和重启时一致生效。备份与网络场景准备好数据、仓库和模拟上游后，启动对应的真实 timer 或服务。备份场景将 `site-backup-*-notify` 缩短至秒级轮询以加速补发验证，其余状态刷新保留生产调度。Nix 存储、VPS 发布/证书状态与 Docker 镜像等后台清理由场景控制，供正在运行的任务完成工作。`vm-sway` 与 `vm-boot-persist` 使用确定性本地壁纸并延迟自动壁纸下载定时器，HTTPS 壁纸状态机与 Firejail 静态入口契约分别由非 VM 检查 `desktop` 与 `sandbox` 验证。
+后台调度由[测试配置](../tests/vm/background.nix)按场景安排，配置在启动和重启时一致生效。备份与网络场景准备好数据、仓库和模拟上游后，启动对应的真实 timer 或服务。备份场景将 `site-backup-*-notify` 缩短至秒级轮询以加速补发验证，其余状态刷新保留生产调度。Nix 存储、VPS 发布/证书状态与 Docker 镜像等后台清理由场景控制，供正在运行的任务完成工作。`vm-sway` 与 `vm-boot-persist` 使用确定性本地壁纸并延迟自动壁纸下载定时器，HTTPS 壁纸状态机与桌面应用 Bubblewrap 静态入口契约分别由非 VM 检查 `desktop` 与 `sandbox` 验证。
 
 `vm-backup` 和 `vm-network-local` 共用[通知就绪探针](../tests/vm/notifications.py)。`sender` 通过 `/run/site-notifications/send.sock` 提交空对象，确认 Apprise API 返回 400，再从 `site-apprise` 容器请求 Bark 的 `/healthz`，确认返回 200 和 `ok`。等待期间只重复这两项探测，超时报告组件和最后一次观察。就绪后每条消息只调用一次 CLI，客户端按退避策略最多尝试三次。备份场景逐次核对模拟上游收到的负载、响应状态和客户端报告的投递次数。
 
@@ -182,7 +182,7 @@ VM 测试驱动通过控制通道发送命令。无需输入的 SSH 探测使用
 - `vm-network-local` 验证单机 Lockdown 启停、宿主与容器的本地访问、DNS 和 FakeIP 路由、配置热更新及故障恢复。重启与断电场景覆盖 [FakeIP 持久化和重新解析](network.md#fakeip-与异常退出恢复)。
 - `vm-network-overlay` 验证 Tailnet 注册、NAT 直连与 DERP 回退、双栈 Exit Node、IPv6 模式切换及跨节点链路恢复。升级时直连退回预期 DERP 可告警，错误路径或对端不可达仍失败。
 - `vm-boot-persist` 验证与裸机一致的 `tmpfs` 根 + LUKS2/Btrfs `/persist` 拓扑、一次性预置 SOPS 私钥跨重启解密、OVMF Secure Boot 密钥注册与强制验签、LUKS2 图形解锁，以及输入法、身份、Wi-Fi 和桌面设置在重启后的持久化。
-- `vm-sway` 验证桌面登录、布局、锁屏与交互、受限 `site-wallpaper-fetch.service` HTTPS 壁纸拉取与轮换，以及 Firejail 和 Bubblewrap 在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。
+- `vm-sway` 验证桌面登录、布局、锁屏与交互、受限 `site-wallpaper-fetch.service` HTTPS 壁纸拉取与轮换，以及桌面与 CLI Bubblewrap 沙箱在真实内核中的隔离、ADB 服务边界和 Firefox 输入。场景证据位于 `sway-artifacts-*`。
 - `vm-backup` 等上传被截住且仓库锁已创建，再停止服务或关机。按任务 ID 核对中断记录和上次成功结果，重启后恢复并逐字节比对文件。通知补发须同时有本地投递记录和上游按仓库、操作、结果匹配的成功回执。
 - `vm-files` 验证 HTTPS 会话、WebDAV、加密 SMB 和临时分享。错误访问码须返回 403 且不发放会话。NSS 导入或选证出现允许的告警时，浏览器显式加载同一份 PKCS#12 身份继续登录。撤销前确认连接已建立，撤销后核对连接关闭、旧证书返回 403 和其他授权访问仍可用。
 - `vm-vps` 使用 `nixpkgs-remote` 构建 bootstrap 镜像和完整系统，经 SSH 验证部署、重启、回滚、双栈 HAProxy `:443` 接入、在线证书热轮换与异常服务自动恢复及出口切换。Worker 打包通过 Wrangler 沙箱 dry-run 验证，进程检查 `vps` 负责订阅协议与证书 Worker。
@@ -229,7 +229,7 @@ TCP 探针逐条等待回复，确认断线后每条连接最多还能送达一�
 
 ### 图形交互
 
-`sandbox` 构建遇到内核明确拒绝创建 user namespace 时可跳过该项实测。`vm-sway` 必须以非 root 的 `desktop` 用户运行 [Bubblewrap 实测](../tests/integration/bwrap_sandbox.py)，核对 user、网络和 PID namespace、挂载及信号转发。测试先确认用户能读取合成文件，再通过 `/proc/<pid>/root` 检查各工具的实际文件视图。`bat` 的 `ro-full` 允许读取这些文件，写入工作区须得到 `EROFS`。每个 Firejail profile 都须阻止访问 `/persist`。
+`sandbox` 构建遇到内核明确拒绝创建 user namespace 时可跳过该项实测。`vm-sway` 必须以非 root 的 `desktop` 用户运行 [Bubblewrap 实测](../tests/integration/bwrap_sandbox.py)，核对 user、网络和 PID namespace、挂载、单文件只读挂载及信号转发。测试先确认用户能读取合成文件，再通过 `/proc/<pid>/root` 与 `firefox --xpcshell` 检查各 CLI 与桌面沙箱的实际文件视图（包括遮蔽 `/persist`、`~/.ssh`、`~/backups`、仓库 `.secrets` 与运行态凭据，同时验证系统 `/etc/localtime` 与 `TZ` 环境变量时区解析）。`bat` 的 `ro-full` 允许读取这些文件，写入工作区须得到 `EROFS`。
 
 GUI 场景共用[公共桌面驱动辅助代码](../infra/testing/gui.py)。交互期间使用桌面原生的闲置控制，测试自动锁屏时恢复生产调度。确认焦点后，Qt 场景通过 VM 键盘验证默认输入英文，按 Shift+B 后仍能直接输入小写字母。随后单按左 Shift 切到全拼，提交“你好”后用 Super+Space 切回英文并继续输入。网页和终端先确认 Fcitx 已激活拼音再输入。Qt 和网页控件报告预编辑与提交状态，终端以实际读取到的内容确认提交。登录和解锁等待当前 greeter 的密码焦点或锁屏程序的就绪信号。
 

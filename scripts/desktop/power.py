@@ -11,6 +11,25 @@ import sys
 
 ACTIONS = ("Log out", "Reboot", "Power off")
 DEVC_CONTAINER_LABEL = "org.nixos-config.devc=true"
+SESSION_SOCKET_VARS = ("WAYLAND_DISPLAY", "SWAYSOCK", "DISPLAY")
+STORE_ENTRY = re.compile(r"^[0-9a-df-np-sv-z]{32}-(.+)$")
+SANDBOX_WRAPPERS = frozenset({
+    "bwrap-exec",
+    "bwrap",
+    "tini",
+    "bwrap-secret-env",
+    "bwrap-xwayland-init",
+    "wayland-secctx-launch",
+    "bwrap-dbus-launch",
+})
+BWRAP_TWO_ARG_FLAGS = frozenset({
+    "--bind",
+    "--ro-bind",
+    "--dev-bind",
+    "--symlink",
+    "--setenv",
+    "--ro-bind-data",
+})
 APPLICATIONS = {
     "firefox": "Firefox", "firefox-bin": "Firefox",
     "chrome": "Chrome", "google-chrome": "Chrome", "google-chrome-stable": "Chrome",
@@ -21,12 +40,58 @@ BACKUP_UNIT = re.compile(r"site-backup-.+-(automatic|backup|check|restore-test|m
 
 
 def executable_name(value):
-    return Path(value).name.removeprefix(".").removesuffix("-wrapped").lower()
+    path = Path(value)
+    name = path.name
+    if path.parent == Path("/nix/store"):
+        match = STORE_ENTRY.match(name)
+        if match:
+            name = match.group(1)
+    return name.removeprefix(".").removesuffix("-wrapped").lower()
 
 
-def process_blockers(system_action):
+def unwrap_sandbox_argv(argv):
+    """Peel bwrap supervisor and trampoline layers to locate the target command."""
+    idx = 0
+    total = len(argv)
+    while idx < total and argv[idx]:
+        head = executable_name(argv[idx])
+        if head not in SANDBOX_WRAPPERS:
+            break
+        if head == "bwrap-exec":
+            i = idx + 1
+            while i < total and argv[i].startswith("--"):
+                if argv[i] == "--":
+                    i += 1
+                    break
+                i += 2
+            if i >= total:
+                break
+            idx = i
+            continue
+        if head == "bwrap":
+            i = idx + 1
+            found = False
+            while i < total:
+                token = argv[i]
+                if token == "--":
+                    idx = i + 1
+                    found = True
+                    break
+                i += 3 if token in BWRAP_TWO_ARG_FLAGS else 1
+            if not found:
+                break
+            continue
+        try:
+            sep = argv.index("--", idx + 1)
+        except ValueError:
+            break
+        idx = sep + 1
+    return argv[idx:] if idx < total else []
+
+
+def process_blockers(system_action, proc_root=Path("/proc")):
     groups = defaultdict(list)
-    for process in Path("/proc").iterdir():
+    for process in proc_root.iterdir():
         if not process.name.isdecimal():
             continue
         try:
@@ -40,10 +105,11 @@ def process_blockers(system_action):
             names = {executable_name(argv[0])}
             # The sandbox supervisor retains the launched application's
             # identity even when the application restricts its own procfs data.
-            if "firejail" in names and "--" in argv:
-                command_index = argv.index("--") + 1
-                if command_index < len(argv):
-                    names.add(executable_name(argv[command_index]))
+            target_argv = unwrap_sandbox_argv(argv)
+            if target_argv and target_argv[0]:
+                names.add(executable_name(target_argv[0]))
+            else:
+                target_argv = argv
             # Sandboxed or other-user processes can deny readlink while their
             # public argv remains readable. Never print their command lines.
             try:
@@ -58,7 +124,7 @@ def process_blockers(system_action):
             elif uid == os.getuid():
                 label = next((APPLICATIONS[name] for name in sorted(names) if name in APPLICATIONS), None)
                 if label is None and any(name.startswith("electron") for name in names):
-                    if any(value.endswith("/opt/Bitwarden/resources/app.asar") for value in argv[1:]):
+                    if any(value.endswith("/opt/Bitwarden/resources/app.asar") for value in target_argv[1:]):
                         label = "Bitwarden"
             if label:
                 groups[label].append(int(process.name))
@@ -104,11 +170,50 @@ def message(rofi, text):
     subprocess.run([rofi, "-e", text], check=False)
 
 
-def logout_command(args):
+def clear_session_sockets(systemctl, dbus_update_env=None):
+    env = {**os.environ, "LC_ALL": "C"}
+    try:
+        subprocess.run(
+            [systemctl, "--user", "unset-environment", *SESSION_SOCKET_VARS],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+    dbus_tool = dbus_update_env or shutil.which("dbus-update-activation-environment")
+    if dbus_tool:
+        try:
+            subprocess.run(
+                [dbus_tool, *(f"{name}=" for name in SESSION_SOCKET_VARS)],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=5,
+                env=env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+def logout_command(args, swaysock=None):
     desktops = os.environ.get("XDG_CURRENT_DESKTOP", "").split(":")
     if "sway" in desktops:
-        return [args.swaymsg, "exit"]
+        sock = os.environ.get("SWAYSOCK", "") if swaysock is None else swaysock
+        return [args.swaymsg, *(["-s", sock] if sock else []), "exit"]
     raise RuntimeError("This desktop has no configured logout action")
+
+
+def perform_logout(args):
+    swaysock = os.environ.get("SWAYSOCK", "")
+    command = logout_command(args, swaysock=swaysock)
+    clear_session_sockets(
+        args.systemctl,
+        getattr(args, "dbus_update_activation_environment", None),
+    )
+    run(command)
 
 
 def devc_blockers(docker=None):
@@ -162,21 +267,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("rofi", "systemctl", "swaymsg"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--dbus-update-activation-environment")
     args = parser.parse_args()
     try:
         action = choose(args.rofi, "Session", ACTIONS)
         if action is None:
             return 0
         system_action = action != "Log out"
-        command = ([args.systemctl, "--check-inhibitors=yes", "reboot" if action == "Reboot" else "poweroff"]
-                   if system_action else logout_command(args))
+        command = (
+            [args.systemctl, "--check-inhibitors=yes", "reboot" if action == "Reboot" else "poweroff"]
+            if system_action
+            else logout_command(args)
+        )
         if show_blockers(args, action, system_action):
             return 0
         if choose(args.rofi, action, ("Cancel", action)) != action:
             return 0
         if show_blockers(args, action, system_action):
             return 0
-        run(command)
+        if system_action:
+            run(command)
+        else:
+            perform_logout(args)
         return 0
     except (OSError, ValueError, IndexError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
         detail = error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else str(error)

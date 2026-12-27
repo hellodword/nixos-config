@@ -49,14 +49,27 @@ let
     if [ -n "''${SSH_AUTH_SOCK:-}" ]; then
       ${pkgs.dbus}/bin/dbus-update-activation-environment --systemd SSH_AUTH_SOCK
     fi
-    # The compositor has exported its sockets; paint before wallet initialization.
+    # The compositor has exported its sockets; paint and arm session targets
+    # (including swayidle) before waiting on wallet initialization.
     ${pkgs.systemd}/bin/systemctl --user start site-wallpaper-apply.service || true
-    if [ -n "''${PAM_KWALLET5_LOGIN:-}" ]; then
-      ${pkgs.systemd}/bin/systemctl --user start --wait plasma-kwallet-pam.service
-      ${pkgs.glib}/bin/gdbus wait --session --timeout 30 org.freedesktop.secrets
-    fi
     ${pkgs.systemd}/bin/systemctl --user start site-sway.target
     ${pkgs.systemd}/bin/systemctl --user --no-block start site-wallpaper-schedule.service
+    if [ -n "''${PAM_KWALLET5_LOGIN:-}" ]; then
+      ${pkgs.systemd}/bin/systemctl --user start --wait plasma-kwallet-pam.service || true
+      ${pkgs.glib}/bin/gdbus wait --session --timeout 30 org.freedesktop.secrets || true
+    fi
+  '';
+  swayLogout = pkgs.writeShellScript "sway-logout" ''
+    set -eu
+    sock=''${SWAYSOCK:-}
+    ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY || true
+    ${lib.optionalString (nixosConfig.services.dbus.implementation == "dbus") ''
+      ${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY= 2>/dev/null || true
+    ''}
+    if [ -n "$sock" ]; then
+      exec ${swayPackage}/bin/swaymsg -s "$sock" exit
+    fi
+    exec ${swayPackage}/bin/swaymsg exit
   '';
   swayConfig = pkgs.writeText "sway-config" (
     ''
@@ -67,8 +80,8 @@ let
       workspace_layout tabbed
       default_orientation vertical
       title_align center
-      for_window [class="(?i)^(mpv|feh|Emulator)$"] floating enable
-      for_window [app_id="(?i)^(mpv|feh|Emulator)$"] floating enable
+      for_window [class="(?i)^(mpv|imv|Emulator)$"] floating enable
+      for_window [app_id="(?i)^(mpv|imv|Emulator)$"] floating enable
       gaps inner 0
       gaps outer 0
       client.focused ${c.accent} ${c.surface} ${c.text} ${c.accent} ${c.accent}
@@ -88,7 +101,7 @@ let
       bindsym $mod+Shift+d exec ${config.programs.rofi.finalPackage}/bin/rofi -show run
       bindsym $mod+p exec ${pkgs.systemd}/bin/systemctl --user start wdisplays.service
       bindsym $mod+Shift+p exec ${tools.power}/bin/desktop-power
-      bindsym $mod+Shift+e exec ${swayPackage}/bin/swaynag -t warning -m 'End this session?' -B 'Log out' '${swayPackage}/bin/swaymsg exit'
+      bindsym $mod+Shift+e exec ${swayPackage}/bin/swaynag -t warning -m 'End this session?' -B 'Log out' '${swayLogout}'
       bindsym $mod+semicolon exec ${tools.lock}/bin/desktop-lock
       bindsym $mod+Shift+q kill
       bindsym $mod+f fullscreen toggle

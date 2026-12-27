@@ -33,6 +33,7 @@
     text = ''
       exec python3 ${../scripts/desktop/power.py} \
         --rofi ${rofi}/bin/rofi --systemctl ${pkgs.systemd}/bin/systemctl \
+        --dbus-update-activation-environment ${pkgs.dbus}/bin/dbus-update-activation-environment \
         --swaymsg ${sway}/bin/swaymsg "$@"
     '';
   };

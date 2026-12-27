@@ -68,6 +68,7 @@ let
       runtime ? [ ],
       storePaths ? [ ],
       mode ? "hermetic",
+      disableUserns ? true,
       network ? false,
       unsharePid ? true,
       dieWithParent ? true,
@@ -81,6 +82,7 @@ let
       dbus ? null,
       roBinds ? [ ],
       rwBinds ? [ ],
+      roFileArgsUnder ? [ ],
       # When this variable is unset, provide a writable XDG_CACHE_HOME/<name>.
       cacheDirEnv ? null,
       passEnvironment ? [ ],
@@ -183,7 +185,19 @@ let
     ];
     assert
       mode != "ro-full"
-      || (!network && !audioSocket && !usbDevices && !gpuDevices && !waylandEnabled && dbus == null);
+      || (
+        disableUserns
+        && !network
+        && !audioSocket
+        && !usbDevices
+        && !gpuDevices
+        && !waylandEnabled
+        && dbus == null
+      );
+    assert roFileArgsUnder == [ ] || mode == "scoped";
+    assert
+      builtins.isList roFileArgsUnder
+      && lib.all (p: builtins.isString p && p != "" && p != "/") roFileArgsUnder;
     assert cacheDirEnv == null || mode == "rw-work";
     assert appId != "";
     assert
@@ -271,7 +285,7 @@ let
         mode="${mode}"
         # bwrap-exec mirrors the parent-death contract from the first option.
         args=(${lib.optionalString dieWithParent "--die-with-parent"} ${lib.escapeShellArgs namespaces}
-              --unshare-user --disable-userns --cap-drop ALL --clearenv --new-session
+              --unshare-user ${lib.optionalString disableUserns "--disable-userns"} --cap-drop ALL --clearenv --new-session
               --tmpfs / --proc /proc --dev /dev --dir /nix/store)
         declare -A ro=() rw=() granted=() views=() slots=() raw_masks=() masks=() remount=()
         protected=()
@@ -493,6 +507,57 @@ let
           for path in ${lib.escapeShellArgs roBinds}; do scoped_bind ro "$path"; done
           # shellcheck disable=SC2016
           for path in ${lib.escapeShellArgs rwBinds}; do scoped_bind rw "$path"; done
+          ${lib.optionalString (roFileArgsUnder != [ ]) ''
+            ro_file_prefixes=()
+            # shellcheck disable=SC2016
+            for raw_prefix in ${lib.escapeShellArgs roFileArgsUnder}; do
+              prefix_head=''${raw_prefix%%/*}
+              resolved_prefix=$raw_prefix
+              case $prefix_head in
+                \$HOME) resolved_prefix=$home''${resolved_prefix#"$prefix_head"} ;;
+                \$PWD) resolved_prefix=$cwd''${resolved_prefix#"$prefix_head"} ;;
+                \$TMPDIR) resolved_prefix=$tmpdir''${resolved_prefix#"$prefix_head"} ;;
+                \$XDG_RUNTIME_DIR)
+                  [[ -n ''${XDG_RUNTIME_DIR:-} ]] || continue
+                  resolved_prefix=$XDG_RUNTIME_DIR''${resolved_prefix#"$prefix_head"} ;;
+              esac
+              if [[ $resolved_prefix != /* || /''${resolved_prefix#/}/ == */../* ]]; then
+                echo "Invalid roFileArgsUnder prefix: $resolved_prefix" >&2
+                exit 1
+              fi
+              resolved_prefix=$(realpath -ms -- "$resolved_prefix")
+              if [[ $resolved_prefix == / ]]; then
+                echo "roFileArgsUnder requires a path below /" >&2
+                exit 1
+              fi
+              ro_file_prefixes+=("$resolved_prefix")
+            done
+            if (( ''${#ro_file_prefixes[@]} )); then
+              after_opts=""
+              for arg in "$@"; do
+                if [[ -z $after_opts ]]; then
+                  if [[ $arg == -- ]]; then
+                    after_opts=1
+                    continue
+                  elif [[ $arg == -* ]]; then
+                    continue
+                  fi
+                fi
+                if resolved_arg=$(realpath -e -- "$arg" 2>/dev/null) && [[ -f $resolved_arg ]]; then
+                  for allowed_prefix in "''${ro_file_prefixes[@]}"; do
+                    if within "$resolved_arg" "$allowed_prefix" && [[ $resolved_arg != "$allowed_prefix" ]]; then
+                      ${lib.optionalString xwayland ''
+                        if within "$resolved_arg" /tmp; then break; fi
+                      ''}
+                      ro["$resolved_arg"]=1
+                      granted["$resolved_arg"]=1
+                      break
+                    fi
+                  done
+                fi
+              done
+            fi
+          ''}
           if [[ -d "$home/dev" ]]; then
             for path in "''${!ro[@]}" "''${!rw[@]}"; do
               if within "$path" "$home/dev" || within "$home/dev" "$path"; then
@@ -848,25 +913,29 @@ let
         "localtime"
       ];
       baseMode = rawBaseOpts.mode or "scoped";
+      rawPassEnv = rawBaseOpts.passEnvironment or [ ];
+      rawSecretEnv = rawBaseOpts.secretEnvironment or [ ];
+      rawExtraEnv = rawBaseOpts.extraEnvironment or { };
       baseRoBinds =
         (rawBaseOpts.roBinds or [ ]) ++ lib.optional (localtime && baseMode == "scoped") "/etc/localtime";
       baseStorePaths = (rawBaseOpts.storePaths or [ ]) ++ lib.optional localtime pkgs.tzdata;
+      basePassEnv =
+        rawPassEnv
+        ++ lib.optional (
+          localtime && !(lib.elem "TZ" rawPassEnv) && !(lib.elem "TZ" rawSecretEnv) && !(rawExtraEnv ? TZ)
+        ) "TZ";
       baseExtraEnv =
-        lib.optionalAttrs
-          (
-            localtime
-            && !(lib.elem "TZDIR" (rawBaseOpts.passEnvironment or [ ]))
-            && !(lib.elem "TZDIR" (rawBaseOpts.secretEnvironment or [ ]))
-          )
+        lib.optionalAttrs (localtime && !(lib.elem "TZDIR" rawPassEnv) && !(lib.elem "TZDIR" rawSecretEnv))
           {
             TZDIR = "${pkgs.tzdata}/share/zoneinfo";
           }
-        // (rawBaseOpts.extraEnvironment or { });
+        // rawExtraEnv;
       baseOpts =
         rawBaseOpts
         // {
           mode = baseMode;
           storePaths = baseStorePaths;
+          passEnvironment = basePassEnv;
           extraEnvironment = baseExtraEnv;
         }
         // lib.optionalAttrs (baseMode == "scoped") { roBinds = baseRoBinds; };

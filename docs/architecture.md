@@ -72,9 +72,9 @@ laptop profile 的持久清单独立于功能开关。禁用应用后数据仍�
 
 `ro-full` 只读挂载 `/nix/store` 和存在的 `/nix/var/nix/profiles`。在 `/run` 下，只读挂载存在的 `current-system`、`booted-system`、`nixos` 与 `site-identity`。沙箱自行提供 `/proc`、`/dev`、`/bin/sh`、`/bin/bash` 和最小用户与组信息，宿主 sysfs 保持隔离。宿主 `/tmp` 中的普通文件可读，X11、ICE、SSH、tmux 和 Kitty 的约定套接字路径、用户运行目录与 SSH agent 套接字受到隔离。其他可见的路径型 Unix 套接字按宿主权限接受连接。该模式禁止共享宿主网络、音频套接字和 USB 设备。
 
-处理外部内容的桌面程序使用 Firejail 和各自的上游 profile，浏览器同时启用原生沙箱。VS Code Dev Containers 和 Kitty 通过常规桌面入口访问开发环境。文件访问范围见[桌面指南](desktop.md#应用隔离)和[Firejail 配置](../home/sandbox.nix)。
+处理外部内容的桌面程序同样通过无特权 Bubblewrap（`scoped` 模式）运行，结合 `wp_security_context_v1` Wayland 安全上下文代理、按应用最小授权的 `xdg-dbus-proxy`、GPU `/dev/dri` 直通及 X11 Electron 应用专用的私有 `xwayland-satellite`；浏览器与 Electron 应用保留其内部嵌套 user namespace 进程沙箱，单进程工具默认启用 `--disable-userns`。VS Code Dev Containers 和 Kitty 通过常规桌面入口访问开发环境。文件访问范围见[桌面指南](desktop.md#应用隔离)和[桌面沙箱配置](../home/sandbox.nix)。
 
-后台桌面服务以 systemd 隔离各自的 home 状态和运行目录。dnsdist、dnsproxy、DNS Collector、oranc、harmonia 处理网络输入，使用独立身份、只读系统及设备/能力限制；harmonia 进一步通过套接字激活运行在独立私有网络命名空间，并由容器缓存回收服务在 `--network none` 的临时容器内清理容器可写缓存树。LuaJIT 所需的内存执行能力仅对 dnsdist 保留。整机接管由 Mullvad 完成，sing-box 通过用户态 WireGuard endpoint 接收流量，并用 FakeIP 恢复域名。引擎以专用用户运行，保留物理出口绑定及可选原生 endpoint 所需的网络能力；配置生成先在无网络、只读输入的独立沙箱完成，发布进程仅控制声明的服务。
+后台桌面服务以 systemd 隔离各自的 home 状态和运行目录。dnsdist、oranc、harmonia、ncps 处理网络输入，使用独立身份、只读系统及设备/能力限制；harmonia 进一步通过套接字激活运行在独立私有网络命名空间，并由容器缓存回收服务在 `--network none` 的临时容器内清理容器可写缓存树。LuaJIT 所需的内存执行能力仅对 dnsdist 保留。整机接管由 Mullvad 与早启动内核闭锁表 `inet site_boot_veto` 完成，sing-box 通过用户态 WireGuard endpoint 接收流量，并用 `alloc-in` FakeIP 恢复域名。引擎以专用用户运行，保留物理出口绑定及可选原生 endpoint 所需的网络能力；配置生成先在无网络、只读输入的独立沙箱完成，发布进程仅控制声明的服务。
 
 Restic 按仓库分离可写状态与 cache，源目录只读。开发 shell 中的 Restic 保留宿主 PID，备份服务据此核对仓库锁的所有者。Bubblewrap 包装器将终止信号转发给沙箱进程组，使 Restic 能在取消时释放仓库锁。使用独立 PID namespace 的命令由 Tini 担任 PID 1，负责转发信号和回收子进程。Apprise/Bark 使用各自的 gVisor 容器和运行时凭据。用户服务 `adb-server` 按需启动，只监听 `127.0.0.1:5037`，可访问 USB 和 `~/.android`。宿主 `adb` 客户端与 `fastboot` 使用各自的 Bubblewrap 配置。
 
@@ -82,6 +82,6 @@ Restic 按仓库分离可写状态与 cache，源目录只读。开发 shell 中
 
 服务限制由 systemd 表达，共享设置位于[系统服务隔离](../lib/service-hardening.nix)和[桌面服务隔离](../lib/desktop-service-hardening.nix)，具体权限由服务模块选择。
 
-图形用户服务仍使用会话 socket，包括用户 D-Bus 和窗口管理器 IPC；这些接口保留了会话级权限，文件系统限制约束的是进程的直接访问，因此这些服务与桌面会话处于同一信任范围。Firejail 应用另外使用各自的 D-Bus 规则；文件选择器可见范围由其文件系统视图决定。
+未包装的图形用户服务（如状态栏、通知和显示管理）仍使用宿主会话 socket，包括用户 D-Bus 和窗口管理器 IPC；这些接口保留了会话级权限，文件系统限制约束的是进程的直接访问，因此这些服务与桌面会话处于同一信任范围。Bubblewrap 沙箱化的桌面应用与 KDE Connect 用户服务则只暴露受 `wp_security_context_v1` 标记的 Wayland 代理套接字和经 `xdg-dbus-proxy` 过滤的总线规则；文件选择器可见范围由其文件系统视图决定。
 
 [基础模块](../modules/core/base.nix)将 io_uring 限于具有 `CAP_SYS_ADMIN` 的进程，减少桌面进程可达的内核接口。普通用户及受限应用需要使用其他 I/O 接口。

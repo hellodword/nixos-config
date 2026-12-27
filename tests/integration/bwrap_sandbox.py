@@ -1012,78 +1012,66 @@ shopt -q promptvars || exit 1
         (ssh / "client.d").unlink()
         self.assertEqual(static_etc_mounts(ssh, static, store), set())
 
-    def test_firejail(self):
-        original = Path(config["fixture"])
-        for private, key in ((True, "privateEtc"), (False, "hostEtc")):
-            output = Path(config[key])
-            self.assertIn(f'--profile={config["profile"]} ', (output / "bin/sandbox-probe").read_text())
-            descriptors = {
-                "share/applications/probe.desktop": [f'Exec="{output}/bin/sandbox-probe" --open %U',
-                                                      f"TryExec={output}/bin/optional", "Exec=/other/bin/sandbox-probe %F"],
-                "etc/xdg/autostart/probe.desktop": [f"Exec={output}/libexec/kdeconnectd --autostart",
-                                                    f"TryExec={output}/libexec/kdeconnectd"],
-                "share/dbus-1/services/probe.service": [f'Exec="{output}/libexec/kdeconnectd" --dbus'],
-            }
-            for path, expected in descriptors.items():
-                self.assertFalse((output / path).is_symlink())
-                for line in expected:
-                    self.assertIn(line, (output / path).read_text().splitlines())
-                self.assertNotIn(str(output), (original / path).read_text())
-            self.assertFalse((output / "bin/missing").exists())
-            self.assertFalse((output / "libexec/missing").exists())
-            # Capture the host launcher and provide a deterministic /etc/localtime lookup.
-            driver = f'''
-function {config["realpath"]} {{
-  if [[ $* == "-e /etc/localtime" ]]; then echo /fixture/zoneinfo/Asia/Tokyo
-  else command {config["realpath"]} "$@"; fi
-}}
-function exec {{ printf '%s\\0' "$@"; }}
-source "$@"
-'''
-            for target in ("bin/sandbox-probe", "bin/optional", "libexec/kdeconnectd"):
-                for tz in (None, "UTC"):
-                    env = self.env if tz is None else self.env | {"TZ": tz, "TZDIR": str(self.runtime)}
-                    argv = invoke(["bash", "-c", driver, "probe", output / target, "runtime arg"], env=env)
-                    expected = ["/run/wrappers/bin/firejail", "--quiet",
-                                f'--env=TZDIR={self.runtime if tz else "/fixture/zoneinfo"}']
-                    if tz or private:
-                        expected.append(f'--env=TZ={tz or "Asia/Tokyo"}')
-                    expected += [f'--profile={config["profile"]}', "--", str(original / target), "two words", "runtime arg"]
-                    self.assertEqual(argv.decode().removesuffix("\0").split("\0"), expected)
-
-    def test_production_firejail_packages(self):
-        all_profiles = {name: Path(path) for name, path in config["firejailProfiles"].items()}
-        for name, profile_path in all_profiles.items():
-            self.assertTrue(profile_path.is_file(), (name, profile_path))
-            self.assertIn(f"blacklist {config['persistRoot']}", profile_path.read_text(), name)
+    def test_production_desktop_packages(self):
         root = Path(config["userPackages"])
+        recorded_root = Path(config["recordedDesktopPackages"])
+        self.assertEqual(config["mimeDefaults"]["image/png"], ["imv.desktop"])
+        self.assertEqual(config["mimeDefaults"]["image/jpeg"], ["imv.desktop"])
+        self.assertNotIn("feh", config["bashAliases"])
+        self.assertFalse((root / "bin/feh").exists())
+        self.assertIn('user_pref("network.trr.mode", 5);', config["firefoxDirectUserJs"])
+        self.assertIn("Hidden=true", config["kdeconnectAutostartMask"].splitlines())
+
         kdeconnect = ("kdeconnectd", "kdeconnect-app", "kdeconnect-cli", "kdeconnect-indicator")
         remmina = ("remmina", "remmina-file-wrapper")
-        profiles = {}
+        free_bwrap_bins = (
+            "firefox",
+            "imv",
+            "imv-wayland",
+            "imv-dir",
+            "libreoffice",
+            "soffice",
+            "bitwarden",
+            "bw",
+            "mpv",
+            "sqlitebrowser",
+            *remmina,
+            *kdeconnect,
+        )
         executables = {}
-        for wrapped in ("firefox", "feh", "libreoffice", "soffice", *remmina, *kdeconnect):
+        for wrapped in free_bwrap_bins:
             binary = (root / "bin" / wrapped).resolve(strict=True)
             executables[wrapped] = binary
-            lines = [line for line in binary.read_text().splitlines() if line.startswith("exec ")]
-            self.assertEqual(len(lines), 1, (wrapped, lines))
-            argv = shlex.split(lines[0])
-            self.assertEqual(argv[:2], ["exec", "/run/wrappers/bin/firejail"], (wrapped, lines[0]))
-            profile_flags = [arg for arg in argv if arg.startswith("--profile=")]
-            self.assertEqual(len(profile_flags), 1, (wrapped, argv))
-            profile_path = Path(profile_flags[0].removeprefix("--profile="))
-            self.assertIn(profile_path, all_profiles.values(), (wrapped, profile_path))
-            profiles[wrapped] = profile_path
-        self.assertEqual(profiles["soffice"], profiles["libreoffice"])
-        self.assertEqual(profiles["remmina-file-wrapper"], profiles["remmina"])
-        self.assertEqual(profiles["kdeconnectd"], all_profiles["kdeconnect"])
-        for name in kdeconnect:
-            self.assertEqual(profiles[name], profiles["kdeconnectd"], name)
+            text = binary.read_text()
+            self.assertNotIn("firejail", text.lower(), wrapped)
+            self.assertIn("-bwrap-exec", text, wrapped)
+            self.assertIn(config["bwrap"], text, wrapped)
+
+        for script_name in ("firefox-origin", "firefox-direct"):
+            script = (root / "bin" / script_name).resolve(strict=True).read_text()
+            self.assertNotIn("firejail", script.lower(), script_name)
+
+        self.assertIn(f'{executables["firefox"]} --no-remote -P origin', (root / "bin/firefox-origin").read_text())
+        self.assertNotIn("wayland-secctx-launch", executables["kdeconnect-cli"].read_text())
+        self.assertNotIn("wayland-secctx-launch", executables["bw"].read_text())
+        self.assertNotIn("bwrap-dbus-launch", executables["bw"].read_text())
+        self.assertIn("--secret-env BW_SESSION", executables["bw"].read_text())
+
+        self.assertEqual(
+            [Path(shlex.split(cmd)[0]).resolve(strict=True) for cmd in config["kdeconnectExecStart"]],
+            [executables["kdeconnectd"]],
+        )
         self.assertEqual(
             [Path(shlex.split(cmd)[0]).resolve(strict=True) for cmd in config["kdeconnectIndicatorExecStart"]],
             [executables["kdeconnect-indicator"]],
         )
         for entry, *entry_binaries in (
             ("share/applications/firefox.desktop", "firefox"),
+            ("share/applications/imv.desktop", "imv"),
+            ("share/applications/imv-dir.desktop", "imv-dir"),
+            ("share/applications/mpv.desktop", "mpv"),
+            ("share/applications/sqlitebrowser.desktop", "sqlitebrowser"),
+            ("share/applications/bitwarden.desktop", "bitwarden"),
             ("etc/xdg/autostart/org.kde.kdeconnect.daemon.desktop", "kdeconnectd"),
             ("share/dbus-1/services/org.kde.kdeconnect.service", "kdeconnectd"),
             ("share/applications/org.kde.kdeconnect.app.desktop", "kdeconnect-app"),
@@ -1103,6 +1091,308 @@ source "$@"
             self.assertTrue(exec_lines, f"Missing Exec= in {entry}")
             targets = {Path(shlex.split(line)[0]).resolve(strict=True) for line in exec_lines}
             self.assertEqual(targets, {executables[name] for name in entry_binaries}, (entry, exec_lines))
+
+        for entry, expected_bin in (
+            ("share/applications/google-chrome.desktop", "google-chrome-stable"),
+            ("share/applications/anytype.desktop", "anytype"),
+        ):
+            descriptor = recorded_root / entry
+            self.assertTrue(descriptor.is_file(), descriptor)
+            exec_lines = [
+                line.removeprefix("Exec=")
+                for line in descriptor.read_text().splitlines()
+                if line.startswith("Exec=")
+            ]
+            self.assertEqual(
+                {Path(shlex.split(line)[0]).resolve(strict=True) for line in exec_lines},
+                {(recorded_root / "bin" / expected_bin).resolve(strict=True)},
+            )
+
+        # Record bwrap arguments across all production desktop & CLI wrappers.
+        def record_args(wrapper_path, *extra_args, cwd=None, extra_env=None):
+            run_env = self.env if extra_env is None else (self.env | extra_env)
+            with subprocess.Popen(
+                [str(wrapper_path), *extra_args],
+                cwd=cwd or self.repo,
+                env=run_env,
+                stdout=subprocess.PIPE,
+            ) as proc:
+                data, _ = proc.communicate(timeout=20)
+            self.assertEqual(proc.returncode, 0, wrapper_path)
+            _parent, *argv = data.decode().removesuffix("\0").split("\0")
+            return Arguments(argv[:-2])
+
+        nested_userns_allowed = {"firefox", "google-chrome", "google-chrome-stable", "bitwarden", "anytype"}
+        for name in (*free_bwrap_bins, "google-chrome", "google-chrome-stable", "anytype"):
+            bin_path = (recorded_root / "bin" / name).resolve(strict=True)
+            args = record_args(bin_path)
+            has_disable_userns = ("--disable-userns",) in args.options
+            self.assertEqual(has_disable_userns, name not in nested_userns_allowed, name)
+
+        # Verify TZ forwarding in wrapDesktop and normal vs -direct browser profile/cache isolation.
+        ff_args = record_args(recorded_root / "bin/firefox", extra_env={"TZ": "Europe/London"})
+        self.assertEqual(ff_args.env.get("TZ"), "Europe/London")
+        ff_args.index("--bind", self.home / ".config/mozilla/firefox", self.home / ".config/mozilla/firefox")
+        ff_args.index("--bind", self.home / ".cache/mozilla/firefox", self.home / ".cache/mozilla/firefox")
+        for forbidden in (".config/mozilla/firefox-direct", ".cache/mozilla/firefox-direct"):
+            self.assertNotIn(("--bind", str(self.home / forbidden), str(self.home / forbidden)), ff_args.options)
+
+        ff_direct_text = (recorded_root / "bin/firefox-direct").read_text()
+        self.assertIn('export XDG_CACHE_HOME="$HOME/.cache/mozilla/firefox-direct"', ff_direct_text)
+        self.assertIn('--profile "$HOME/.config/mozilla/firefox-direct"', ff_direct_text)
+        ff_direct_backend = re.search(r"(/nix/store/[^\s\"']+/bin/firefox)\b", ff_direct_text)
+        self.assertIsNotNone(ff_direct_backend, ff_direct_text)
+        self.assertNotEqual(
+            Path(ff_direct_backend.group(1)).resolve(strict=True),
+            (recorded_root / "bin/firefox").resolve(strict=True),
+        )
+        ff_direct_args = record_args(
+            ff_direct_backend.group(1),
+            extra_env={"XDG_CACHE_HOME": str(self.home / ".cache/mozilla/firefox-direct"), "TZ": "UTC"},
+        )
+        self.assertNotIn(("--disable-userns",), ff_direct_args.options)
+        self.assertEqual(ff_direct_args.env["XDG_CACHE_HOME"], str(self.home / ".cache/mozilla/firefox-direct"))
+        self.assertEqual(ff_direct_args.env["TZ"], "UTC")
+        ff_direct_args.index(
+            "--bind", self.home / ".config/mozilla/firefox-direct", self.home / ".config/mozilla/firefox-direct"
+        )
+        ff_direct_args.index(
+            "--bind", self.home / ".cache/mozilla/firefox-direct", self.home / ".cache/mozilla/firefox-direct"
+        )
+        for forbidden in (".config/mozilla/firefox", ".cache/mozilla/firefox"):
+            self.assertNotIn(
+                ("--bind", str(self.home / forbidden), str(self.home / forbidden)), ff_direct_args.options
+            )
+
+        chrome_args = record_args(recorded_root / "bin/google-chrome")
+        chrome_args.index("--bind", self.home / ".config/google-chrome", self.home / ".config/google-chrome")
+        chrome_args.index("--bind", self.home / ".cache/google-chrome", self.home / ".cache/google-chrome")
+        for forbidden in (".config/google-chrome-direct", ".cache/google-chrome-direct"):
+            self.assertNotIn(("--bind", str(self.home / forbidden), str(self.home / forbidden)), chrome_args.options)
+
+        chrome_direct_text = (recorded_root / "bin/google-chrome-direct").read_text()
+        self.assertIn('--user-data-dir="$HOME/.config/google-chrome-direct"', chrome_direct_text)
+        self.assertIn('--disk-cache-dir="$HOME/.cache/google-chrome-direct"', chrome_direct_text)
+        chrome_direct_backend = re.search(r"(/nix/store/[^\s\"']+/bin/google-chrome)\b", chrome_direct_text)
+        self.assertIsNotNone(chrome_direct_backend, chrome_direct_text)
+        chrome_direct_args = record_args(chrome_direct_backend.group(1))
+        self.assertNotIn(("--disable-userns",), chrome_direct_args.options)
+        chrome_direct_args.index(
+            "--bind", self.home / ".config/google-chrome-direct", self.home / ".config/google-chrome-direct"
+        )
+        chrome_direct_args.index(
+            "--bind", self.home / ".cache/google-chrome-direct", self.home / ".cache/google-chrome-direct"
+        )
+        for forbidden in (".config/google-chrome", ".cache/google-chrome"):
+            self.assertNotIn(
+                ("--bind", str(self.home / forbidden), str(self.home / forbidden)), chrome_direct_args.options
+            )
+
+        # Verify Bitwarden Desktop & Anytype run via private xwayland-satellite.
+        for xwl_app in ("bitwarden", "anytype"):
+            xwl_args = record_args(recorded_root / "bin" / xwl_app)
+            self.assertEqual(xwl_args.command[3], config["bwrapXwaylandInit"])
+            self.assertIn("--ozone-platform=x11", xwl_args.command)
+            self.assertIn("--password-store=gnome-libsecret", xwl_args.command)
+
+        # Verify SQLite Browser mounts safe $PWD read-write for -wal/-shm sidecars while masking repo secrets.
+        sqlite_args = record_args(recorded_root / "bin/sqlitebrowser", cwd=self.repo)
+        repo_bind = sqlite_args.index("--bind", self.repo, self.repo)
+        self.assert_directory_mask(sqlite_args, self.repo / ".secrets", repo_bind)
+        self.assertLess(repo_bind, sqlite_args.index("--ro-bind", "/dev/null", self.repo / "keys.txt"))
+
+        # Verify KDE Connect split across daemon, indicator, and CLI.
+        kd_args = record_args(recorded_root / "bin/kdeconnectd")
+        kd_args.index("--share-net")
+        kd_args.index("--ro-bind", self.runtime / "pipewire-0", self.runtime / "pipewire-0")
+        self.assertNotIn(("--ro-bind", config["mesa"], config["mesa"]), kd_args.options)
+
+        ki_args = record_args(recorded_root / "bin/kdeconnect-indicator")
+        self.assertNotIn(("--share-net",), ki_args.options)
+        ki_args.index("--ro-bind", config["mesa"], config["mesa"])
+
+        kc_args = record_args(recorded_root / "bin/kdeconnect-cli")
+        self.assertNotIn(("--share-net",), kc_args.options)
+        self.assertNotIn(("--ro-bind", config["mesa"], config["mesa"]), kc_args.options)
+
+        # Verify imv roFileArgsUnder single-file read-only mounts under ~/.gemini and ~/.codex/generated_images.
+        if (self.home / ".gemini").is_symlink():
+            (self.home / ".gemini").unlink()
+        gemini_brain = self.home / ".gemini/antigravity-cli/brain/session-1"
+        codex_imgs = self.home / ".codex/generated_images"
+        gemini_brain.mkdir(mode=0o700, parents=True)
+        codex_imgs.mkdir(mode=0o700, parents=True)
+        target_shot = gemini_brain / "shot.png"
+        dash_shot = gemini_brain / "-dash.png"
+        sibling_secret = gemini_brain / "transcript.jsonl"
+        escaping_link = gemini_brain / "escape.png"
+        codex_shot = codex_imgs / "diagram.png"
+        for fpath in (target_shot, dash_shot, sibling_secret, codex_shot):
+            fpath.write_text("image-or-secret\n")
+        escaping_link.symlink_to(self.home / ".ssh/config")
+
+        imv_abs = record_args(
+            recorded_root / "bin/imv",
+            "-s",
+            "shrink",
+            str(target_shot),
+            str(codex_shot),
+            str(escaping_link),
+            str(gemini_brain),
+            str(self.home / ".ssh/config"),
+        )
+        imv_abs.index("--ro-bind", target_shot, target_shot)
+        imv_abs.index("--ro-bind", codex_shot, codex_shot)
+        for forbidden in (
+            self.home / ".gemini",
+            gemini_brain,
+            sibling_secret,
+            escaping_link,
+            self.home / ".codex",
+            codex_imgs,
+            self.home / ".ssh/config",
+        ):
+            for flag in ("--ro-bind", "--bind"):
+                self.assertNotIn((flag, str(forbidden), str(forbidden)), imv_abs.options)
+
+        # Relative arguments from inside ~/.gemini/... do not mount $PWD, only the named target files.
+        imv_rel = record_args(
+            recorded_root / "bin/imv",
+            "shot.png",
+            "--",
+            "-dash.png",
+            cwd=gemini_brain,
+        )
+        imv_rel.index("--ro-bind", target_shot, target_shot)
+        imv_rel.index("--ro-bind", dash_shot, dash_shot)
+        for forbidden in (self.home / ".gemini", gemini_brain, sibling_secret):
+            for flag in ("--ro-bind", "--bind"):
+                self.assertNotIn((flag, str(forbidden), str(forbidden)), imv_rel.options)
+
+        # Validate every production D-Bus filter argument set against live xdg-dbus-proxy.
+        dbus_rulesets = set()
+        for candidate in (
+            *(recorded_root / "bin").iterdir(),
+            Path(ff_direct_backend.group(1)),
+            Path(chrome_direct_backend.group(1)),
+        ):
+            resolved = candidate.resolve()
+            if not resolved.is_file():
+                continue
+            text = resolved.read_text(errors="ignore")
+            if "--proxy" not in text or config["xdgDbusProxy"] not in text:
+                continue
+            tokens = shlex.split(text)
+            for idx, tok in enumerate(tokens):
+                if tok == "--socket" and idx + 2 < len(tokens):
+                    sep = tokens.index("--", idx + 2)
+                    dbus_rulesets.add(tuple(tokens[idx + 2 : sep]))
+        self.assertGreaterEqual(len(dbus_rulesets), 8)
+
+        host_bus = self.runtime / "prod-dbus-check"
+        with subprocess.Popen(
+            [
+                config["dbusDaemon"],
+                "--config-file",
+                config["sandboxDbusSessionConf"],
+                "--address",
+                f"unix:path={host_bus}",
+                "--nofork",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as daemon:
+            try:
+                deadline = time.monotonic() + 10
+                while not host_bus.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(host_bus.exists())
+                for idx, rules in enumerate(sorted(dbus_rulesets)):
+                    r_fd, w_fd = os.pipe()
+                    proxy_sock = self.runtime / f"prod-proxy-{idx}.sock"
+                    with subprocess.Popen(
+                        [config["xdgDbusProxy"], f"--fd={w_fd}", f"unix:path={host_bus}", str(proxy_sock), *rules],
+                        pass_fds=(w_fd,),
+                        stderr=subprocess.PIPE,
+                        text=True,
+                    ) as proxy_proc:
+                        os.close(w_fd)
+                        try:
+                            ready = os.read(r_fd, 1)
+                            time.sleep(0.03)
+                            alive = proxy_proc.poll() is None and proxy_sock.is_socket()
+                        finally:
+                            os.close(r_fd)
+                        rc = proxy_proc.wait(timeout=5)
+                        err = proxy_proc.stderr.read()
+                        self.assertEqual(ready, b"x", (rules, err))
+                        self.assertTrue(alive, (rules, rc, err))
+                        self.assertEqual(rc, 0, (rules, err))
+                        self.assertEqual(err, "", rules)
+            finally:
+                daemon.terminate()
+                daemon.wait(timeout=5)
+
+    def test_bw_unlock_unexported_session_and_wrapper_function(self):
+        mock_bin = self.home / "bw-mock-bin"
+        mock_bin.mkdir()
+        bw_log = self.home / "bw-calls.jsonl"
+        for tool_name in ("bw", "zoxide", "tailscale"):
+            stub = mock_bin / tool_name
+            if tool_name == "bw":
+                stub.write_text(
+                    f"#!{sys.executable}\n"
+                    "import json, os, pathlib, sys\n"
+                    f"log = pathlib.Path({str(bw_log)!r})\n"
+                    "with log.open('a') as fh:\n"
+                    "    fh.write(json.dumps({'argv': sys.argv[1:], 'bw': os.environ.get('BW_SESSION')}) + '\\n')\n"
+                    "if sys.argv[1:] == ['unlock', '--raw']:\n"
+                    "    print('bw-ephemeral-token-77')\n"
+                )
+            else:
+                stub.write_text("#!/bin/sh\nexit 0\n")
+            stub.chmod(0o700)
+
+        rc = self.home / "bw-session.bash"
+        rc.write_text(f'source {shlex.quote(config["bashInit"])}\n')
+        clean_env = {k: v for k, v in self.env.items() if k != "BW_SESSION"} | {
+            "LANG": "C.UTF-8",
+            "PATH": f"{mock_bin}:{self.env['PATH']}",
+            "VTE_VERSION": "8401",
+        }
+        child_probe = self.home / "child-env.txt"
+        commands = (
+            "bw-unlock",
+            f'python3 -c "import os, pathlib; pathlib.Path({str(child_probe)!r}).write_text(repr(os.environ.get(\'BW_SESSION\')))"',
+            "bw list items",
+            "bw-lock",
+            "exit 0",
+        )
+        output = invoke_pty(
+            ["bash", "--noprofile", "--rcfile", str(rc), "-i"],
+            input_text="\n".join(commands) + "\n",
+            cwd=self.home,
+            env=clean_env,
+        )
+        self.assertNotIn("bw-ephemeral-token-77", output)
+        self.assertEqual(child_probe.read_text(), "None")
+        plain = re.sub(r"\x1b\[[\d;]*m", "", output)
+        prompts = re.findall(r"133;A(?:\a|\x1b\\)(.*?)❯", plain, re.S)
+        self.assertEqual(len(prompts), len(commands))
+        self.assertNotIn("[BW]", prompts[0])
+        self.assertIn("[BW]", prompts[1])
+        self.assertIn("[BW]", prompts[2])
+        self.assertIn("[BW]", prompts[3])
+        self.assertNotIn("[BW]", prompts[4])
+        calls = [json.loads(line) for line in bw_log.read_text().splitlines()]
+        self.assertEqual(
+            calls,
+            [
+                {"argv": ["unlock", "--raw"], "bw": None},
+                {"argv": ["list", "items"], "bw": "bw-ephemeral-token-77"},
+                {"argv": ["lock"], "bw": "bw-ephemeral-token-77"},
+            ],
+        )
 
     def _read_recorded_args(self, path):
         raw = Path(path).read_bytes().decode()
@@ -1833,6 +2123,28 @@ touch "$TMPDIR/new" "$HOME/state with spaces/new"
         self.assertFalse(missing.exists())
         for path in (self.repo / "new", self.home / "Downloads/new", self.tmp / "new", self.home / "state with spaces/new"):
             self.assertTrue(path.is_file())
+        if (self.home / ".gemini").is_symlink():
+            (self.home / ".gemini").unlink()
+        live_brain = self.home / ".gemini/antigravity-cli/brain/live-1"
+        live_brain.mkdir(mode=0o700, parents=True)
+        live_shot = live_brain / "shot.png"
+        live_secret = live_brain / "secret.json"
+        live_shot.write_text("png-bytes\n")
+        live_secret.write_text("top-secret\n")
+        invoke(
+            [
+                config["real"]["roFileArgs"],
+                "-c",
+                'set -eu; test "$(cat "$1")" = png-bytes; test ! -e "$2"; '
+                'if touch "$1" 2>/dev/null; then exit 1; fi',
+                "probe",
+                str(live_shot),
+                str(live_secret),
+            ],
+            cwd=live_brain,
+            env=self.env,
+            timeout=20,
+        )
         key = self.repo / "link.key"
         key.symlink_to("ordinary")
         invoke([config["real"]["ro-host"], "-c", 'test -c link.key && test "$(cat ordinary)" = fixture'],

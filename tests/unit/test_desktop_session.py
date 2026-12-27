@@ -754,6 +754,174 @@ class PortForwardTests(unittest.TestCase):
 
 
 class DesktopPowerTests(unittest.TestCase):
+    def test_process_blockers_unwraps_bwrap_supervisors_and_ignores_user_double_dash(self):
+        uid = os.getuid()
+        other_uid = uid + 1
+        store = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
+        procs = {
+            "101": (
+                uid,
+                "S",
+                [
+                    f"{store}-bwrap-dbus-launch",
+                    "--handoff",
+                    "--proxy",
+                    f"{store}-xdg-dbus-proxy/bin/xdg-dbus-proxy",
+                    "--",
+                    f"{store}-wayland-secctx-launch",
+                    "--handoff",
+                    "--",
+                    f"{store}-bwrap-exec",
+                    "--cleanup-dir",
+                    "/run/user/1000/bwrap-runtime.abc",
+                    f"{store}-bubblewrap/bin/bwrap",
+                    "--unshare-all",
+                    "--setenv",
+                    "TERM",
+                    "--",
+                    "--",
+                    f"{store}-tini/bin/tini",
+                    "-g",
+                    "--",
+                    f"{store}-firefox/bin/.firefox-wrapped",
+                    "--no-remote",
+                    "--",
+                    "google-chrome",
+                ],
+            ),
+            "102": (
+                uid,
+                "S",
+                [
+                    f"{store}-bwrap-exec",
+                    f"{store}-bubblewrap/bin/bwrap",
+                    "--unshare-all",
+                    "--",
+                    f"{store}-tini/bin/tini",
+                    "-g",
+                    "--",
+                    f"{store}-bwrap-xwayland-init",
+                    "--satellite",
+                    f"{store}-xwayland-satellite/bin/xwayland-satellite",
+                    "--immodules-cache",
+                    f"{store}-immodules.cache",
+                    "--",
+                    f"{store}-bitwarden/bin/bitwarden",
+                    "--ozone-platform=x11",
+                ],
+            ),
+            "103": (
+                uid,
+                "S",
+                [
+                    f"{store}-bubblewrap/bin/bwrap",
+                    "--unshare-all",
+                    "--",
+                    f"{store}-bwrap-secret-env",
+                    "5",
+                    "--",
+                    f"{store}-tini/bin/tini",
+                    "-g",
+                    "--",
+                    f"{store}-electron/bin/electron",
+                    f"{store}-bitwarden/opt/Bitwarden/resources/app.asar",
+                ],
+            ),
+            "104": (
+                uid,
+                "S",
+                [
+                    f"{store}-bubblewrap/bin/bwrap",
+                    "--unshare-all",
+                    "--",
+                    f"{store}-tini/bin/tini",
+                    "-g",
+                    "--",
+                    f"{store}-imv/bin/imv",
+                    "--",
+                    "firefox",
+                ],
+            ),
+            "105": (
+                other_uid,
+                "S",
+                [f"{store}-qemu/bin/qemu-system-x86_64", "-machine", "none"],
+            ),
+        }
+        with tempfile.TemporaryDirectory(prefix="proc-power-") as tmp:
+            proc_root = Path(tmp)
+            for pid, (proc_uid, state, argv) in procs.items():
+                pdir = proc_root / pid
+                pdir.mkdir()
+                (pdir / "status").write_text(f"State:\t{state}\nUid:\t{proc_uid}\t{proc_uid}\t{proc_uid}\t{proc_uid}\n")
+                (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
+
+            with mock.patch.object(power.os, "readlink", side_effect=PermissionError("sandboxed")):
+                logout_blockers = power.process_blockers(False, proc_root=proc_root)
+                reboot_blockers = power.process_blockers(True, proc_root=proc_root)
+
+        self.assertEqual(
+            logout_blockers,
+            [
+                "Bitwarden: 2 process(es), PID 102, 103",
+                "Firefox: 1 process(es), PID 101",
+            ],
+        )
+        self.assertEqual(
+            reboot_blockers,
+            [
+                "Bitwarden: 2 process(es), PID 102, 103",
+                "Firefox: 1 process(es), PID 101",
+                "QEMU: 1 process(es), PID 105",
+            ],
+        )
+
+    def test_perform_logout_clears_session_sockets_before_swaymsg_exit(self):
+        args = types.SimpleNamespace(
+            rofi="/bin/rofi",
+            systemctl="/bin/systemctl",
+            swaymsg="/bin/swaymsg",
+            dbus_update_activation_environment="/bin/dbus-update-activation-environment",
+        )
+        calls = []
+
+        def record_run(cmd, **_kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with (
+            mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CURRENT_DESKTOP": "sway:X-Sway",
+                    "SWAYSOCK": "/run/user/1000/sway-ipc.42.sock",
+                    "WAYLAND_DISPLAY": "wayland-1",
+                },
+                clear=False,
+            ),
+            mock.patch.object(power.subprocess, "run", side_effect=record_run),
+        ):
+            power.perform_logout(args)
+
+        self.assertEqual(
+            calls,
+            [
+                ["/bin/systemctl", "--user", "unset-environment", "WAYLAND_DISPLAY", "SWAYSOCK", "DISPLAY"],
+                ["/bin/dbus-update-activation-environment", "WAYLAND_DISPLAY=", "SWAYSOCK=", "DISPLAY="],
+                ["/bin/swaymsg", "-s", "/run/user/1000/sway-ipc.42.sock", "exit"],
+            ],
+        )
+
+        # Unsupported desktop rejects before mutating activation environment.
+        calls.clear()
+        with (
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "unsupported"}, clear=False),
+            mock.patch.object(power.subprocess, "run", side_effect=record_run),
+        ):
+            with self.assertRaises(RuntimeError):
+                power.perform_logout(args)
+        self.assertEqual(calls, [])
+
     def test_devc_blockers_formatting_and_failure_tolerance(self):
         with mock.patch.object(
             power.subprocess,

@@ -179,6 +179,8 @@ in
         ".config/git"
         ".config/mozilla/firefox"
         ".cache/mozilla/firefox"
+        ".config/mozilla/firefox-direct"
+        ".cache/mozilla/firefox-direct"
         ".config/google-chrome"
         ".config/google-chrome-direct"
         ".cache/google-chrome-direct"
