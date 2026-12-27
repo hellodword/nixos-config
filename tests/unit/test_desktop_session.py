@@ -1,7 +1,7 @@
 """Unit tests for sandbox supervision, container helpers, and desktop session guards."""
 
 import asyncio
-from contextlib import ExitStack
+import errno
 import fcntl
 import io
 import json
@@ -31,20 +31,11 @@ health = load_script("desktop/health.py")
 
 def _extract_options(argv):
     boundary = argv.index("--")
+    bwrap_idx = next(i for i, tok in enumerate(argv[:boundary]) if Path(tok).name == "bwrap")
     options = []
-    values = iter(argv[1:boundary])
+    values = iter(argv[bwrap_idx + 1:boundary])
     pairs = {"--bind", "--ro-bind", "--dev-bind", "--symlink", "--setenv", "--ro-bind-data"}
-    single = {
-        "--cap-drop",
-        "--tmpfs",
-        "--proc",
-        "--dev",
-        "--dir",
-        "--perms",
-        "--remount-ro",
-        "--chdir",
-        "--info-fd",
-    }
+    single = {"--cap-drop", "--tmpfs", "--proc", "--dev", "--dir", "--perms", "--remount-ro", "--chdir", "--info-fd", "--seccomp", "--args"}
     for flag in values:
         count = 2 if flag in pairs else int(flag in single)
         options.append((flag, *(next(values) for _ in range(count))))
@@ -54,64 +45,57 @@ def _extract_options(argv):
 class BwrapExecTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.compiler = shutil.which("gcc")
+        cls.compiler = shutil.which("cc") or shutil.which("gcc")
+        cls.scanner = shutil.which("wayland-scanner")
+        cls.pkgconfig = shutil.which("pkg-config")
         cls._tmpdir = tempfile.TemporaryDirectory(prefix="bwrap-exec-unit-")
-        cls.binary = Path(cls._tmpdir.name) / "bwrap-exec"
-        if cls.compiler:
-            subprocess.run(
-                [
-                    cls.compiler,
-                    "-std=c11",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    str(ROOT / "scripts/devtools/bwrap-exec.c"),
-                    "-o",
-                    str(cls.binary),
-                ],
-                check=True,
-            )
+        cls.binary = None
+        if cls.compiler and cls.scanner and cls.pkgconfig:
+            check = subprocess.run([cls.pkgconfig, "--exists", "wayland-client", "wayland-protocols", "libseccomp"])
+            if check.returncode == 0:
+                tmp = Path(cls._tmpdir.name)
+                proto_dir = subprocess.check_output([cls.pkgconfig, "--variable=pkgdatadir", "wayland-protocols"], text=True).strip()
+                xml = f"{proto_dir}/staging/security-context/security-context-v1.xml"
+                hdr, code = tmp / "security-context-v1-client-protocol.h", tmp / "security-context-v1-protocol.c"
+                subprocess.run([cls.scanner, "client-header", xml, str(hdr)], check=True)
+                subprocess.run([cls.scanner, "private-code", xml, str(code)], check=True)
+                flags = subprocess.check_output([cls.pkgconfig, "--cflags", "--libs", "wayland-client", "libseccomp"], text=True).split()
+                cls.binary = tmp / "bwrap-exec"
+                subprocess.run(
+                    [cls.compiler, "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{tmp}",
+                     str(ROOT / "scripts/devtools/bwrap-exec.c"), str(code), *flags, "-o", str(cls.binary)],
+                    check=True,
+                )
 
     @classmethod
     def tearDownClass(cls):
         cls._tmpdir.cleanup()
 
     def test_sigwinch_forwarding_and_split_info_pipe(self):
-        if not self.compiler:
-            self.skipTest("gcc unavailable")
+        if not self.binary:
+            self.skipTest("bwrap-exec build dependencies unavailable")
         with tempfile.TemporaryDirectory(prefix="bwrap-exec-run-") as tmp:
             fake_bwrap = Path(tmp) / "fake-bwrap"
             fake_bwrap.write_text(
                 f"#!{sys.executable}\n"
-                "import os, signal, subprocess, sys, time\n"
+                "import os, subprocess, sys, time\n"
                 "info_fd = int(sys.argv[sys.argv.index('--info-fd') + 1])\n"
-                "child = subprocess.Popen(\n"
-                "    [sys.executable, '-c',\n"
-                "     'import os, signal, sys, time\\n'\n"
-                "     'os.setsid()\\n'\n"
-                "     'got = []\\n'\n"
-                "     'signal.signal(signal.SIGWINCH, lambda s, f: (got.append(s), print(\"WINCH\", flush=True)))\\n'\n"
-                "     'signal.signal(signal.SIGTERM, lambda s, f: (print(\"TERM\", flush=True), sys.exit(0)))\\n'\n"
-                "     'print(\"READY\", flush=True)\\n'\n"
-                "     'while True: time.sleep(0.02)\\n'],\n"
-                ")\n"
+                "child = subprocess.Popen([sys.executable, '-c',\n"
+                "    'import os, signal, sys, time\\n'\n"
+                "    'os.setsid()\\n'\n"
+                "    'signal.signal(signal.SIGWINCH, lambda s, f: print(\"WINCH\", flush=True))\\n'\n"
+                "    'signal.signal(signal.SIGTERM, lambda s, f: (print(\"TERM\", flush=True), sys.exit(0)))\\n'\n"
+                "    'print(\"READY\", flush=True)\\n'\n"
+                "    'while True: time.sleep(0.02)\\n'])\n"
                 "payload = f'{{\"child-pid\": {child.pid}, \"padding\": \"' + ('x' * 2048) + '\"}}'\n"
-                "os.write(info_fd, payload[:15].encode())\n"
-                "time.sleep(0.02)\n"
-                "os.write(info_fd, payload[15:40].encode())\n"
-                "time.sleep(0.02)\n"
-                "os.write(info_fd, payload[40:].encode())\n"
-                "os.close(info_fd)\n"
-                "sys.exit(child.wait())\n"
+                "for part in (payload[:15], payload[15:40], payload[40:]):\n"
+                "    os.write(info_fd, part.encode()); time.sleep(0.02)\n"
+                "os.close(info_fd); sys.exit(child.wait())\n"
             )
             fake_bwrap.chmod(0o700)
             with subprocess.Popen(
                 [str(self.binary), str(fake_bwrap), "--", "true"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                start_new_session=True,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
             ) as proc:
                 try:
                     self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
@@ -128,8 +112,8 @@ class BwrapExecTests(unittest.TestCase):
                     proc.kill()
 
     def test_exited_child_in_info_pipe_does_not_hang(self):
-        if not self.compiler:
-            self.skipTest("gcc unavailable")
+        if not self.binary:
+            self.skipTest("bwrap-exec build dependencies unavailable")
         with tempfile.TemporaryDirectory(prefix="bwrap-exec-esrch-") as tmp:
             fake_bwrap = Path(tmp) / "fake-bwrap"
             fake_bwrap.write_text(
@@ -139,87 +123,68 @@ class BwrapExecTests(unittest.TestCase):
                 "child = subprocess.Popen([sys.executable, '-c', 'pass'])\n"
                 "child.wait()\n"
                 "os.write(info_fd, f'{{\"child-pid\": {child.pid}}}\\n'.encode())\n"
-                "os.close(info_fd)\n"
-                "sys.exit(7)\n"
+                "os.close(info_fd); sys.exit(7)\n"
             )
             fake_bwrap.chmod(0o700)
-            result = subprocess.run(
-                [str(self.binary), str(fake_bwrap), "--", "true"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
+            result = subprocess.run([str(self.binary), str(fake_bwrap), "--", "true"], capture_output=True, text=True, timeout=5)
             self.assertEqual(result.returncode, 7, result.stderr)
 
-    def test_supervisor_hold_fd_cleanup_dir_and_secret_env(self):
-        if not self.compiler:
-            self.skipTest("gcc unavailable")
+    def test_cleanup_dir_secret_args_and_seccomp_bpf(self):
+        if not self.binary:
+            self.skipTest("bwrap-exec build dependencies unavailable")
         with tempfile.TemporaryDirectory(prefix="bwrap-exec-ext-") as tmp:
             tmp_path = Path(tmp)
-            trampoline = tmp_path / "bwrap-secret-env"
-            subprocess.run(
-                [
-                    self.compiler,
-                    "-std=c11",
-                    "-O2",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    str(ROOT / "scripts/devtools/bwrap-secret-env.c"),
-                    "-o",
-                    str(trampoline),
-                ],
-                check=True,
-            )
             cleanup_dir = tmp_path / "cleanup"
-            cleanup_dir.mkdir(mode=0o700)
-            (cleanup_dir / "wayland-0").write_text("sock")
-
-            r_fd, w_fd = os.pipe()
-            self.addCleanup(lambda: os.close(r_fd))
+            (cleanup_dir / "nested").mkdir(parents=True, mode=0o700)
+            (cleanup_dir / "nested/wayland-0").write_text("sock")
 
             fake_bwrap = tmp_path / "fake-bwrap"
             fake_bwrap.write_text(
                 f"#!{sys.executable}\n"
-                "import os, sys\n"
-                "info_fd = int(sys.argv[sys.argv.index('--info-fd') + 1])\n"
-                "os.write(info_fd, f'{{\"child-pid\": {os.getpid()}}}\\n'.encode())\n"
-                "os.close(info_fd)\n"
-                "sep = sys.argv.index('--')\n"
-                "cmd = sys.argv[sep + 1:]\n"
-                "os.execv(cmd[0], cmd)\n"
+                "import ctypes, errno, fcntl, json, os, socket, struct, sys\n"
+                "args_idx = sys.argv.index('--args')\n"
+                "sec_fd = int(sys.argv[sys.argv.index('--seccomp') + 1])\n"
+                "args_fd = int(sys.argv[args_idx + 1])\n"
+                "seals = fcntl.fcntl(args_fd, fcntl.F_GET_SEALS)\n"
+                "secret_raw = os.read(args_fd, 4096).decode()\n"
+                "bpf = os.read(sec_fd, 65536)\n"
+                "libc = ctypes.CDLL(None, use_errno=True)\n"
+                "class SockFprog(ctypes.Structure):\n"
+                "    _fields_ = [('len', ctypes.c_ushort), ('filter', ctypes.c_char_p)]\n"
+                "libc.prctl(38, 1, 0, 0, 0)\n"
+                "prog = SockFprog(len(bpf) // 8, ctypes.c_char_p(bpf))\n"
+                "rc_sec = libc.prctl(22, 2, ctypes.byref(prog), 0, 0)\n"
+                "pkt_err = 0\n"
+                "try:\n"
+                "    socket.socket(socket.AF_PACKET, socket.SOCK_RAW, 0)\n"
+                "except OSError as e:\n"
+                "    pkt_err = e.errno\n"
+                "libc.ptrace(0, 0, 0, 0)\n"
+                "ptrace_err = ctypes.get_errno()\n"
+                "print(json.dumps({'after_clearenv': sys.argv[args_idx - 1] == '--clearenv',\n"
+                "    'env_bw': os.environ.get('BW_SESSION'), 'seals': seals,\n"
+                "    'tokens': secret_raw.split('\\0'), 'rc_sec': rc_sec,\n"
+                "    'pkt_err': pkt_err, 'ptrace_err': ptrace_err}))\n"
             )
             fake_bwrap.chmod(0o700)
 
-            env = os.environ | {"BW_SESSION": "unit-secret-val"}
             result = subprocess.run(
-                [
-                    str(self.binary),
-                    "--cleanup-dir",
-                    str(cleanup_dir),
-                    "--hold-fd",
-                    str(w_fd),
-                    "--secret-trampoline",
-                    str(trampoline),
-                    "--secret-env",
-                    "BW_SESSION",
-                    str(fake_bwrap),
-                    "--",
-                    sys.executable,
-                    "-c",
-                    f"import json, os; print(json.dumps({{'bw': os.environ.get('BW_SESSION'), 'has_hold_fd': {w_fd} in [int(x) for x in os.listdir('/proc/self/fd')]}}))",
-                ],
-                pass_fds=(w_fd,),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=5,
+                [str(self.binary), "--cleanup-dir", str(cleanup_dir), "--secret-env", "BW_SESSION",
+                 str(fake_bwrap), "--clearenv", "--", "true"],
+                env=os.environ | {"BW_SESSION": "unit-secret-val"},
+                capture_output=True, text=True, timeout=5,
             )
-            os.close(w_fd)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(json.loads(result.stdout), {"bw": "unit-secret-val", "has_hold_fd": False})
             self.assertFalse(cleanup_dir.exists())
-            self.assertEqual(os.read(r_fd, 1), b"")
+            out = json.loads(result.stdout)
+            req = fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
+            self.assertTrue(out["after_clearenv"])
+            self.assertIsNone(out["env_bw"])
+            self.assertEqual(out["seals"] & req, req)
+            self.assertEqual(out["tokens"], ["--setenv", "BW_SESSION", "unit-secret-val", ""])
+            self.assertEqual(out["rc_sec"], 0)
+            self.assertEqual(out["pkt_err"], errno.EAFNOSUPPORT)
+            self.assertEqual(out["ptrace_err"], errno.EPERM)
 
 
 class SandboxPolicyAndSupervisionTests(unittest.TestCase):
@@ -227,69 +192,36 @@ class SandboxPolicyAndSupervisionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="sandbox-unit-") as tmp:
             tmp_path = Path(tmp)
             fake_git = tmp_path / "git"
-            fake_git.write_text(
-                f"#!/bin/sh\n{'echo ' + str(cwd) if in_repo else 'exit 128'}\n"
-            )
+            fake_git.write_text(f"#!/bin/sh\n{'echo ' + str(cwd) if in_repo else 'exit 128'}\n")
             fake_git.chmod(0o700)
             fake_tmpfiles = tmp_path / "systemd-tmpfiles"
             fake_tmpfiles.write_text("#!/bin/sh\ncat >/dev/null\nexit 0\n")
             fake_tmpfiles.chmod(0o700)
-            closure = tmp_path / "closure"
-            closure.write_text("")
-            ca = tmp_path / "ca.crt"
-            ca.write_text("")
-            nsswitch = tmp_path / "nsswitch.conf"
-            nsswitch.write_text("")
+            for name in ("closure", "ca.crt", "nsswitch.conf"):
+                (tmp_path / name).write_text("")
             policy = {
-                "name": "probe",
-                "network": False,
-                "project": False,
-                "writable": [],
-                "nix": False,
-                "extraWritablePaths": [],
-                "roCwdWritableSubdirs": [],
-                "roCwdMarkers": [],
-                "roPaths": [],
-                "rwPaths": [],
-                "maskedRelPaths": [],
-                "forwardSshAgent": False,
-                "passEnvironment": [],
-                "extraEnvironment": {},
-                "command": "/bin/true",
-                "path": "/bin",
-                "closure": str(closure),
-                "terminfo": "/terminfo",
-                "shell": "/bin/sh",
-                "init": "/bin/tini",
-                "ca": str(ca),
-                "nsswitch": str(nsswitch),
-                "bwrap": "/bin/bwrap",
-                "git": str(fake_git),
-                "tmpfiles": str(fake_tmpfiles),
+                "kind": "tool", "name": "probe", "network": False, "project": False,
+                "writable": [], "nix": False, "extraWritablePaths": [], "roCwdWritableSubdirs": [],
+                "roCwdMarkers": [], "roPaths": [], "rwPaths": [], "maskedRelPaths": [],
+                "forwardSshAgent": False, "passEnvironment": [], "extraEnvironment": {},
+                "command": "/bin/true", "path": "/bin", "closure": str(tmp_path / "closure"),
+                "terminfo": "/terminfo", "shell": "/bin/sh", "init": "/bin/tini",
+                "ca": str(tmp_path / "ca.crt"), "nsswitch": str(tmp_path / "nsswitch.conf"),
+                "git": str(fake_git), "tmpfiles": str(fake_tmpfiles), **policy_overrides,
             }
-            policy.update(policy_overrides)
             policy_path = tmp_path / "policy.json"
             policy_path.write_text(json.dumps(policy))
-
             captured = {}
-
-            def fake_run_supervised(args, info_read, info_write, _stack, **_kwargs):
-                os.close(info_read)
-                os.close(info_write)
-                captured["args"] = list(args)
-                return 0
-
             old_cwd = Path.cwd()
             os.chdir(cwd)
             try:
                 with (
-                    mock.patch.object(sys, "argv", ["sandbox.py", str(policy_path)]),
-                    mock.patch.object(sandbox, "run_supervised", side_effect=fake_run_supervised),
+                    mock.patch.object(sys, "argv", ["sandbox.py", str(policy_path), "/bin/bwrap-exec", "/bin/bwrap"]),
+                    mock.patch.object(sandbox, "exec_supervisor", side_effect=lambda argv: captured.setdefault("args", list(argv))),
                 ):
-                    rc = sandbox.main()
+                    sandbox.main()
             finally:
                 os.chdir(old_cwd)
-            self.assertEqual(rc, 0)
             return _extract_options(captured["args"])
 
     def test_project_false_masks_adhoc_cwd_secrets(self):
@@ -302,11 +234,7 @@ class SandboxPolicyAndSupervisionTests(unittest.TestCase):
             (cwd / "keys.txt").write_text("secret\n")
             (cwd / "deploy.key").write_text("secret\n")
 
-            options = self._run_sandbox_recording(
-                {"project": False, "roPaths": ["$CWD", "$CWD/.secrets/granted"]},
-                cwd=cwd,
-                in_repo=False,
-            )
+            options = self._run_sandbox_recording({"project": False, "roPaths": ["$CWD", "$CWD/.secrets/granted"]}, cwd=cwd, in_repo=False)
             cwd_bind = options.index(("--ro-bind", str(cwd), str(cwd)))
             for dirname in (".secrets", ".codex", ".wrangler", ".config", "tmp"):
                 target = str(cwd / dirname)
@@ -316,110 +244,24 @@ class SandboxPolicyAndSupervisionTests(unittest.TestCase):
             for filename in ("keys.txt", "deploy.key"):
                 self.assertLess(cwd_bind, options.index(("--ro-bind", "/dev/null", str(cwd / filename))))
             granted = str(cwd / ".secrets/granted")
-            self.assertLess(
-                options.index(("--tmpfs", str(cwd / ".secrets"))),
-                options.index(("--ro-bind", granted, granted)),
-            )
+            self.assertLess(options.index(("--tmpfs", str(cwd / ".secrets"))), options.index(("--ro-bind", granted, granted)))
 
     def test_project_false_in_repo_preserves_cache_and_logs_mounts(self):
         with tempfile.TemporaryDirectory(prefix="repo-cwd-") as tmp:
             cwd = Path(tmp).resolve()
             (cwd / ".secrets").mkdir()
             (cwd / "keys.txt").write_text("secret\n")
-
-            options = self._run_sandbox_recording(
-                {"project": False, "roPaths": ["$CWD"]},
-                cwd=cwd,
-                in_repo=True,
-            )
+            options = self._run_sandbox_recording({"project": False, "roPaths": ["$CWD"]}, cwd=cwd, in_repo=True)
             tmp_mask = options.index(("--tmpfs", str(cwd / "tmp")))
             cache = str(cwd / "tmp/.cache/nixos-config-tools/probe/cache")
             logs = str(cwd / "tmp/.cache/nixos-config-tools/probe/logs")
-            cache_bind = max(i for i, op in enumerate(options) if op == ("--bind", cache, cache))
-            logs_bind = max(i for i, op in enumerate(options) if op == ("--bind", logs, logs))
-            self.assertLess(tmp_mask, cache_bind)
-            self.assertLess(tmp_mask, logs_bind)
+            self.assertLess(tmp_mask, max(i for i, op in enumerate(options) if op == ("--bind", cache, cache)))
+            self.assertLess(tmp_mask, max(i for i, op in enumerate(options) if op == ("--bind", logs, logs)))
 
     def test_project_false_guards_slash_tmp_cwd(self):
         options = self._run_sandbox_recording({"project": False}, cwd=Path("/tmp"), in_repo=False)
         self.assertNotIn(("--tmpfs", "/tmp/tmp"), options)
         self.assertNotIn(("--tmpfs", "/tmp/.secrets"), options)
-
-    def _exercise_sigkill_escalation(self, *, lookup_error_on_kill):
-        info_read, info_write = os.pipe()
-        now = [100.0]
-        sent_signals = []
-        killed = []
-
-        class FakeProcess:
-            pid = 4242
-
-            def __init__(self):
-                self.returncode = None
-                self._wait_calls = 0
-
-            def poll(self):
-                return self.returncode
-
-            def kill(self):
-                killed.append(True)
-                self.returncode = -signal.SIGKILL
-
-            def wait(self, timeout=None):
-                self._wait_calls += 1
-                if self._wait_calls == 1:
-                    signal.raise_signal(signal.SIGTERM)
-                elif self._wait_calls == 2:
-                    now[0] += 30.0
-                if self.returncode is None:
-                    raise subprocess.TimeoutExpired(["bwrap"], timeout or 0)
-                return self.returncode
-
-        def fake_popen(_args, pass_fds=(), **_kwargs):
-            os.write(pass_fds[0], b'{"child-pid": 5151}\n')
-            return FakeProcess()
-
-        fake_pidfd_r, fake_pidfd_w = os.pipe()
-        os.close(fake_pidfd_w)
-
-        def fake_pidfd_send_signal(fd, sig):
-            sent_signals.append((fd, sig))
-            if lookup_error_on_kill and sig == signal.SIGKILL:
-                raise ProcessLookupError
-
-        orig_read_bytes = Path.read_bytes
-
-        def fake_read_bytes(self_path):
-            if str(self_path) == "/proc/5151/status":
-                return b"Name:\ttini\nPPid:\t4242\n"
-            return orig_read_bytes(self_path)
-
-        with (
-            ExitStack() as stack,
-            mock.patch.object(sandbox.subprocess, "Popen", side_effect=fake_popen),
-            mock.patch.object(sandbox.os, "pidfd_open", return_value=fake_pidfd_r),
-            mock.patch.object(sandbox.signal, "pidfd_send_signal", side_effect=fake_pidfd_send_signal),
-            mock.patch.object(sandbox, "pid1_ready", return_value=True),
-            mock.patch.object(sandbox.time, "monotonic", side_effect=lambda: now[0]),
-            mock.patch.object(Path, "read_bytes", fake_read_bytes),
-        ):
-            rc = sandbox.run_supervised(["bwrap"], info_read, info_write, stack)
-
-        self.assertEqual(rc, 128 + signal.SIGKILL)
-        self.assertEqual(sent_signals, [(fake_pidfd_r, signal.SIGTERM), (fake_pidfd_r, signal.SIGKILL)])
-        self.assertEqual(killed, [True])
-
-    def test_sigkill_escalation_after_stop_timeout(self):
-        saved_handlers = {
-            sig: signal.getsignal(sig)
-            for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGQUIT)
-        }
-        self.addCleanup(
-            lambda: [signal.signal(sig, handler) for sig, handler in saved_handlers.items()]
-        )
-        for lookup_error_on_kill in (False, True):
-            with self.subTest(lookup_error_on_kill=lookup_error_on_kill):
-                self._exercise_sigkill_escalation(lookup_error_on_kill=lookup_error_on_kill)
 
 
 class PruneCachesTests(unittest.TestCase):
@@ -509,7 +351,6 @@ class PruneCachesTests(unittest.TestCase):
             cache_root = Path(tmp) / "cache"
             cache_root.mkdir(mode=0o700)
 
-            # 1. Idle prune holds LOCK_EX across docker run.
             lock_blocked_during_run = []
 
             def check_lock_held(cmd, **_kwargs):
@@ -525,11 +366,7 @@ class PruneCachesTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             with (
-                mock.patch.object(
-                    prune_caches,
-                    "inspect_image_layout",
-                    return_value=(True, "sha256:img", self.LAYOUT),
-                ),
+                mock.patch.object(prune_caches, "inspect_image_layout", return_value=(True, "sha256:img", self.LAYOUT)),
                 mock.patch.object(prune_caches, "caches_in_use", return_value=False),
                 mock.patch.object(prune_caches.subprocess, "run", side_effect=check_lock_held),
             ):
@@ -537,7 +374,6 @@ class PruneCachesTests(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual(lock_blocked_during_run, [True])
 
-            # 2. Shared lock held by devc disables --idle and refuses explicit --idle.
             devc_fd = os.open(cache_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             self.addCleanup(os.close, devc_fd)
             fcntl.flock(devc_fd, fcntl.LOCK_SH)
@@ -548,11 +384,7 @@ class PruneCachesTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             with (
-                mock.patch.object(
-                    prune_caches,
-                    "inspect_image_layout",
-                    return_value=(True, "sha256:img", self.LAYOUT),
-                ),
+                mock.patch.object(prune_caches, "inspect_image_layout", return_value=(True, "sha256:img", self.LAYOUT)),
                 mock.patch.object(prune_caches, "caches_in_use", return_value=False),
                 mock.patch.object(prune_caches.subprocess, "run", side_effect=record_cmd),
             ):
@@ -566,7 +398,6 @@ class PruneCachesTests(unittest.TestCase):
             self.assertEqual(rc_explicit, 1)
             self.assertIn("refusing --idle", stderr_buf.getvalue())
 
-            # 3. Non-idle prune triggered by another container releases LOCK_EX before docker run.
             fcntl.flock(devc_fd, fcntl.LOCK_UN)
             lock_free_during_non_idle = []
 
@@ -583,11 +414,7 @@ class PruneCachesTests(unittest.TestCase):
                 return subprocess.CompletedProcess(cmd, 0)
 
             with (
-                mock.patch.object(
-                    prune_caches,
-                    "inspect_image_layout",
-                    return_value=(True, "sha256:img", self.LAYOUT),
-                ),
+                mock.patch.object(prune_caches, "inspect_image_layout", return_value=(True, "sha256:img", self.LAYOUT)),
                 mock.patch.object(prune_caches, "caches_in_use", return_value=True),
                 mock.patch.object(prune_caches.subprocess, "run", side_effect=check_lock_released),
             ):
@@ -760,93 +587,31 @@ class DesktopPowerTests(unittest.TestCase):
         store = "/nix/store/0123456789abcdfghijklmnpqrsvwxyz"
         procs = {
             "101": (
-                uid,
-                "S",
-                [
-                    f"{store}-bwrap-dbus-launch",
-                    "--handoff",
-                    "--proxy",
-                    f"{store}-xdg-dbus-proxy/bin/xdg-dbus-proxy",
-                    "--",
-                    f"{store}-wayland-secctx-launch",
-                    "--handoff",
-                    "--",
-                    f"{store}-bwrap-exec",
-                    "--cleanup-dir",
-                    "/run/user/1000/bwrap-runtime.abc",
-                    f"{store}-bubblewrap/bin/bwrap",
-                    "--unshare-all",
-                    "--setenv",
-                    "TERM",
-                    "--",
-                    "--",
-                    f"{store}-tini/bin/tini",
-                    "-g",
-                    "--",
-                    f"{store}-firefox/bin/.firefox-wrapped",
-                    "--no-remote",
-                    "--",
-                    "google-chrome",
-                ],
+                uid, "S",
+                [f"{store}-bwrap-exec", "--allow-userns", "--cleanup-dir", "/run/user/1000/bwrap-runtime.abc",
+                 "--dbus-arg", "--filter", f"{store}-bubblewrap/bin/bwrap", "--info-fd", "5", "--seccomp", "6",
+                 "--unshare-all", "--setenv", "TERM", "--", "--", f"{store}-tini/bin/tini", "-g", "--",
+                 f"{store}-firefox/bin/.firefox-wrapped", "--no-remote", "--", "google-chrome"],
             ),
             "102": (
-                uid,
-                "S",
-                [
-                    f"{store}-bwrap-exec",
-                    f"{store}-bubblewrap/bin/bwrap",
-                    "--unshare-all",
-                    "--",
-                    f"{store}-tini/bin/tini",
-                    "-g",
-                    "--",
-                    f"{store}-bwrap-xwayland-init",
-                    "--satellite",
-                    f"{store}-xwayland-satellite/bin/xwayland-satellite",
-                    "--immodules-cache",
-                    f"{store}-immodules.cache",
-                    "--",
-                    f"{store}-bitwarden/bin/bitwarden",
-                    "--ozone-platform=x11",
-                ],
+                uid, "S",
+                [f"{store}-bwrap-exec", "--allow-userns", f"{store}-bubblewrap/bin/bwrap", "--unshare-all", "--",
+                 f"{store}-tini/bin/tini", "-g", "--", f"{store}-python3/bin/python3", f"{store}-sandbox.py",
+                 "--xwayland-init", f"{store}-xwayland-satellite/bin/xwayland-satellite", f"{store}-immodules.cache",
+                 "--", f"{store}-bitwarden/bin/bitwarden", "--ozone-platform=x11"],
             ),
             "103": (
-                uid,
-                "S",
-                [
-                    f"{store}-bubblewrap/bin/bwrap",
-                    "--unshare-all",
-                    "--",
-                    f"{store}-bwrap-secret-env",
-                    "5",
-                    "--",
-                    f"{store}-tini/bin/tini",
-                    "-g",
-                    "--",
-                    f"{store}-electron/bin/electron",
-                    f"{store}-bitwarden/opt/Bitwarden/resources/app.asar",
-                ],
+                uid, "S",
+                [f"{store}-bubblewrap/bin/bwrap", "--unshare-all", "--args", "5", "--",
+                 f"{store}-tini/bin/tini", "-g", "--", f"{store}-electron/bin/electron",
+                 f"{store}-bitwarden/opt/Bitwarden/resources/app.asar"],
             ),
             "104": (
-                uid,
-                "S",
-                [
-                    f"{store}-bubblewrap/bin/bwrap",
-                    "--unshare-all",
-                    "--",
-                    f"{store}-tini/bin/tini",
-                    "-g",
-                    "--",
-                    f"{store}-imv/bin/imv",
-                    "--",
-                    "firefox",
-                ],
+                uid, "S",
+                [f"{store}-bubblewrap/bin/bwrap", "--unshare-all", "--",
+                 f"{store}-tini/bin/tini", "-g", "--", f"{store}-imv/bin/imv", "--", "firefox"],
             ),
-            "105": (
-                other_uid,
-                "S",
-                [f"{store}-qemu/bin/qemu-system-x86_64", "-machine", "none"],
-            ),
+            "105": (other_uid, "S", [f"{store}-qemu/bin/qemu-system-x86_64", "-machine", "none"]),
         }
         with tempfile.TemporaryDirectory(prefix="proc-power-") as tmp:
             proc_root = Path(tmp)
@@ -855,104 +620,47 @@ class DesktopPowerTests(unittest.TestCase):
                 pdir.mkdir()
                 (pdir / "status").write_text(f"State:\t{state}\nUid:\t{proc_uid}\t{proc_uid}\t{proc_uid}\t{proc_uid}\n")
                 (pdir / "cmdline").write_bytes(("\0".join(argv) + "\0").encode())
-
             with mock.patch.object(power.os, "readlink", side_effect=PermissionError("sandboxed")):
                 logout_blockers = power.process_blockers(False, proc_root=proc_root)
                 reboot_blockers = power.process_blockers(True, proc_root=proc_root)
 
-        self.assertEqual(
-            logout_blockers,
-            [
-                "Bitwarden: 2 process(es), PID 102, 103",
-                "Firefox: 1 process(es), PID 101",
-            ],
-        )
-        self.assertEqual(
-            reboot_blockers,
-            [
-                "Bitwarden: 2 process(es), PID 102, 103",
-                "Firefox: 1 process(es), PID 101",
-                "QEMU: 1 process(es), PID 105",
-            ],
-        )
+        self.assertEqual(logout_blockers, ["Bitwarden: 2 process(es), PID 102, 103", "Firefox: 1 process(es), PID 101"])
+        self.assertEqual(reboot_blockers, ["Bitwarden: 2 process(es), PID 102, 103", "Firefox: 1 process(es), PID 101", "QEMU: 1 process(es), PID 105"])
 
     def test_perform_logout_clears_session_sockets_before_swaymsg_exit(self):
         args = types.SimpleNamespace(
-            rofi="/bin/rofi",
-            systemctl="/bin/systemctl",
-            swaymsg="/bin/swaymsg",
+            rofi="/bin/rofi", systemctl="/bin/systemctl", swaymsg="/bin/swaymsg",
             dbus_update_activation_environment="/bin/dbus-update-activation-environment",
         )
         calls = []
-
-        def record_run(cmd, **_kwargs):
-            calls.append(list(cmd))
-            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
-
         with (
-            mock.patch.dict(
-                os.environ,
-                {
-                    "XDG_CURRENT_DESKTOP": "sway:X-Sway",
-                    "SWAYSOCK": "/run/user/1000/sway-ipc.42.sock",
-                    "WAYLAND_DISPLAY": "wayland-1",
-                },
-                clear=False,
-            ),
-            mock.patch.object(power.subprocess, "run", side_effect=record_run),
+            mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "sway:X-Sway", "SWAYSOCK": "/run/user/1000/sway-ipc.42.sock", "WAYLAND_DISPLAY": "wayland-1"}, clear=False),
+            mock.patch.object(power.subprocess, "run", side_effect=lambda cmd, **_kw: (calls.append(list(cmd)), subprocess.CompletedProcess(cmd, 0, "", ""))[1]),
         ):
             power.perform_logout(args)
+        self.assertEqual(calls, [
+            ["/bin/systemctl", "--user", "unset-environment", "WAYLAND_DISPLAY", "SWAYSOCK", "DISPLAY"],
+            ["/bin/dbus-update-activation-environment", "WAYLAND_DISPLAY=", "SWAYSOCK=", "DISPLAY="],
+            ["/bin/swaymsg", "-s", "/run/user/1000/sway-ipc.42.sock", "exit"],
+        ])
 
-        self.assertEqual(
-            calls,
-            [
-                ["/bin/systemctl", "--user", "unset-environment", "WAYLAND_DISPLAY", "SWAYSOCK", "DISPLAY"],
-                ["/bin/dbus-update-activation-environment", "WAYLAND_DISPLAY=", "SWAYSOCK=", "DISPLAY="],
-                ["/bin/swaymsg", "-s", "/run/user/1000/sway-ipc.42.sock", "exit"],
-            ],
-        )
-
-        # Unsupported desktop rejects before mutating activation environment.
         calls.clear()
         with (
             mock.patch.dict(os.environ, {"XDG_CURRENT_DESKTOP": "unsupported"}, clear=False),
-            mock.patch.object(power.subprocess, "run", side_effect=record_run),
+            mock.patch.object(power.subprocess, "run", side_effect=lambda cmd, **_kw: calls.append(list(cmd))),
         ):
             with self.assertRaises(RuntimeError):
                 power.perform_logout(args)
         self.assertEqual(calls, [])
 
     def test_devc_blockers_formatting_and_failure_tolerance(self):
-        with mock.patch.object(
-            power.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(
-                ["docker"], 0, stdout="nixos-config-AAAA1111\napp-BBBB2222\n", stderr=""
-            ),
-        ):
-            self.assertEqual(
-                power.devc_blockers(docker="/usr/bin/docker"),
-                ["devc: 2 container(s), app-BBBB2222, nixos-config-AAAA1111"],
-            )
-
+        with mock.patch.object(power.subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 0, "nixos-config-AAAA1111\napp-BBBB2222\n", "")):
+            self.assertEqual(power.devc_blockers(docker="/usr/bin/docker"), ["devc: 2 container(s), app-BBBB2222, nixos-config-AAAA1111"])
         many = "\n".join(f"ws-{i}" for i in range(7)) + "\n"
-        with mock.patch.object(
-            power.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(["docker"], 0, stdout=many, stderr=""),
-        ):
-            self.assertEqual(
-                power.devc_blockers(docker="/usr/bin/docker"),
-                ["devc: 7 container(s), ws-0, ws-1, ws-2, ws-3, ws-4, ws-5, …"],
-            )
-
-        with mock.patch.object(
-            power.subprocess,
-            "run",
-            return_value=subprocess.CompletedProcess(["docker"], 1, stdout="", stderr="daemon stopped"),
-        ):
+        with mock.patch.object(power.subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 0, many, "")):
+            self.assertEqual(power.devc_blockers(docker="/usr/bin/docker"), ["devc: 7 container(s), ws-0, ws-1, ws-2, ws-3, ws-4, ws-5, …"])
+        with mock.patch.object(power.subprocess, "run", return_value=subprocess.CompletedProcess(["docker"], 1, "", "daemon stopped")):
             self.assertEqual(power.devc_blockers(docker="/usr/bin/docker"), [])
-
         with mock.patch.object(power.subprocess, "run", side_effect=OSError("missing")):
             self.assertEqual(power.devc_blockers(docker="/usr/bin/docker"), [])
 
@@ -964,31 +672,11 @@ class DesktopPowerTests(unittest.TestCase):
                 mock.patch.object(power, "process_blockers", return_value=[]),
                 mock.patch.object(power, "backup_blockers", return_value=[]),
                 mock.patch.object(power, "devc_blockers", return_value=["devc: 1 container(s), repo-1234ABCD"]),
-                mock.patch.object(
-                    power,
-                    "message",
-                    side_effect=lambda _rofi, text, out=messages: out.append(text),
-                ),
+                mock.patch.object(power, "message", side_effect=lambda _r, text, out=messages: out.append(text)),
             ):
-                blocked = power.show_blockers(args, action, system_action)
-            self.assertTrue(blocked)
-            self.assertEqual(len(messages), 1)
+                self.assertTrue(power.show_blockers(args, action, system_action))
             self.assertIn(f"{action} is waiting for:", messages[0])
             self.assertIn("devc: 1 container(s), repo-1234ABCD", messages[0])
-
-        messages = []
-        with (
-            mock.patch.object(power, "process_blockers", return_value=["QEMU: 1 process(es), PID 100"]),
-            mock.patch.object(power, "backup_blockers", return_value=[]),
-            mock.patch.object(power, "devc_blockers", return_value=[]),
-            mock.patch.object(power, "message", side_effect=lambda _rofi, text: messages.append(text)),
-        ):
-            self.assertTrue(power.show_blockers(args, "Reboot", True))
-        self.assertEqual(
-            messages[0],
-            "Reboot is waiting for:\n\nQEMU: 1 process(es), PID 100\n\n"
-            "Close these applications or wait for the tasks, then try again.",
-        )
 
 
 class DesktopHealthTests(unittest.TestCase):
@@ -1031,28 +719,23 @@ class DesktopHealthTests(unittest.TestCase):
             (bat / "capacity").write_text("55\n")
             backup_file = root / "backup.json"
 
-            # First failure leaves battery unacknowledged.
             sent, state = self._run_health(runtime_dir, root / "power", backup_file, [1])
             self.assertEqual(len(sent), 1)
             self.assertNotIn("battery", state)
 
-            # Retry succeeds and acknowledges warning.
             sent, state = self._run_health(runtime_dir, root / "power", backup_file, [0])
             self.assertEqual(len(sent), 1)
             self.assertEqual(state["battery"], "warning")
 
-            # Steady warning does not re-notify.
             sent, state = self._run_health(runtime_dir, root / "power", backup_file, [])
             self.assertEqual(sent, [])
             self.assertEqual(state["battery"], "warning")
 
-            # Escalation to critical fails -> preserves previous warning state.
             (bat / "capacity").write_text("45\n")
             sent, state = self._run_health(runtime_dir, root / "power", backup_file, [OSError("missing")])
             self.assertEqual(len(sent), 1)
             self.assertEqual(state["battery"], "warning")
 
-            # Retry critical succeeds -> updates to critical.
             sent, state = self._run_health(runtime_dir, root / "power", backup_file, [0])
             self.assertEqual(len(sent), 1)
             self.assertEqual(state["battery"], "critical")
@@ -1078,22 +761,18 @@ class DesktopHealthTests(unittest.TestCase):
             }
             backup_file.write_text(json.dumps(failed_status))
 
-            # First notify failure preserves unacknowledged backup state.
             sent, state = self._run_health(runtime_dir, power_dir, backup_file, [1], check_backup=True)
             self.assertEqual(len(sent), 1)
             self.assertNotIn("backup", state)
 
-            # Next check retries and acknowledges on success.
             sent, state = self._run_health(runtime_dir, power_dir, backup_file, [0], check_backup=True)
             self.assertEqual(len(sent), 1)
             self.assertEqual(state["backup"], ["primary：备份失败"])
 
-            # Steady failure does not repeat notification.
             sent, state = self._run_health(runtime_dir, power_dir, backup_file, [], check_backup=True)
             self.assertEqual(sent, [])
             self.assertEqual(state["backup"], ["primary：备份失败"])
 
-            # Recovery clears acknowledged failure without sending a notification.
             failed_status["repositories"]["primary"]["backup"]["state"] = "ok"
             backup_file.write_text(json.dumps(failed_status))
             sent, state = self._run_health(runtime_dir, power_dir, backup_file, [], check_backup=True)

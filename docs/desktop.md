@@ -122,7 +122,7 @@ Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个�
 
 VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化，并启用 `remote.containers.mountWaylandSocket = true` 向 Dev Containers 转发宿主 Wayland 套接字。
 
-Sway 下的宿主 VS Code 通过包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以宿主 XWayland 模式运行，而沙箱化的 Bitwarden Desktop 和 Anytype 在各自的 Bubblewrap 沙箱内通过私有 `xwayland-satellite`（在私有 `/tmp` tmpfs 下建立 `01777` `/tmp/.X11-unix` 与一次性 128-bit `MIT-MAGIC-COOKIE-1` `/tmp/.Xauthority`）运行；两者均取消 `NIXOS_OZONE_WL`、注入 `--ozone-platform=x11`，并显式设置 `GTK_IM_MODULE=fcitx` 以及指向 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache` 的 `GTK_IM_MODULE_FILE`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 X11 的 Electron 进程必须附带上述 GTK3 模块配置才能在宿主环境与独立 `xwayland-satellite` 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden、Anytype 输入框）。
+Sway 下的宿主 VS Code 通过包装器 [nix/sway-xwayland.nix](../nix/sway-xwayland.nix) 以宿主 XWayland 模式运行，而沙箱化的 Bitwarden Desktop 和 Anytype 在各自的 Bubblewrap 沙箱内通过私有 `xwayland-satellite`（在私有 `/tmp` tmpfs 下建立 `01777` `/tmp/.X11-unix` 并关闭 TCP/local 监听）运行；两者均取消 `NIXOS_OZONE_WL`、注入 `--ozone-platform=x11`，并显式设置 `GTK_IM_MODULE=fcitx` 以及指向 `fcitx5-gtk` 构建生成的 Nix store `immodules.cache` 的 `GTK_IM_MODULE_FILE`。由于 Sway 会话默认清空 `GTK_IM_MODULE` 以供原生 Wayland 应用使用 `zwp_text_input_v3`，切换至 X11 的 Electron 进程必须附带上述 GTK3 模块配置才能在宿主环境与独立 `xwayland-satellite` 沙箱内正常加载 Fcitx5 中文输入（覆盖 VS Code 编辑器、集成终端、Dev Container 及 Bitwarden、Anytype 输入框）。
 
 该 XWayland 分支用于规避 Chromium `< 158.0.8106.0` 在 Sway + Fcitx5 下的原生 Wayland 启动竞态：窗口首次获得焦点时，Fcitx5 发送的输入法激活事件可能早于 Sway 下发的首份 XKB keymap 到达，触发 `xkb_state_update_mask()` 空指针崩溃（[Chromium commit `564344ab9eb8`](https://github.com/chromium/chromium/commit/564344ab9eb89b305366e60b4b4f8ab2f70e791c)，自 `158.0.8106.0` 起包含修复；当前锁定的 Electron 内置 Chromium 仍低于 `158.0.8106.0`）。待对应应用的内置 Chromium 升级至 `158.0.8106.0` 及以上后可切回原生 Wayland。
 
@@ -225,14 +225,14 @@ Shell 便利入口与独立 Git 子命令见 [home/cli.nix](../home/cli.nix) 与
 
 ## 应用隔离
 
-桌面与配套 CLI 应用统一使用无特权 Bubblewrap 沙箱（[nix/bwrap.nix](../nix/bwrap.nix) 与 [home/sandbox.nix](../home/sandbox.nix)）：Wayland 连接经 `wayland-secctx-launch` 建立 `wp_security_context_v1` 隔离上下文并持有 `close_fd` 至沙箱退出，会话 D-Bus 经按应用最小授权的 `xdg-dbus-proxy` 过滤，X11 Electron 应用使用沙箱私有的 `xwayland-satellite`，各应用的挂载范围按需声明：
+桌面与配套 CLI 应用统一使用无特权 Bubblewrap 沙箱（[nix/bwrap.nix](../nix/bwrap.nix)、[scripts/devtools/sandbox.py](../scripts/devtools/sandbox.py) 与 [home/sandbox.nix](../home/sandbox.nix)）：由单一监管器 `bwrap-exec` 建立 `wp_security_context_v1` Wayland 隔离上下文并持有 `close_fd` 至沙箱退出、托管按应用最小授权的 `xdg-dbus-proxy` 生命周期，以及加载默认 `libseccomp` 系统调用与套接字族过滤（禁用 32 位兼容调用表、高危内核接口与非 UNIX/INET/NETLINK 套接字）；X11 Electron 应用运行沙箱私有的 `xwayland-satellite`，各应用的挂载范围按需声明：
 
 | 应用 | 可用的个人文件与能力边界 |
 | --- | --- |
 | Firefox / `firefox-origin` / `firefox-direct` | 默认与 `origin` 共享 `~/.config/mozilla/firefox`、`~/.cache/mozilla/firefox` 与 `~/Downloads`；`firefox-direct` 使用独立持久化的 `~/.config/mozilla/firefox-direct` 与 `~/.cache/mozilla/firefox-direct`，两者互不可见；保留浏览器内部嵌套 userns 内容沙箱 |
 | Chrome / `google-chrome-direct` | 默认读写 `~/.config/google-chrome`、`~/.cache/google-chrome`，`google-chrome-direct` 读写独立的 `~/.config/google-chrome-direct` 与 `~/.cache/google-chrome-direct`；另共享 `~/.pki`、`~/Downloads`、`~/Documents`、`~/Pictures`、`~/share` 可写与 `~/dev` 只读，保留内部嵌套 userns 沙箱 |
 | Bitwarden Desktop | 私有 `xwayland-satellite`；读写 `~/.config/Bitwarden` 与 `~/Downloads`，通过受限 D-Bus 访问桌面密钥环、输入法、通知和 portal |
-| Bitwarden CLI (`bw`) | 纯 CLI 沙箱（无 Wayland/D-Bus/GPU），读写 `~/.config/Bitwarden CLI` 与 `~/Downloads`，`BW_SESSION` 经一次性密封 `memfd` 注入 |
+| Bitwarden CLI (`bw`) | 纯 CLI 沙箱（无 Wayland/D-Bus/GPU），读写 `~/.config/Bitwarden CLI` 与 `~/Downloads`，`BW_SESSION` 经密封 `memfd` 与 `bwrap --args` 注入 |
 | mpv | 原生 Wayland；`~/dev` 与当前工作目录只读，`~/.config/mpv`、`~/.local/state/mpv`、个人媒体/文档/下载目录与 `~/share` 可写 |
 | imv | 原生 Wayland 离线看图工具（默认关联 PNG/JPEG）；`~/dev`、`~/.config/imv` 与当前工作目录只读，`~/Pictures`、`~/Downloads`、`~/Documents` 与 `~/share` 可写；命令行显式传入 `~/.gemini` 或 `~/.codex/generated_images` 下的单个图片文件时，仅将该目标文件单文件只读挂载，同目录其余文件不可见 |
 | SQLite Browser | 原生 Wayland 离线运行；`~/.config/sqlitebrowser`、`~/Documents`、`~/Downloads`、`~/share` 及安全工作目录可写（支持 SQLite `-wal`/`-shm` 旁路文件） |

@@ -26,12 +26,8 @@ let
       ../scripts/desktop/health.py
       ../scripts/desktop/power.py
       ../scripts/desktop/wallpaper.py
-      ../scripts/devtools/bwrap-dbus-launch.c
       ../scripts/devtools/bwrap-exec.c
-      ../scripts/devtools/bwrap-secret-env.c
-      ../scripts/devtools/bwrap-xwayland-init.c
       ../scripts/devtools/sandbox.py
-      ../scripts/devtools/wayland-secctx-launch.c
       ../scripts/files/httpserver.py
     ];
   };
@@ -55,7 +51,7 @@ import ./upgrade.nix
   }
   (
     mode:
-    pkgs.runCommand "desktop-configuration-and-fonts"
+    pkgs.runCommandCC "desktop-configuration-and-fonts"
       {
         nativeBuildInputs = with pkgs; [
           (python3.withPackages (p: [
@@ -65,9 +61,15 @@ import ./upgrade.nix
           fontconfig
           openssl
           pango.bin
-          stdenv.cc
+          pkg-config
+          buildPackages.wayland-scanner
           dbus
           (import ../nix/sway.nix { inherit pkgs; })
+        ];
+        buildInputs = with pkgs; [
+          wayland
+          wayland-protocols
+          libseccomp
         ];
         FONTCONFIG_FILE = pkgs.makeFontsConf {
           fontDirectories = config.fonts.packages;

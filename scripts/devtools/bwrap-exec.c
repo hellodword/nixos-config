@@ -5,7 +5,9 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <seccomp.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,550 +16,411 @@
 #include <sys/pidfd.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <wayland-client.h>
+#include "security-context-v1-client-protocol.h"
 
 static const int signals[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGWINCH, SIGCHLD};
 #define SIGNAL_COUNT (sizeof(signals) / sizeof(signals[0]))
 #define REQUIRED_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
 
-struct supervisor_resources {
-    const char *cleanup_dir;
-    int *hold_fds;
-    size_t hold_fd_count;
-    pid_t *reap_pids;
-    size_t reap_pid_count;
+static const int base_deny[] = {
+    SCMP_SYS(acct), SCMP_SYS(add_key), SCMP_SYS(bpf), SCMP_SYS(clock_adjtime), SCMP_SYS(clock_settime),
+    SCMP_SYS(delete_module), SCMP_SYS(finit_module), SCMP_SYS(init_module), SCMP_SYS(io_uring_enter),
+    SCMP_SYS(io_uring_register), SCMP_SYS(io_uring_setup), SCMP_SYS(kcmp), SCMP_SYS(kexec_file_load),
+    SCMP_SYS(kexec_load), SCMP_SYS(keyctl), SCMP_SYS(lookup_dcookie), SCMP_SYS(nfsservctl),
+    SCMP_SYS(open_by_handle_at), SCMP_SYS(perf_event_open), SCMP_SYS(process_vm_readv),
+    SCMP_SYS(process_vm_writev), SCMP_SYS(ptrace), SCMP_SYS(quotactl), SCMP_SYS(reboot),
+    SCMP_SYS(request_key), SCMP_SYS(settimeofday), SCMP_SYS(swapon), SCMP_SYS(swapoff),
+    SCMP_SYS(syslog), SCMP_SYS(umount), SCMP_SYS(umount2), SCMP_SYS(uselib), SCMP_SYS(userfaultfd),
+    SCMP_SYS(ustat), SCMP_SYS(vmsplice),
+};
+static const int userns_deny[] = {
+    SCMP_SYS(chroot), SCMP_SYS(mount), SCMP_SYS(move_mount), SCMP_SYS(open_tree), SCMP_SYS(fsopen),
+    SCMP_SYS(fsmount), SCMP_SYS(fspick), SCMP_SYS(pivot_root), SCMP_SYS(unshare), SCMP_SYS(setns),
 };
 
-static void set_handlers(void (*handler)(int))
-{
+static struct {
+    const char *cleanup_dir;
+    int secctx_fd, dbus_fd;
+    pid_t dbus_pid;
+    const char **secret_keys;
+    char **dbus_args;
+} state = {.secctx_fd = -1, .dbus_fd = -1, .dbus_pid = -1};
+
+static void set_handlers(void (*handler)(int)) {
     struct sigaction action = {.sa_handler = handler};
     sigemptyset(&action.sa_mask);
     for (size_t i = 0; i < SIGNAL_COUNT; i++)
-        if (sigaction(signals[i], &action, NULL) < 0)
-            err(1, "sigaction");
+        if (sigaction(signals[i], &action, NULL) < 0) err(1, "sigaction");
 }
 
-static void die_with_parent(pid_t parent)
-{
-    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
-        err(1, "prctl(PR_SET_PDEATHSIG)");
-    if (getppid() != parent)
-        _exit(128 + SIGKILL);
+static void die_with_parent(pid_t parent) {
+    if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0) err(1, "prctl(PR_SET_PDEATHSIG)");
+    if (getppid() != parent) _exit(128 + SIGKILL);
 }
 
-static void append_int(int **items, size_t *count, int value)
-{
-    for (size_t i = 0; i < *count; i++)
-        if ((*items)[i] == value)
-            return;
-    int *grown = realloc(*items, (*count + 1) * sizeof(**items));
-    if (!grown)
-        err(1, "realloc");
-    grown[*count] = value;
-    *items = grown;
-    (*count)++;
-}
-
-static void append_pid(pid_t **items, size_t *count, pid_t value)
-{
-    for (size_t i = 0; i < *count; i++)
-        if ((*items)[i] == value)
-            return;
-    pid_t *grown = realloc(*items, (*count + 1) * sizeof(**items));
-    if (!grown)
-        err(1, "realloc");
-    grown[*count] = value;
-    *items = grown;
-    (*count)++;
-}
-
-static int parse_fd_number(const char *raw)
-{
-    char *end = NULL;
-    errno = 0;
-    long fd = strtol(raw, &end, 10);
-    if (errno || !end || *end != '\0' || fd < 3 || fd > INT_MAX)
-        errx(2, "invalid fd number: %s", raw);
-    int flags = fcntl((int)fd, F_GETFD);
-    if (flags < 0)
-        err(1, "fcntl(F_GETFD, %ld)", fd);
-    if (fcntl((int)fd, F_SETFD, flags | FD_CLOEXEC) < 0)
-        err(1, "fcntl(F_SETFD, %ld)", fd);
-    return (int)fd;
-}
-
-static void parse_env_int_list(const char *var, bool is_fd, int **fds, size_t *fd_count,
-                               pid_t **pids, size_t *pid_count)
-{
-    const char *raw = getenv(var);
-    if (!raw || !*raw) {
-        unsetenv(var);
-        return;
-    }
-    char *copy = strdup(raw);
-    if (!copy)
-        err(1, "strdup");
-    unsetenv(var);
-    char *save = NULL;
-    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
-        if (!*tok)
-            continue;
-        if (is_fd) {
-            append_int(fds, fd_count, parse_fd_number(tok));
-        } else {
-            char *end = NULL;
-            errno = 0;
-            long pid = strtol(tok, &end, 10);
-            if (errno || !end || *end != '\0' || pid <= 1 || pid > INT_MAX)
-                errx(2, "invalid pid in %s: %s", var, tok);
-            append_pid(pids, pid_count, (pid_t)pid);
-        }
-    }
-    free(copy);
-}
-
-static void cleanup_flat_dir(const char *path)
-{
-    if (!path || !*path)
-        return;
-    DIR *dir = opendir(path);
-    if (!dir)
-        return;
-    int dfd = dirfd(dir);
-    struct dirent *ent;
-    while ((ent = readdir(dir)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
-            continue;
-        (void)unlinkat(dfd, ent->d_name, 0);
-    }
+static void cleanup_dir_at(int parent_dfd, const char *name) {
+    int fd = openat(parent_dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) { (void)unlinkat(parent_dfd, name, 0); return; }
+    DIR *dir = fdopendir(fd);
+    if (!dir) { close(fd); return; }
+    for (struct dirent *e; (e = readdir(dir)) != NULL;)
+        if (strcmp(e->d_name, ".") != 0 && strcmp(e->d_name, "..") != 0 &&
+            unlinkat(fd, e->d_name, 0) < 0 && (errno == EISDIR || errno == EPERM))
+            cleanup_dir_at(fd, e->d_name);
     closedir(dir);
-    (void)rmdir(path);
+    (void)unlinkat(parent_dfd, name, AT_REMOVEDIR);
 }
 
-static long long monotonic_ms(void)
-{
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
-        return 0;
-    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
-}
-
-static void release_resources(struct supervisor_resources *res)
-{
-    for (size_t i = 0; i < res->hold_fd_count; i++) {
-        if (res->hold_fds[i] >= 0) {
-            close(res->hold_fds[i]);
-            res->hold_fds[i] = -1;
+static void release_resources(void) {
+    if (state.secctx_fd >= 0) close(state.secctx_fd);
+    if (state.dbus_fd >= 0) close(state.dbus_fd);
+    state.secctx_fd = state.dbus_fd = -1;
+    if (state.dbus_pid > 1) {
+        for (int tries = 0; tries < 400; tries++) {
+            pid_t r = waitpid(state.dbus_pid, NULL, WNOHANG);
+            if (r == state.dbus_pid || (r < 0 && errno != EINTR)) goto reaped;
+            nanosleep(&(struct timespec){0, 5000000}, NULL);
         }
+        (void)kill(state.dbus_pid, SIGKILL);
+        while (waitpid(state.dbus_pid, NULL, 0) < 0 && errno == EINTR) {}
+    reaped:
+        state.dbus_pid = -1;
     }
-    if (res->reap_pid_count > 0) {
-        long long deadline = monotonic_ms() + 2000;
-        for (size_t i = 0; i < res->reap_pid_count; i++) {
-            pid_t target = res->reap_pids[i];
-            if (target <= 1)
-                continue;
-            for (;;) {
-                int st;
-                pid_t r = waitpid(target, &st, WNOHANG);
-                if (r == target || (r < 0 && errno == ECHILD))
-                    break;
-                if (r < 0 && errno != EINTR)
-                    break;
-                if (monotonic_ms() >= deadline) {
-                    (void)kill(target, SIGKILL);
-                    while (waitpid(target, &st, 0) < 0 && errno == EINTR) {
-                    }
-                    break;
-                }
-                struct timespec nap = {.tv_sec = 0, .tv_nsec = 5 * 1000 * 1000};
-                nanosleep(&nap, NULL);
-            }
-        }
-    }
-    cleanup_flat_dir(res->cleanup_dir);
+    if (state.cleanup_dir && *state.cleanup_dir) cleanup_dir_at(AT_FDCWD, state.cleanup_dir);
+    free(state.secret_keys);
+    free(state.dbus_args);
+    state.secret_keys = NULL;
+    state.dbus_args = NULL;
 }
 
-static void write_all(int fd, const void *buf, size_t len)
-{
-    const char *p = buf;
-    size_t done = 0;
-    while (done < len) {
-        ssize_t n = write(fd, p + done, len - done);
-        if (n < 0) {
-            if (errno == EINTR)
-                continue;
-            err(1, "write(secret memfd)");
-        }
-        done += (size_t)n;
+static _Noreturn void failx(int code, const char *fmt, ...) {
+    release_resources();
+    va_list ap;
+    va_start(ap, fmt);
+    verrx(code, fmt, ap);
+}
+
+static _Noreturn void fail(const char *fmt, ...) {
+    int saved = errno;
+    release_resources();
+    errno = saved;
+    va_list ap;
+    va_start(ap, fmt);
+    verr(1, fmt, ap);
+}
+
+static void registry_global(void *data, struct wl_registry *reg, uint32_t name, const char *iface, uint32_t ver) {
+    (void)ver;
+    struct wp_security_context_manager_v1 **mgr = data;
+    if (!strcmp(iface, wp_security_context_manager_v1_interface.name) && !*mgr)
+        *mgr = wl_registry_bind(reg, name, &wp_security_context_manager_v1_interface, 1);
+}
+
+static void registry_remove(void *data, struct wl_registry *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
+
+static void setup_secctx(const char *listen_path, const char *app_id, const char *instance_id) {
+    const char *wl = getenv("WAYLAND_DISPLAY"), *rt = getenv("XDG_RUNTIME_DIR");
+    if (!wl || !*wl) return;
+    char host_sock[PATH_MAX];
+    int n = wl[0] == '/' ? snprintf(host_sock, sizeof(host_sock), "%s", wl)
+                         : (rt && rt[0] == '/' ? snprintf(host_sock, sizeof(host_sock), "%s/%s", rt, wl) : -1);
+    struct stat sb;
+    if (n < 0 || n >= (int)sizeof(host_sock) || stat(host_sock, &sb) < 0 || !S_ISSOCK(sb.st_mode)) return;
+
+    struct wl_display *display = wl_display_connect(host_sock);
+    if (!display) failx(1, "failed to connect to host Wayland socket %s", host_sock);
+    struct wp_security_context_manager_v1 *mgr = NULL;
+    static const struct wl_registry_listener listener = {registry_global, registry_remove};
+    struct wl_registry *reg = wl_display_get_registry(display);
+    if (!reg || wl_registry_add_listener(reg, &listener, &mgr) < 0 || wl_display_roundtrip(display) < 0 || !mgr)
+        failx(1, "Wayland compositor does not advertise wp_security_context_manager_v1");
+
+    struct sockaddr_un addr = {.sun_family = AF_UNIX};
+    if (strlen(listen_path) >= sizeof(addr.sun_path)) failx(1, "Wayland socket path too long: %s", listen_path);
+    memcpy(addr.sun_path, listen_path, strlen(listen_path) + 1);
+    int lfd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0), cpipe[2];
+    (void)unlink(listen_path);
+    if (lfd < 0 || bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) < 0 ||
+        listen(lfd, 128) < 0 || pipe2(cpipe, O_CLOEXEC) < 0)
+        fail("Wayland listener(%s)", listen_path);
+
+    struct wp_security_context_v1 *ctx = wp_security_context_manager_v1_create_listener(mgr, lfd, cpipe[0]);
+    wp_security_context_v1_set_sandbox_engine(ctx, "org.nixos-config.bwrap");
+    if (app_id && *app_id) wp_security_context_v1_set_app_id(ctx, app_id);
+    if (instance_id && *instance_id) wp_security_context_v1_set_instance_id(ctx, instance_id);
+    wp_security_context_v1_commit(ctx);
+    int rc = wl_display_roundtrip(display);
+    wp_security_context_v1_destroy(ctx);
+    wp_security_context_manager_v1_destroy(mgr);
+    wl_registry_destroy(reg);
+    (void)wl_display_flush(display);
+    close(cpipe[0]);
+    close(lfd);
+    wl_display_disconnect(display);
+    if (rc < 0) { close(cpipe[1]); failx(1, "wp_security_context_v1 commit failed"); }
+    state.secctx_fd = cpipe[1];
+}
+
+static void setup_dbus_proxy(const char *proxy_bin, const char *sock_path, size_t arg_count) {
+    const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
+    if (!addr || !*addr) return;
+    int spipe[2];
+    if (pipe2(spipe, O_CLOEXEC) < 0) fail("pipe2(dbus)");
+    pid_t parent = getpid(), pid = fork();
+    if (pid < 0) fail("fork(dbus)");
+    if (pid == 0) {
+        if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || fcntl(spipe[1], F_SETFD, 0) < 0) err(1, "dbus child");
+        if (getppid() != parent) _exit(128 + SIGTERM);
+        char fd_flag[32], **pargv = calloc(arg_count + 5, sizeof(*pargv));
+        if (!pargv) err(1, "calloc");
+        snprintf(fd_flag, sizeof(fd_flag), "--fd=%d", spipe[1]);
+        pargv[0] = (char *)proxy_bin;
+        pargv[1] = fd_flag;
+        pargv[2] = (char *)addr;
+        pargv[3] = (char *)sock_path;
+        for (size_t i = 0; i < arg_count; i++) pargv[4 + i] = state.dbus_args[i];
+        execv(proxy_bin, pargv);
+        err(127, "%s", proxy_bin);
+    }
+    close(spipe[1]);
+    state.dbus_fd = spipe[0];
+    state.dbus_pid = pid;
+    char ready;
+    ssize_t n;
+    do { n = read(spipe[0], &ready, 1); } while (n < 0 && errno == EINTR);
+    struct stat sb;
+    if (n != 1 || stat(sock_path, &sb) < 0 || !S_ISSOCK(sb.st_mode))
+        failx(1, "xdg-dbus-proxy failed before signaling readiness on %s", sock_path);
+}
+
+static void write_all(int fd, const void *buf, size_t len) {
+    for (size_t done = 0; done < len;) {
+        ssize_t n = write(fd, (const char *)buf + done, len - done);
+        if (n < 0 && errno != EINTR) fail("write(memfd)");
+        if (n > 0) done += (size_t)n;
     }
 }
 
-static int build_secret_memfd(const char *const *keys, size_t key_count)
-{
-    if (key_count == 0)
-        return -1;
+static int build_secret_memfd(size_t count) {
     int mfd = -1;
-    for (size_t i = 0; i < key_count; i++) {
-        const char *key = keys[i];
-        const char *val = getenv(key);
-        if (!val)
-            continue;
-        if (mfd < 0) {
-            mfd = memfd_create("bwrap-secret-env", MFD_CLOEXEC | MFD_ALLOW_SEALING);
-            if (mfd < 0)
-                err(1, "memfd_create");
-        }
-        write_all(mfd, key, strlen(key));
-        write_all(mfd, "=", 1);
-        write_all(mfd, val, strlen(val) + 1);
-        if (unsetenv(key) < 0)
-            err(1, "unsetenv(%s)", key);
+    for (size_t i = 0; i < count; i++) {
+        const char *k = state.secret_keys[i], *v = getenv(k);
+        if (!v) continue;
+        if (mfd < 0 && (mfd = memfd_create("bwrap-args", MFD_CLOEXEC | MFD_ALLOW_SEALING)) < 0) fail("memfd_create");
+        write_all(mfd, "--setenv", 9);
+        write_all(mfd, k, strlen(k) + 1);
+        write_all(mfd, v, strlen(v) + 1);
+        if (unsetenv(k) < 0) fail("unsetenv(%s)", k);
     }
-    if (mfd >= 0) {
-        if (lseek(mfd, 0, SEEK_SET) < 0)
-            err(1, "lseek(secret memfd)");
-        if (fcntl(mfd, F_ADD_SEALS, REQUIRED_SEALS) < 0)
-            err(1, "fcntl(F_ADD_SEALS)");
-    }
+    if (mfd >= 0 && (lseek(mfd, 0, SEEK_SET) < 0 || fcntl(mfd, F_ADD_SEALS, REQUIRED_SEALS) < 0)) fail("seal");
     return mfd;
 }
 
-static void exec_bwrap(int bwrap_argc, char **bwrap_argv, int info_fd, int secret_mfd,
-                       const char *secret_trampoline, const sigset_t *original_mask)
-{
-    if (setpgid(0, 0) < 0)
-        err(1, "setpgid");
-    // Discard any group signal received between fork and setpgid. The
-    // supervisor received it too and will deliver it to the sandbox.
+static int build_seccomp_memfd(bool allow_userns) {
+    scmp_filter_ctx ctx = seccomp_init(SCMP_ACT_ALLOW);
+    if (!ctx) failx(1, "seccomp_init");
+    for (size_t i = 0; i < sizeof(base_deny) / sizeof(base_deny[0]); i++)
+        if (seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), base_deny[i], 0) < 0) failx(1, "seccomp(base)");
+    if (!allow_userns)
+        for (size_t i = 0; i < sizeof(userns_deny) / sizeof(userns_deny[0]); i++)
+            if (seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EPERM), userns_deny[i], 0) < 0) failx(1, "seccomp(userns)");
+    for (unsigned int d = 0; d < 17; d++)
+        if (d != AF_UNIX && d != AF_INET && d != AF_INET6 && d != AF_NETLINK &&
+            seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EAFNOSUPPORT), SCMP_SYS(socket), 1, SCMP_A0_32(SCMP_CMP_EQ, d, 0)) < 0)
+            failx(1, "seccomp(socket)");
+    if (seccomp_rule_add(ctx, SCMP_ACT_ERRNO(EAFNOSUPPORT), SCMP_SYS(socket), 1, SCMP_A0_32(SCMP_CMP_GE, 17, 0)) < 0)
+        failx(1, "seccomp(socket>=17)");
+    int mfd = memfd_create("bwrap-seccomp", MFD_CLOEXEC);
+    if (mfd < 0 || seccomp_export_bpf(ctx, mfd) < 0 || lseek(mfd, 0, SEEK_SET) < 0) fail("seccomp_export_bpf");
+    seccomp_release(ctx);
+    return mfd;
+}
+
+static bool is_two_arg_flag(const char *a) {
+    return !strcmp(a, "--setenv") || !strcmp(a, "--bind") || !strcmp(a, "--ro-bind") ||
+           !strcmp(a, "--dev-bind") || !strcmp(a, "--symlink") || !strcmp(a, "--ro-bind-data");
+}
+
+static void exec_bwrap(int argc, char **argv, int info_fd, int seccomp_fd, int secret_fd, const sigset_t *orig_mask) {
+    if (setpgid(0, 0) < 0) err(1, "setpgid");
     set_handlers(SIG_IGN);
     set_handlers(SIG_DFL);
-    if (fcntl(info_fd, F_SETFD, 0) < 0)
-        err(1, "fcntl(info_fd)");
-    if (secret_mfd >= 0 && fcntl(secret_mfd, F_SETFD, 0) < 0)
-        err(1, "fcntl(secret_mfd)");
-
-    char fd[32], secret_fd[32];
-    snprintf(fd, sizeof(fd), "%d", info_fd);
-    if (secret_mfd >= 0)
-        snprintf(secret_fd, sizeof(secret_fd), "%d", secret_mfd);
-
-    size_t extra = 2 + (secret_mfd >= 0 ? 3 : 0);
-    char **args = calloc((size_t)bwrap_argc + extra + 1, sizeof(*args));
-    if (!args)
-        err(1, "calloc");
-
-    size_t dst = 0;
-    args[dst++] = bwrap_argv[0];
-    args[dst++] = "--info-fd";
-    args[dst++] = fd;
-
-    bool injected = secret_mfd < 0;
-    bool skip_setenv = false;
-    int skip_count = 0;
-    for (int i = 1; i < bwrap_argc; i++) {
-        args[dst++] = bwrap_argv[i];
-        if (skip_count > 0) {
-            skip_count--;
-            continue;
+    if (fcntl(info_fd, F_SETFD, 0) < 0 || (seccomp_fd >= 0 && fcntl(seccomp_fd, F_SETFD, 0) < 0) ||
+        (secret_fd >= 0 && fcntl(secret_fd, F_SETFD, 0) < 0)) err(1, "fcntl(F_SETFD)");
+    char s_info[16], s_sec[16], s_arg[16], **args = calloc((size_t)argc + 7, sizeof(*args));
+    if (!args) err(1, "calloc");
+    snprintf(s_info, sizeof(s_info), "%d", info_fd);
+    snprintf(s_sec, sizeof(s_sec), "%d", seccomp_fd);
+    snprintf(s_arg, sizeof(s_arg), "%d", secret_fd);
+    size_t d = 0;
+    args[d++] = argv[0];
+    args[d++] = "--info-fd";
+    args[d++] = s_info;
+    if (seccomp_fd >= 0) { args[d++] = "--seccomp"; args[d++] = s_sec; }
+    bool inj = secret_fd < 0, pre = true;
+    for (int i = 1, skip = 0; i < argc; i++) {
+        if (skip > 0) { args[d++] = argv[i]; skip--; continue; }
+        if (pre && !strcmp(argv[i], "--")) {
+            if (!inj) { args[d++] = "--args"; args[d++] = s_arg; inj = true; }
+            pre = false;
         }
-        if (!injected) {
-            if (strcmp(bwrap_argv[i], "--setenv") == 0) {
-                skip_setenv = true;
-                skip_count = 2;
-                continue;
-            }
-            (void)skip_setenv;
-            if (strcmp(bwrap_argv[i], "--") == 0) {
-                args[dst++] = (char *)secret_trampoline;
-                args[dst++] = secret_fd;
-                args[dst++] = "--";
-                injected = true;
-            }
-        }
+        args[d++] = argv[i];
+        if (pre && is_two_arg_flag(argv[i])) skip = 2;
+        else if (pre && !inj && !strcmp(argv[i], "--clearenv")) { args[d++] = "--args"; args[d++] = s_arg; inj = true; }
     }
-    if (!injected)
-        errx(2, "missing -- command separator for secret environment injection");
-    args[dst] = NULL;
-
-    if (sigprocmask(SIG_SETMASK, original_mask, NULL) < 0)
-        err(1, "sigprocmask");
+    if (!inj) { args[d++] = "--args"; args[d++] = s_arg; }
+    if (sigprocmask(SIG_SETMASK, orig_mask, NULL) < 0) err(1, "sigprocmask");
     execv(args[0], args);
     err(127, "%s", args[0]);
 }
 
-// Bubblewrap writes this integer first, then the optional namespace IDs.
-// Wait for its delimiter in case a pipe read splits the number.
-static pid_t parse_child_pid(const char *info)
-{
-    const char key[] = "\"child-pid\"";
-    const char *field = strstr(info, key);
-    if (!field)
-        return 0;
-    field += sizeof(key) - 1;
-    field += strspn(field, " \t\r\n");
-    if (*field != ':')
-        return 0;
+static pid_t parse_child_pid(const char *info) {
+    const char *f = strstr(info, "\"child-pid\"");
+    if (!f || (f += 11 + strspn(f + 11, " \t\r\n"))[0] != ':') return 0;
     char *end;
     errno = 0;
-    long pid = strtol(field + 1, &end, 10);
-    if (errno || pid <= 1 || pid > INT_MAX || !*end || !strchr(",} \t\r\n", *end))
-        return 0;
-    return (pid_t)pid;
+    long pid = strtol(f + 1, &end, 10);
+    return (errno || pid <= 1 || pid > INT_MAX || !*end || !strchr(",} \t\r\n", *end)) ? 0 : (pid_t)pid;
 }
 
-static FILE *open_proc(pid_t pid, const char *entry)
-{
+static FILE *open_proc(pid_t pid, const char *entry) {
     char path[96];
     snprintf(path, sizeof(path), "/proc/%d/%s", pid, entry);
     return fopen(path, "re");
 }
 
-enum child_lookup {
-    CHILD_READY,
-    CHILD_GONE,
-    CHILD_RETRY,
-};
-
-static bool is_transient_errno(int errnum)
-{
-    return errnum == EINTR || errnum == EAGAIN || errnum == EWOULDBLOCK ||
-           errnum == EMFILE || errnum == ENFILE || errnum == ENOMEM;
+static bool transient_err(int e) {
+    return e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == EMFILE || e == ENFILE || e == ENOMEM;
 }
 
-static enum child_lookup open_child_pidfd(pid_t child, pid_t bwrap, int *fd_out)
-{
+static int open_child_pidfd(pid_t child, pid_t bwrap, int *fd_out) {
     int fd;
-    do {
-        fd = syscall(SYS_pidfd_open, child, 0);
-    } while (fd < 0 && errno == EINTR);
-    if (fd < 0) {
-        if (errno == ESRCH)
-            return CHILD_GONE;
-        if (is_transient_errno(errno))
-            return CHILD_RETRY;
-        err(1, "pidfd_open(%d)", child);
-    }
-    // bwrap is still unreaped and forks no more children after --info-fd.
-    FILE *status;
-    do {
-        status = open_proc(child, "status");
-    } while (!status && errno == EINTR);
-    if (!status) {
-        int saved = errno;
-        close(fd);
-        if (saved == ENOENT || saved == ESRCH)
-            return CHILD_GONE;
-        if (is_transient_errno(saved))
-            return CHILD_RETRY;
-        errno = saved;
-        warn("open /proc/%d/status", child);
-        return CHILD_GONE;
-    }
-    char expected[32], line[128];
-    snprintf(expected, sizeof(expected), "PPid:\t%d\n", bwrap);
-    bool matched = false;
-    while (fgets(line, sizeof(line), status)) {
-        if (strcmp(line, expected) == 0) {
-            matched = true;
-            break;
-        }
-    }
-    bool read_error = ferror(status) != 0;
-    fclose(status);
-    if (matched) {
-        *fd_out = fd;
-        return CHILD_READY;
-    }
+    do { fd = syscall(SYS_pidfd_open, child, 0); } while (fd < 0 && errno == EINTR);
+    if (fd < 0) return errno == ESRCH ? -1 : (transient_err(errno) ? 0 : (err(1, "pidfd_open"), -1));
+    FILE *st;
+    do { st = open_proc(child, "status"); } while (!st && errno == EINTR);
+    if (!st) { int e = errno; close(fd); return transient_err(e) ? 0 : -1; }
+    char exp[32], line[128];
+    snprintf(exp, sizeof(exp), "PPid:\t%d\n", bwrap);
+    bool match = false;
+    while (fgets(line, sizeof(line), st))
+        if (!strcmp(line, exp) && (match = true)) break;
+    bool rerr = ferror(st) != 0;
+    fclose(st);
+    if (match) return (*fd_out = fd), 1;
     close(fd);
-    return read_error ? CHILD_RETRY : CHILD_GONE;
+    return rerr ? 0 : -1;
 }
 
-static bool is_group_leader(pid_t pid)
-{
-    FILE *stat = open_proc(pid, "stat");
-    if (!stat)
-        return false;
-    // comm can contain whitespace, newlines and closing parentheses.
-    char *data = NULL;
-    size_t capacity = 0;
-    char *end = getdelim(&data, &capacity, '\0', stat) > 0 ? strrchr(data, ')') : NULL;
-    pid_t pgrp;
-    bool leader = end && sscanf(end + 1, " %*c %*d %d", &pgrp) == 1 && pgrp == pid;
-    free(data);
-    fclose(stat);
-    return leader;
-}
-
-static bool pid1_ready(pid_t child, int sig)
-{
-    FILE *status = open_proc(child, "status");
-    if (!status)
-        return false;
-    char line[128];
-    bool tini = false;
-    unsigned long long blocked = 0;
-    while (fgets(line, sizeof(line), status)) {
-        if (strcmp(line, "Name:\ttini\n") == 0)
-            tini = true;
-        if (sscanf(line, "SigBlk: %llx", &blocked) == 1)
-            break;
+static bool pid1_ready(pid_t child, int sig) {
+    FILE *st = open_proc(child, "status");
+    if (!st) return false;
+    char line[128], entry[48];
+    bool tini = false, ready = false;
+    unsigned long long blk = 0;
+    while (fgets(line, sizeof(line), st)) {
+        if (!strcmp(line, "Name:\ttini\n")) tini = true;
+        if (sscanf(line, "SigBlk: %llx", &blk) == 1) break;
     }
-    fclose(status);
-    // Linux temporarily clears SigBlk during sigtimedwait. tini installs its
-    // mask before forking, so its child's process group also proves readiness.
-    if (!(blocked & (1ULL << (sig - 1))) && !tini)
-        return false;
-    char entry[48];
+    fclose(st);
+    if (!(blk & (1ULL << (sig - 1))) && !tini) return false;
     snprintf(entry, sizeof(entry), "task/%d/children", child);
-    FILE *children = open_proc(child, entry);
-    if (!children)
-        return false;
-    pid_t gc;
-    bool ready = false;
-    while (fscanf(children, "%d", &gc) == 1) {
-        if (is_group_leader(gc)) {
-            ready = true;
-            break;
-        }
+    FILE *ch = open_proc(child, entry);
+    if (!ch) return false;
+    for (pid_t gc; !ready && fscanf(ch, "%d", &gc) == 1;) {
+        FILE *sf = open_proc(gc, "stat");
+        if (!sf) continue;
+        char *buf = NULL;
+        size_t cap = 0;
+        char *end = getdelim(&buf, &cap, '\0', sf) > 0 ? strrchr(buf, ')') : NULL;
+        pid_t pgrp;
+        ready = end && sscanf(end + 1, " %*c %*d %d", &pgrp) == 1 && pgrp == gc;
+        free(buf);
+        fclose(sf);
     }
-    fclose(children);
+    fclose(ch);
     return ready;
 }
 
-static void forward(int child_fd, pid_t child, int sig, bool as_pid_1)
-{
+static void forward(int child_fd, pid_t child, int sig, bool as_pid_1) {
     if (!as_pid_1) {
-        if (syscall(SYS_pidfd_send_signal, child_fd, 0, NULL, 0) < 0) {
-            if (errno != ESRCH)
-                warn("probe sandbox %d", child);
-            return;
-        }
-        // The pidfd still identifies the original group if bwrap reaps the
-        // child between the probe and delivery. Before setsid only the child exists.
-        if (syscall(SYS_pidfd_send_signal, child_fd, sig, NULL, PIDFD_SIGNAL_PROCESS_GROUP) == 0)
-            return;
-        if (errno != ESRCH) {
-            warn("forward signal %d to sandbox group %d", sig, child);
-            return;
-        }
+        if (syscall(SYS_pidfd_send_signal, child_fd, 0, NULL, 0) < 0) return;
+        if (syscall(SYS_pidfd_send_signal, child_fd, sig, NULL, PIDFD_SIGNAL_PROCESS_GROUP) == 0 || errno != ESRCH) return;
     }
     if (syscall(SYS_pidfd_send_signal, child_fd, sig, NULL, 0) < 0 && errno != ESRCH)
         warn("forward signal %d to sandbox %d", sig, child);
 }
 
-int main(int argc, char **argv)
-{
-    struct supervisor_resources res = {0};
-    char *env_cleanup = NULL;
-    const char *raw_cleanup = getenv("BWRAP_EXEC_CLEANUP_DIR");
-    if (raw_cleanup && *raw_cleanup) {
-        env_cleanup = strdup(raw_cleanup);
-        if (!env_cleanup)
-            err(1, "strdup");
-        res.cleanup_dir = env_cleanup;
-    }
-    unsetenv("BWRAP_EXEC_CLEANUP_DIR");
-    parse_env_int_list("BWRAP_EXEC_HOLD_FDS", true, &res.hold_fds, &res.hold_fd_count,
-                       &res.reap_pids, &res.reap_pid_count);
-    parse_env_int_list("BWRAP_EXEC_REAP_PIDS", false, &res.hold_fds, &res.hold_fd_count,
-                       &res.reap_pids, &res.reap_pid_count);
+int main(int argc, char **argv) {
+    state.secret_keys = calloc((size_t)argc + 1, sizeof(*state.secret_keys));
+    state.dbus_args = calloc((size_t)argc + 1, sizeof(*state.dbus_args));
+    if (!state.secret_keys || !state.dbus_args) err(1, "calloc");
+    size_t secret_cnt = 0, dbus_cnt = 0;
+    const char *secctx_sock = NULL, *app_id = NULL, *inst_id = "", *dbus_bin = NULL, *dbus_sock = NULL;
+    bool allow_userns = false;
 
-    const char *secret_trampoline = NULL;
-    const char **secret_keys = NULL;
-    size_t secret_key_count = 0;
-
-    int opt_idx = 1;
-    while (opt_idx < argc && strncmp(argv[opt_idx], "--", 2) == 0) {
-        const char *opt = argv[opt_idx];
-        if (strcmp(opt, "--cleanup-dir") == 0 && opt_idx + 1 < argc) {
-            res.cleanup_dir = argv[opt_idx + 1];
-            opt_idx += 2;
-        } else if (strcmp(opt, "--hold-fd") == 0 && opt_idx + 1 < argc) {
-            append_int(&res.hold_fds, &res.hold_fd_count, parse_fd_number(argv[opt_idx + 1]));
-            opt_idx += 2;
-        } else if (strcmp(opt, "--reap-pid") == 0 && opt_idx + 1 < argc) {
-            char *end = NULL;
-            errno = 0;
-            long pid = strtol(argv[opt_idx + 1], &end, 10);
-            if (errno || !end || *end != '\0' || pid <= 1 || pid > INT_MAX)
-                errx(2, "invalid --reap-pid: %s", argv[opt_idx + 1]);
-            append_pid(&res.reap_pids, &res.reap_pid_count, (pid_t)pid);
-            opt_idx += 2;
-        } else if (strcmp(opt, "--secret-trampoline") == 0 && opt_idx + 1 < argc) {
-            secret_trampoline = argv[opt_idx + 1];
-            opt_idx += 2;
-        } else if (strcmp(opt, "--secret-env") == 0 && opt_idx + 1 < argc) {
-            const char **grown = realloc(secret_keys, (secret_key_count + 1) * sizeof(*secret_keys));
-            if (!grown)
-                err(1, "realloc");
-            grown[secret_key_count++] = argv[opt_idx + 1];
-            secret_keys = grown;
-            opt_idx += 2;
-        } else {
-            errx(2, "unknown bwrap-exec option: %s", opt);
-        }
+    int idx = 1;
+    while (idx < argc && !strncmp(argv[idx], "--", 2)) {
+        const char *o = argv[idx++];
+        if (!strcmp(o, "--allow-userns")) allow_userns = true;
+        else if (idx < argc && !strcmp(o, "--cleanup-dir")) state.cleanup_dir = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--secret-env")) state.secret_keys[secret_cnt++] = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--secctx-socket")) secctx_sock = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--app-id")) app_id = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--instance-id")) inst_id = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--dbus-proxy")) dbus_bin = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--dbus-socket")) dbus_sock = argv[idx++];
+        else if (idx < argc && !strcmp(o, "--dbus-arg")) state.dbus_args[dbus_cnt++] = argv[idx++];
+        else failx(2, "unknown bwrap-exec option: %s", o);
     }
+    int bwrap_argc = argc - idx;
+    char **bwrap_argv = argv + idx;
+    if (bwrap_argc < 1 || ((dbus_bin != NULL) != (dbus_sock != NULL)))
+        failx(2, "usage: bwrap-exec [OPTION...] BWRAP [BWRAP_OPTION...] -- COMMAND [ARG...]");
 
-    int bwrap_argc = argc - opt_idx;
-    char **bwrap_argv = argv + opt_idx;
-    if (bwrap_argc < 1) {
-        release_resources(&res);
-        errx(2, "usage: bwrap-exec [SUPERVISOR_OPTION...] BWRAP [OPTION...] -- COMMAND [ARG...]");
-    }
-    if (secret_key_count > 0 && !secret_trampoline) {
-        release_resources(&res);
-        errx(2, "--secret-env requires --secret-trampoline");
-    }
-
-    sigset_t mask, original_mask, pending;
+    sigset_t mask, orig_mask, pending;
     sigemptyset(&mask);
     sigemptyset(&pending);
-    for (size_t i = 0; i < SIGNAL_COUNT; i++)
-        sigaddset(&mask, signals[i]);
-    if (sigprocmask(SIG_BLOCK, &mask, &original_mask) < 0)
-        err(1, "sigprocmask");
+    for (size_t i = 0; i < SIGNAL_COUNT; i++) sigaddset(&mask, signals[i]);
+    if (sigprocmask(SIG_BLOCK, &mask, &orig_mask) < 0) fail("sigprocmask");
     set_handlers(SIG_DFL);
 
-    // The wrapper puts --die-with-parent first when it requests this contract.
-    bool linked = bwrap_argc > 1 && strcmp(bwrap_argv[1], "--die-with-parent") == 0;
-    bool as_pid_1 = false;
+    bool linked = false, as_pid_1 = false;
     for (int i = 1; i < bwrap_argc && strcmp(bwrap_argv[i], "--") != 0; i++) {
-        // The generated wrapper passes arbitrary environment values before --.
-        if (strcmp(bwrap_argv[i], "--setenv") == 0) {
-            i += 2;
-        } else if (strcmp(bwrap_argv[i], "--as-pid-1") == 0) {
-            as_pid_1 = true;
-            break;
-        }
+        if (is_two_arg_flag(bwrap_argv[i])) i += 2;
+        else if (!strcmp(bwrap_argv[i], "--die-with-parent")) linked = true;
+        else if (!strcmp(bwrap_argv[i], "--as-pid-1")) as_pid_1 = true;
     }
-    if (linked)
-        die_with_parent(getppid());
+    if (linked) die_with_parent(getppid());
+    if (secctx_sock) setup_secctx(secctx_sock, app_id, inst_id);
+    if (dbus_bin) setup_dbus_proxy(dbus_bin, dbus_sock, dbus_cnt);
 
-    int secret_mfd = build_secret_memfd(secret_keys, secret_key_count);
-    free(secret_keys);
+    int secret_mfd = build_secret_memfd(secret_cnt);
+    int seccomp_mfd = build_seccomp_memfd(allow_userns);
+    free(state.secret_keys);
+    free(state.dbus_args);
+    state.secret_keys = NULL;
+    state.dbus_args = NULL;
 
-    int info_pipe[2];
-    if (pipe2(info_pipe, O_CLOEXEC) < 0)
-        err(1, "pipe2");
-    int signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (signal_fd < 0)
-        err(1, "signalfd");
-
-    pid_t supervisor = getpid();
-    pid_t bwrap = fork();
-    if (bwrap < 0)
-        err(1, "fork");
+    int info_pipe[2], signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
+    if (signal_fd < 0 || pipe2(info_pipe, O_CLOEXEC) < 0) fail("signalfd/pipe2");
+    pid_t supervisor = getpid(), bwrap = fork();
+    if (bwrap < 0) fail("fork");
     if (bwrap == 0) {
-        if (linked)
-            die_with_parent(supervisor);
-        exec_bwrap(bwrap_argc, bwrap_argv, info_pipe[1], secret_mfd, secret_trampoline, &original_mask);
+        if (linked) die_with_parent(supervisor);
+        exec_bwrap(bwrap_argc, bwrap_argv, info_pipe[1], seccomp_mfd, secret_mfd, &orig_mask);
     }
     close(info_pipe[1]);
-    if (secret_mfd >= 0)
-        close(secret_mfd);
+    if (seccomp_mfd >= 0) close(seccomp_mfd);
+    if (secret_mfd >= 0) close(secret_mfd);
 
     struct pollfd fds[] = {{info_pipe[0], POLLIN, 0}, {signal_fd, POLLIN, 0}};
     char info[4096];
@@ -566,81 +429,45 @@ int main(int argc, char **argv)
     bool parsed = false;
     int child_fd = -1;
     for (;;) {
-        int timeout = (!sigisemptyset(&pending) || (child > 0 && child_fd < 0)) ? 5 : -1;
-        if (poll(fds, 2, timeout) < 0) {
-            if (errno == EINTR)
-                continue;
-            err(1, "poll");
+        if (poll(fds, 2, (!sigisemptyset(&pending) || (child > 0 && child_fd < 0)) ? 5 : -1) < 0) {
+            if (errno == EINTR) continue;
+            fail("poll");
         }
         if (fds[0].revents) {
             ssize_t n = read(fds[0].fd, info + used, sizeof(info) - used - 1);
-            if (n < 0) {
-                if (errno != EINTR)
-                    err(1, "read(info_fd)");
-            } else if (n == 0) {
-                close(fds[0].fd);
-                fds[0].fd = -1;
-            } else if (!parsed) {
-                used += (size_t)n;
-                info[used] = '\0';
-                child = parse_child_pid(info);
-                if (child) {
-                    parsed = true;
-                    used = 0;
-                } else if (used == sizeof(info) - 1) {
-                    release_resources(&res);
-                    errx(1, "missing child-pid in bwrap info");
-                }
+            if (n < 0 && errno != EINTR) fail("read(info_fd)");
+            if (n == 0) { close(fds[0].fd); fds[0].fd = -1; }
+            else if (n > 0 && !parsed) {
+                info[used += (size_t)n] = '\0';
+                if ((child = parse_child_pid(info))) { parsed = true; used = 0; }
+                else if (used == sizeof(info) - 1) failx(1, "missing child-pid in bwrap info");
             }
         }
         if (fds[1].revents) {
-            while (true) {
-                struct signalfd_siginfo event;
-                ssize_t n = read(signal_fd, &event, sizeof(event));
-                if (n < 0) {
-                    if (errno == EAGAIN)
-                        break;
-                    if (errno == EINTR)
-                        continue;
-                    err(1, "read(signalfd)");
-                }
-                if (n != sizeof(event))
-                    errx(1, "short read from signalfd");
-                if (event.ssi_signo != SIGCHLD)
-                    sigaddset(&pending, event.ssi_signo);
-            }
+            struct signalfd_siginfo ev;
+            while (read(signal_fd, &ev, sizeof(ev)) == sizeof(ev))
+                if (ev.ssi_signo != SIGCHLD) sigaddset(&pending, (int)ev.ssi_signo);
+            if (errno != EAGAIN && errno != EINTR) fail("read(signalfd)");
         }
-
         int status;
         pid_t reaped;
-        do {
-            reaped = waitpid(bwrap, &status, WNOHANG);
-        } while (reaped < 0 && errno == EINTR);
-        if (reaped < 0)
-            err(1, "waitpid");
+        do { reaped = waitpid(bwrap, &status, WNOHANG); } while (reaped < 0 && errno == EINTR);
+        if (reaped < 0) fail("waitpid");
         if (reaped == bwrap) {
-            release_resources(&res);
-            free(env_cleanup);
-            free(res.hold_fds);
-            free(res.reap_pids);
-            if (WIFEXITED(status))
-                return WEXITSTATUS(status);
-            if (WIFSIGNALED(status))
-                return 128 + WTERMSIG(status);
+            if (child_fd >= 0) close(child_fd);
+            if (fds[0].fd >= 0) close(fds[0].fd);
+            close(signal_fd);
+            release_resources();
+            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
-        if (child > 0 && child_fd < 0) {
-            enum child_lookup lookup = open_child_pidfd(child, bwrap, &child_fd);
-            if (lookup == CHILD_GONE)
-                child = 0;
-        }
-        if (child_fd >= 0) {
+        if (child > 0 && child_fd < 0 && open_child_pidfd(child, bwrap, &child_fd) < 0) child = 0;
+        if (child_fd >= 0)
             for (size_t i = 0; i < SIGNAL_COUNT; i++) {
                 int sig = signals[i];
-                if (!sigismember(&pending, sig) || (as_pid_1 && !pid1_ready(child, sig)))
-                    continue;
-                forward(child_fd, child, sig, as_pid_1);
-                sigdelset(&pending, sig);
+                if (sigismember(&pending, sig) && (!as_pid_1 || pid1_ready(child, sig))) {
+                    forward(child_fd, child, sig, as_pid_1);
+                    sigdelset(&pending, sig);
+                }
             }
-        }
     }
 }

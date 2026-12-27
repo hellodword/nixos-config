@@ -11,31 +11,26 @@ let
   firefoxEnabled = (nixosConfig.site.apps.enable or false) || (config.site.apps.firefoxOnly or false);
   productivity = nixosConfig.site.productivity.enable or false;
   kdeconnectIndicator = apps && (nixosConfig.site.desktop.enable or false);
-  kdeconnectBinaries = [
-    "kdeconnect-app"
-    "kdeconnect-cli"
-    "kdeconnect-handler"
-    "kdeconnect-indicator"
-    "kdeconnect-sms"
-    "kdeconnectd"
-  ];
+  kdeconnectBinaries = lib.splitString " " "kdeconnect-app kdeconnect-cli kdeconnect-handler kdeconnect-indicator kdeconnect-sms kdeconnectd";
+  loSuites = lib.splitString " " "writer calc impress draw math base";
   etcSource = name: toString (nixosConfig.environment.etc.${name}.source or "");
   desktopSandboxResources = pkgs.writeText "desktop-sandbox-resources" (
     lib.concatStringsSep "\n" (
-      [
-        (etcSource "fonts")
-        (etcSource "gtk-2.0/gtkrc")
-        (etcSource "xdg/gtk-3.0/settings.ini")
-        (etcSource "xdg/gtk-4.0/settings.ini")
-        (etcSource "xdg/kdeglobals")
+      map etcSource [
+        "fonts"
+        "gtk-2.0/gtkrc"
+        "xdg/gtk-3.0/settings.ini"
+        "xdg/gtk-4.0/settings.ini"
+        "xdg/kdeglobals"
       ]
-      ++ map toString (nixosConfig.fonts.packages or [ ])
-      ++ map toString (nixosConfig.fonts.fontconfig.confPackages or [ ])
+      ++ map toString (
+        (nixosConfig.fonts.packages or [ ]) ++ (nixosConfig.fonts.fontconfig.confPackages or [ ])
+      )
     )
   );
   cursorPackage =
     if (config.home.pointerCursor.enable or false) then
-      (config.home.pointerCursor.package or null)
+      config.home.pointerCursor.package or null
     else
       null;
   chromiumPolicySource =
@@ -52,13 +47,16 @@ let
     "/etc/xdg"
     "/etc/static/xdg"
     "/etc/profiles"
-    "$HOME/.config/fontconfig"
-    "$HOME/.config/gtk-2.0"
-    "$HOME/.config/gtk-3.0"
-    "$HOME/.config/gtk-4.0"
-    "$HOME/.config/kdeglobals"
-    "$HOME/.config/dconf"
+  ]
+  ++ map (p: "$HOME/.config/${p}") (
+    lib.splitString " " "fontconfig gtk-2.0 gtk-3.0 gtk-4.0 kdeglobals dconf"
+  );
+  workRwBinds = [
+    "$HOME/Downloads"
+    "$HOME/Documents"
+    "$HOME/share"
   ];
+  mediaRwBinds = workRwBinds ++ [ "$HOME/Pictures" ];
   basicDesktopDbus = {
     portal = true;
     talk = [
@@ -66,23 +64,58 @@ let
       "org.freedesktop.Notifications"
     ];
   };
-  secretDesktopDbus = {
-    portal = true;
-    talk = [
-      "org.fcitx.Fcitx5"
-      "org.freedesktop.Notifications"
-      "org.freedesktop.secrets"
-    ];
+  secretDesktopDbus = basicDesktopDbus // {
+    talk = basicDesktopDbus.talk ++ [ "org.freedesktop.secrets" ];
   };
-  firefoxDbus = basicDesktopDbus // {
-    own = [
-      "org.mozilla.firefox.*"
-      "org.mpris.MediaPlayer2.firefox.*"
-    ];
+  desktopDefaults = {
+    waylandSocket = true;
+    gpuDevices = true;
+    roBinds = desktopRoBinds;
+    storePaths = desktopStorePaths;
   };
-  chromeDbus = secretDesktopDbus // {
-    own = [ "org.mpris.MediaPlayer2.chromium.*" ];
-  };
+  wrapGui =
+    args:
+    bwrap.wrapDesktop (
+      desktopDefaults // lib.optionalAttrs (args.xwayland or false) { waylandSocket = false; } // args
+    );
+  wrapX11Electron =
+    args:
+    wrapGui (
+      {
+        network = true;
+        disableUserns = false;
+        xwayland = true;
+        extraArgs = [
+          "--ozone-platform=x11"
+          "--password-store=gnome-libsecret"
+        ];
+        dbus = secretDesktopDbus;
+      }
+      // args
+    );
+  mkDirectBackend =
+    base:
+    {
+      executable,
+      appId,
+      rwBinds,
+      passEnvironment ? [ ],
+    }:
+    bwrap (
+      desktopDefaults
+      // base
+      // {
+        inherit executable appId rwBinds;
+        name = executable;
+        mode = "scoped";
+        passEnvironment = [ "TZ" ] ++ passEnvironment;
+        extraEnvironment = base.extraEnvironment // {
+          TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+        };
+        roBinds = (base.roBinds or desktopRoBinds) ++ [ "/etc/localtime" ];
+        storePaths = (base.storePaths or desktopStorePaths) ++ [ pkgs.tzdata ];
+      }
+    );
   withWrappedOverrides =
     overrides:
     lib.foldlAttrs (
@@ -94,151 +127,102 @@ let
       }
     ) { } overrides;
 
-  firefox = bwrap.wrapDesktop {
+  firefoxProfileBinds = suffix: [
+    "$HOME/.config/mozilla/firefox${suffix}"
+    "$HOME/.cache/mozilla/firefox${suffix}"
+    "$HOME/Downloads"
+  ];
+  firefoxBase = {
     package = config.programs.firefox.finalPackage;
-    binaries = [ "firefox" ];
-    appId = "org.mozilla.firefox";
     network = true;
     disableUserns = false;
-    waylandSocket = true;
     audioSocket = true;
-    gpuDevices = true;
     extraEnvironment.MOZ_ENABLE_WAYLAND = "1";
-    dbus = firefoxDbus;
-    roBinds = desktopRoBinds;
-    rwBinds = [
-      "$HOME/.config/mozilla/firefox"
-      "$HOME/.cache/mozilla/firefox"
-      "$HOME/Downloads"
-    ];
-    storePaths = desktopStorePaths;
-  };
-  firefoxDirectBackend = bwrap {
-    package = config.programs.firefox.finalPackage;
-    name = "firefox";
-    executable = "firefox";
-    mode = "scoped";
-    appId = "org.mozilla.firefox.direct";
-    network = true;
-    disableUserns = false;
-    waylandSocket = true;
-    audioSocket = true;
-    gpuDevices = true;
-    passEnvironment = [
-      "TZ"
-      "XDG_CACHE_HOME"
-    ];
-    extraEnvironment = {
-      MOZ_ENABLE_WAYLAND = "1";
-      TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+    dbus = basicDesktopDbus // {
+      own = [
+        "org.mozilla.firefox.*"
+        "org.mpris.MediaPlayer2.firefox.*"
+      ];
     };
-    dbus = firefoxDbus;
-    roBinds = desktopRoBinds ++ [ "/etc/localtime" ];
-    rwBinds = [
-      "$HOME/.config/mozilla/firefox-direct"
-      "$HOME/.cache/mozilla/firefox-direct"
-      "$HOME/Downloads"
-    ];
-    storePaths = desktopStorePaths ++ [ pkgs.tzdata ];
+  };
+  firefox = wrapGui (
+    firefoxBase
+    // {
+      binaries = [ "firefox" ];
+      appId = "org.mozilla.firefox";
+      rwBinds = firefoxProfileBinds "";
+    }
+  );
+  firefoxDirectBackend = mkDirectBackend firefoxBase {
+    executable = "firefox";
+    appId = "org.mozilla.firefox.direct";
+    passEnvironment = [ "XDG_CACHE_HOME" ];
+    rwBinds = firefoxProfileBinds "-direct";
   };
 
-  chromeRoBinds = desktopRoBinds ++ [
-    "/etc/chromium"
-    "/etc/static/chromium"
-    "$HOME/dev"
-  ];
-  chromeStorePaths =
-    desktopStorePaths ++ lib.optional (chromiumPolicySource != null) chromiumPolicySource;
-  chrome = bwrap.wrapDesktop {
+  chromeProfileBinds =
+    suffix:
+    [
+      "$HOME/.config/google-chrome${suffix}"
+      "$HOME/.cache/google-chrome${suffix}"
+      "$HOME/.pki"
+    ]
+    ++ mediaRwBinds;
+  chromeBase = {
     package = pkgs.google-chrome;
-    binaries = [ "google-chrome" ];
-    optionalBinaries = [ "google-chrome-stable" ];
-    appId = "com.google.Chrome";
     network = true;
     disableUserns = false;
-    waylandSocket = true;
     audioSocket = true;
-    gpuDevices = true;
     extraArgs = [ "--password-store=gnome-libsecret" ];
     extraEnvironment.NIXOS_OZONE_WL = "1";
-    dbus = chromeDbus;
-    roBinds = chromeRoBinds;
-    rwBinds = [
-      "$HOME/.config/google-chrome"
-      "$HOME/.cache/google-chrome"
-      "$HOME/.pki"
-      "$HOME/Downloads"
-      "$HOME/Documents"
-      "$HOME/Pictures"
-      "$HOME/share"
-    ];
-    storePaths = chromeStorePaths;
-  };
-  chromeDirectBackend = bwrap {
-    package = pkgs.google-chrome;
-    name = "google-chrome";
-    executable = "google-chrome";
-    mode = "scoped";
-    appId = "com.google.Chrome.direct";
-    network = true;
-    disableUserns = false;
-    waylandSocket = true;
-    audioSocket = true;
-    gpuDevices = true;
-    extraArgs = [ "--password-store=gnome-libsecret" ];
-    passEnvironment = [ "TZ" ];
-    extraEnvironment = {
-      NIXOS_OZONE_WL = "1";
-      TZDIR = "${pkgs.tzdata}/share/zoneinfo";
+    dbus = secretDesktopDbus // {
+      own = [ "org.mpris.MediaPlayer2.chromium.*" ];
     };
-    dbus = chromeDbus;
-    roBinds = chromeRoBinds ++ [ "/etc/localtime" ];
-    rwBinds = [
-      "$HOME/.config/google-chrome-direct"
-      "$HOME/.cache/google-chrome-direct"
-      "$HOME/.pki"
-      "$HOME/Downloads"
-      "$HOME/Documents"
-      "$HOME/Pictures"
-      "$HOME/share"
+    roBinds = desktopRoBinds ++ [
+      "/etc/chromium"
+      "/etc/static/chromium"
+      "$HOME/dev"
     ];
-    storePaths = chromeStorePaths ++ [ pkgs.tzdata ];
+    storePaths = desktopStorePaths ++ lib.optional (chromiumPolicySource != null) chromiumPolicySource;
+  };
+  chrome = wrapGui (
+    chromeBase
+    // {
+      binaries = [ "google-chrome" ];
+      optionalBinaries = [ "google-chrome-stable" ];
+      appId = "com.google.Chrome";
+      rwBinds = chromeProfileBinds "";
+    }
+  );
+  chromeDirectBackend = mkDirectBackend chromeBase {
+    executable = "google-chrome";
+    appId = "com.google.Chrome.direct";
+    rwBinds = chromeProfileBinds "-direct";
   };
 
-  kdeconnectRwBinds = [
-    "$HOME/.config/kdeconnect"
-    "$HOME/.local/share/kdeconnect"
-    "$HOME/Downloads"
-    "$HOME/share"
+  kdeconnectTalk = [
+    "org.kde.kdeconnect"
+    "org.kde.kdeconnect.*"
   ];
-  kdeconnect = bwrap.wrapDesktop {
+  kdeconnect = wrapGui {
     package = pkgs.kdePackages.kdeconnect-kde;
     binaries = kdeconnectBinaries;
-    # symlinkJoin also exports the executables behind Nixpkgs' Qt launchers.
     optionalBinaries = map (name: ".${name}-wrapped") kdeconnectBinaries;
     optionalLibexecBinaries = [ "kdeconnectd" ];
     appId = "org.kde.kdeconnect.app";
-    network = false;
-    waylandSocket = true;
-    gpuDevices = true;
-    audioSocket = false;
-    dbus = {
-      portal = true;
-      talk = [
-        "org.fcitx.Fcitx5"
-        "org.freedesktop.Notifications"
-        "org.kde.kdeconnect"
-        "org.kde.kdeconnect.*"
-      ];
+    dbus = basicDesktopDbus // {
+      talk = basicDesktopDbus.talk ++ kdeconnectTalk;
     };
-    roBinds = desktopRoBinds;
-    rwBinds = kdeconnectRwBinds;
-    storePaths = desktopStorePaths;
+    rwBinds = [
+      "$HOME/.config/kdeconnect"
+      "$HOME/.local/share/kdeconnect"
+      "$HOME/Downloads"
+      "$HOME/share"
+    ];
     binaryOverrides = withWrappedOverrides {
       kdeconnectd = {
         appId = "org.kde.kdeconnect.daemon";
         network = true;
-        waylandSocket = true;
         audioSocket = true;
         gpuDevices = false;
         dbus = {
@@ -247,53 +231,30 @@ let
             "org.freedesktop.Notifications"
             "org.mpris.MediaPlayer2.*"
           ];
-          own = [
-            "org.kde.kdeconnect"
-            "org.kde.kdeconnect.*"
-          ];
+          own = kdeconnectTalk;
         };
-        rwBinds = kdeconnectRwBinds;
       };
       kdeconnect-indicator = {
         appId = "org.kde.kdeconnect.indicator";
-        network = false;
-        waylandSocket = true;
-        gpuDevices = true;
-        audioSocket = false;
-        dbus = {
-          portal = true;
-          talk = [
-            "org.fcitx.Fcitx5"
-            "org.freedesktop.Notifications"
-            "org.kde.StatusNotifierWatcher"
-            "org.kde.kdeconnect"
-            "org.kde.kdeconnect.*"
-          ];
+        dbus = basicDesktopDbus // {
+          talk = basicDesktopDbus.talk ++ [ "org.kde.StatusNotifierWatcher" ] ++ kdeconnectTalk;
           own = [
             "org.kde.kdeconnect-indicator"
             "org.kde.StatusNotifierItem.*"
           ];
         };
-        rwBinds = kdeconnectRwBinds;
       };
       kdeconnect-cli = {
         appId = "org.kde.kdeconnect.cli";
-        network = false;
         waylandSocket = false;
         gpuDevices = false;
-        audioSocket = false;
         roBinds = [ "/etc/localtime" ];
         rwBinds = [
           "$HOME/Downloads"
           "$HOME/share"
         ];
         storePaths = [ pkgs.tzdata ];
-        dbus = {
-          talk = [
-            "org.kde.kdeconnect"
-            "org.kde.kdeconnect.*"
-          ];
-        };
+        dbus.talk = kdeconnectTalk;
       };
     };
   };
@@ -316,22 +277,17 @@ let
         shift 2
       done
       if [[ "''${1:-}" == -- ]]; then shift; fi
-      # Keep one process owner for the profile and its DNS lifetime.
       exec 9>"''${XDG_RUNTIME_DIR:?}/${name}.lock"
       if ! ${pkgs.util-linux}/bin/flock --nonblock 9; then
         message='${name} is running; close its window before starting another DNS environment.'
-        if [[ ! -t 2 ]]; then
-          ${pkgs.libnotify}/bin/notify-send -u normal "${name}" "$message" || true
-        fi
+        [[ -t 2 ]] || ${pkgs.libnotify}/bin/notify-send -u normal "${name}" "$message" || true
         echo "$message" >&2
         exit 1
       fi
       ${preLaunch}
       /run/current-system/sw/bin/net direct "''${dns[@]}" -- ${command} "$@" || {
         status=$?
-        if [[ ! -t 2 ]]; then
-          ${pkgs.libnotify}/bin/notify-send -u critical "${name}" "Failed to launch excluded browser (exit $status)." || true
-        fi
+        [[ -t 2 ]] || ${pkgs.libnotify}/bin/notify-send -u critical "${name}" "Failed to launch excluded browser (exit $status)." || true
         exit "$status"
       }
     '').overrideAttrs
@@ -340,6 +296,12 @@ let
           unwrapped = backend;
         };
       });
+  afterUnits =
+    deps:
+    lib.mkIf kdeconnectIndicator {
+      Wants = deps;
+      After = deps;
+    };
 in
 {
   config = lib.mkIf (firefoxEnabled || productivity) {
@@ -354,31 +316,13 @@ in
       indicator = true;
       package = kdeconnect;
     };
-    systemd.user.services.kdeconnect = lib.mkIf kdeconnectIndicator {
-      Unit = {
-        Wants = [ "xdg-desktop-portal.service" ];
-        After = [ "xdg-desktop-portal.service" ];
-      };
-    };
-    systemd.user.services.kdeconnect-indicator = lib.mkIf kdeconnectIndicator {
-      Unit = {
-        Wants = [
-          "kdeconnect.service"
-          "xdg-desktop-portal.service"
-        ];
-        After = [
-          "kdeconnect.service"
-          "xdg-desktop-portal.service"
-        ];
-      };
-    };
+    systemd.user.services.kdeconnect.Unit = afterUnits [ "xdg-desktop-portal.service" ];
+    systemd.user.services.kdeconnect-indicator.Unit = afterUnits [
+      "kdeconnect.service"
+      "xdg-desktop-portal.service"
+    ];
     xdg.configFile."autostart/org.kde.kdeconnect.daemon.desktop" = lib.mkIf kdeconnectIndicator {
-      text = ''
-        [Desktop Entry]
-        Type=Application
-        Name=KDE Connect
-        Hidden=true
-      '';
+      text = "[Desktop Entry]\nType=Application\nName=KDE Connect\nHidden=true\n";
     };
     home.packages =
       lib.optionals firefoxEnabled [
@@ -388,30 +332,17 @@ in
         '')
       ]
       ++ lib.optionals apps (
-        [
-          chrome
-        ]
+        [ chrome ]
         ++ lib.optional (!kdeconnectIndicator) kdeconnect
         ++ [
-          (bwrap.wrapDesktop {
+          (wrapX11Electron {
             package = pkgs.bitwarden-desktop;
             binaries = [ "bitwarden" ];
             appId = "com.bitwarden.desktop";
-            network = true;
-            disableUserns = false;
-            xwayland = true;
-            gpuDevices = true;
-            extraArgs = [
-              "--ozone-platform=x11"
-              "--password-store=gnome-libsecret"
-            ];
-            dbus = secretDesktopDbus;
-            roBinds = desktopRoBinds;
             rwBinds = [
               "$HOME/.config/Bitwarden"
               "$HOME/Downloads"
             ];
-            storePaths = desktopStorePaths;
           })
           (bwrap {
             package = pkgs.bitwarden-cli;
@@ -425,7 +356,7 @@ in
               "$HOME/Downloads"
             ];
           })
-          (bwrap.wrapDesktop {
+          (wrapGui {
             package = config.programs.mpv.finalPackage;
             binaries = [ "mpv" ];
             optionalBinaries = [
@@ -434,9 +365,7 @@ in
             ];
             appId = "io.mpv.Mpv";
             network = true;
-            waylandSocket = true;
             audioSocket = true;
-            gpuDevices = true;
             dbus = basicDesktopDbus // {
               own = [ "org.mpris.MediaPlayer2.mpv.*" ];
             };
@@ -449,14 +378,10 @@ in
               "$HOME/.local/state/mpv"
               "$HOME/Videos"
               "$HOME/Music"
-              "$HOME/Pictures"
-              "$HOME/Downloads"
-              "$HOME/Documents"
-              "$HOME/share"
-            ];
-            storePaths = desktopStorePaths;
+            ]
+            ++ mediaRwBinds;
           })
-          (bwrap.wrapDesktop {
+          (wrapGui {
             package = pkgs.imv;
             binaries = [
               "imv"
@@ -468,9 +393,6 @@ in
               "imv-x11"
             ];
             appId = "imv";
-            network = false;
-            waylandSocket = true;
-            gpuDevices = true;
             roFileArgsUnder = [
               "$HOME/.gemini"
               "$HOME/.codex/generated_images"
@@ -480,32 +402,19 @@ in
               "$HOME/.config/imv"
               "$PWD"
             ];
-            rwBinds = [
-              "$HOME/Pictures"
-              "$HOME/Downloads"
-              "$HOME/Documents"
-              "$HOME/share"
-            ];
-            storePaths = desktopStorePaths;
+            rwBinds = mediaRwBinds;
           })
-          (bwrap.wrapDesktop {
+          (wrapGui {
             package = pkgs.sqlitebrowser;
             binaries = [ "sqlitebrowser" ];
             optionalBinaries = [ ".sqlitebrowser-wrapped" ];
             appId = "org.sqlitebrowser.sqlitebrowser";
-            network = false;
-            waylandSocket = true;
-            gpuDevices = true;
             dbus = basicDesktopDbus;
-            roBinds = desktopRoBinds;
             rwBinds = [
               "$HOME/.config/sqlitebrowser"
-              "$HOME/Documents"
-              "$HOME/Downloads"
-              "$HOME/share"
               "$PWD"
-            ];
-            storePaths = desktopStorePaths;
+            ]
+            ++ workRwBinds;
           })
         ]
       )
@@ -523,78 +432,42 @@ in
         })
       ]
       ++ lib.optionals productivity [
-        (bwrap.wrapDesktop {
+        (wrapGui {
           package = pkgs.libreoffice;
           binaries = [
             "libreoffice"
             "soffice"
-            "swriter"
-            "scalc"
-            "simpress"
-            "sdraw"
-            "smath"
-            "sbase"
             "unopkg"
-          ];
-          optionalBinaries = [
-            "lowriter"
-            "localc"
-            "loimpress"
-            "lodraw"
-            "lomath"
-            "lobase"
-          ];
+          ]
+          ++ map (s: "s${s}") loSuites;
+          optionalBinaries = map (s: "lo${s}") loSuites;
           appId = "org.libreoffice.LibreOffice";
-          network = false;
-          waylandSocket = true;
-          gpuDevices = true;
           dbus = basicDesktopDbus;
           roBinds = desktopRoBinds ++ [ "$HOME/dev" ];
           rwBinds = [
             "$HOME/.config/libreoffice"
-            "$HOME/Documents"
-            "$HOME/Downloads"
-            "$HOME/Pictures"
             "$HOME/Desktop"
-            "$HOME/share"
-          ];
-          storePaths = desktopStorePaths;
+          ]
+          ++ mediaRwBinds;
         })
-        (bwrap.wrapDesktop {
+        (wrapX11Electron {
           package = pkgs.anytype;
           binaries = [ "anytype" ];
           appId = "io.anytype.anytype";
-          network = true;
-          disableUserns = false;
-          xwayland = true;
           audioSocket = true;
-          gpuDevices = true;
-          extraArgs = [
-            "--ozone-platform=x11"
-            "--password-store=gnome-libsecret"
-          ];
-          dbus = secretDesktopDbus;
-          roBinds = desktopRoBinds;
           rwBinds = [
             "$HOME/.config/anytype"
             "$HOME/Documents"
             "$HOME/Downloads"
           ];
-          storePaths = desktopStorePaths;
         })
-        (bwrap.wrapDesktop {
+        (wrapGui {
           package = pkgs.remmina;
           binaries = [ "remmina" ];
-          optionalBinaries = [
-            "remmina-file-wrapper"
-            ".remmina-wrapped"
-            ".remmina-file-wrapper-wrapped"
-          ];
+          optionalBinaries = lib.splitString " " "remmina-file-wrapper .remmina-wrapped .remmina-file-wrapper-wrapped";
           appId = "org.remmina.Remmina";
           network = true;
-          waylandSocket = true;
           audioSocket = true;
-          gpuDevices = true;
           dbus = secretDesktopDbus // {
             talk = secretDesktopDbus.talk ++ [ "org.kde.StatusNotifierWatcher" ];
             own = [ "org.remmina.Remmina" ];
@@ -607,7 +480,6 @@ in
             "$HOME/Downloads"
             "$HOME/share"
           ];
-          storePaths = desktopStorePaths;
         })
       ];
   };
