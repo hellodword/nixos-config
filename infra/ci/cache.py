@@ -2,18 +2,20 @@
 """Classify store paths via local Ed25519 signature provenance and publish signed OCI caches."""
 
 import base64
+from contextlib import contextmanager
 import errno
-import fcntl
 from functools import cache
 import json
 import netrc
 import os
 from pathlib import Path
-import signal
+import re
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from urllib.error import HTTPError
@@ -36,6 +38,7 @@ UPLOAD_PARALLEL = 4
 BACKGROUND_BATCH = 16
 DRAIN_BATCH = 64
 PUSH_TIMEOUT_SECONDS = 1800
+FINALIZE_DRAIN_SECONDS = 720
 NIX32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
 
 
@@ -280,13 +283,23 @@ def prepare_inventory(manifest, *, group_name=None):
     return inventory
 
 
-def path_info(paths):
+def remaining_timeout(deadline, timeout=None):
+    if deadline is None:
+        return timeout
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Cache publication deadline exceeded")
+    return remaining if timeout is None else min(timeout, remaining)
+
+
+def path_info(paths, *, deadline=None):
     if not paths:
         return {}
     return json.loads(
         output(
             ["nix", "path-info", "--json", "--json-format", "1", "--stdin"],
             input="".join(path + "\n" for path in sorted(paths)),
+            timeout=remaining_timeout(deadline),
         )
     )
 
@@ -372,10 +385,53 @@ def target_unreachable(state, manifest, tier="public"):
     return True
 
 
-def initialize_targets(state, *, skip_initialize=False):
+def verify_build_isolation(*, euid=None):
+    if (os.geteuid() if euid is None else euid) != 0:
+        return
+    try:
+        group = output(["nix", "config", "show", "build-users-group"])
+    except (OSError, subprocess.CalledProcessError) as error:
+        raise RuntimeError("Cannot verify Nix build-users-group") from error
+    if group != "nixbld":
+        raise RuntimeError("Cache signing as root requires build-users-group = nixbld")
+
+
+def consume_signing_key_file(key_path, *, require_root_owner=None):
+    if "ORANC_SIGNING_KEY" in os.environ:
+        raise RuntimeError("ORANC_SIGNING_KEY must not be passed in os.environ")
+    if key_path is None:
+        raise RuntimeError("Cache signing requires --signing-key-file")
+    verify_build_isolation()
+    if require_root_owner is None:
+        require_root_owner = os.geteuid() == 0
+    try:
+        # Avoid blocking on a FIFO. Recheck the actual descriptor before reading.
+        if not stat.S_ISREG(os.lstat(key_path).st_mode):
+            raise RuntimeError("Cannot open signing key: expected a regular file")
+        fd = os.open(key_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError as error:
+        raise RuntimeError("Cannot open one-time signing key file") from error
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or (info.st_mode & 0o777) != 0o600:
+            raise RuntimeError("Signing key must be a regular file with mode 0600")
+        if require_root_owner and (info.st_uid != 0 or info.st_gid != 0):
+            raise RuntimeError("Signing key file must be owned by root:root")
+        with os.fdopen(fd, closefd=False) as stream:
+            key = stream.read().strip()
+        if not key:
+            raise RuntimeError("Empty signing key file")
+        return key
+    finally:
+        os.close(fd)
+        os.unlink(key_path)
+
+
+def initialize_targets(state, *, signing_key_file, skip_initialize=False):
+    signing_key = consume_signing_key_file(signing_key_file)
     manifest = load_manifest(state)
     targets = cache_targets(manifest["cache"])
-    actual = output(["nix", "key", "convert-secret-to-public"], input=os.environ["ORANC_SIGNING_KEY"])
+    actual = output(["nix", "key", "convert-secret-to-public"], input=signing_key)
     for tier, target in targets.items():
         if actual != target["publicKey"]:
             raise RuntimeError(f"ORANC_SIGNING_KEY does not match the {tier} cache public key")
@@ -390,50 +446,61 @@ def initialize_targets(state, *, skip_initialize=False):
                 *(["--dry-run"] if target_unreachable(state, manifest, tier) else []),
                 "initialize", "--priority", "41",
             ],
+            env=os.environ | {"ORANC_SIGNING_KEY": signing_key},
             check=True,
             timeout=60,
         )
 
 
-def assert_ghcr_repository_private(repository):
-    opener = urllib.request.build_opener()
-    token_url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repository}:pull"
-    try:
-        with opener.open(urllib.request.Request(token_url), timeout=30) as response:
-            payload = json.loads(response.read().decode())
-    except HTTPError as error:
-        if error.code in (401, 403, 404):
-            return
-        raise
-    token = payload.get("token") or payload.get("access_token")
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+def assert_ghcr_repository_private(repository, *, token=None, api_url=None, deadline=None):
+    if not isinstance(repository, str) or "/" not in repository:
+        raise RuntimeError("Expected a GHCR repository of the form owner/package")
+    owner, package_name = repository.split("/", 1)
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]*", owner) or not all(
+        re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", part) for part in package_name.split("/")
+    ):
+        raise RuntimeError("Invalid GHCR repository")
+    token = (token or os.environ.get("ORANC_PASSWORD") or os.environ.get("GITHUB_TOKEN") or "").strip()
     if not token:
+        raise RuntimeError("GitHub Packages visibility check requires a bearer token")
+    api = (api_url or os.environ.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
+    package = urllib.parse.quote(package_name, safe="")
+    opener = urllib.request.build_opener(_NoRedirect())
+    for endpoint in ("users", "orgs"):
+        request = urllib.request.Request(
+            f"{api}/{endpoint}/{owner}/packages/container/{package}",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "nix-ci",
+            },
+        )
+        timeout = remaining_timeout(deadline, 30)
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                if response.status != 200:
+                    raise RuntimeError(f"GitHub Packages returned HTTP {response.status}")
+                payload = json.load(response)
+        except HTTPError as error:
+            error.close()
+            if endpoint == "users" and error.code == 404:
+                continue
+            raise RuntimeError(f"GitHub Packages returned HTTP {error.code} for {repository}") from error
+        except (OSError, ValueError) as error:
+            raise RuntimeError(f"Cannot verify GitHub Packages visibility for {repository}") from error
+        if not isinstance(payload, dict) or payload.get("visibility") != "private":
+            raise RuntimeError(f"GitHub Packages did not confirm private visibility for {repository}")
         return
-    manifest_req = urllib.request.Request(
-        f"https://ghcr.io/v2/{repository}/manifests/nix-cache-info",
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": (
-                "application/vnd.oci.image.manifest.v1+json, "
-                "application/vnd.docker.distribution.manifest.v2+json"
-            ),
-        },
-        method="HEAD",
-    )
-    try:
-        with opener.open(manifest_req, timeout=30):
-            pass
-    except HTTPError as error:
-        if error.code in (401, 403, 404):
-            return
-        raise
-    raise RuntimeError(
-        f"Private cache repository ghcr.io/{repository} is publicly readable; "
-        "set its visibility to Private in GitHub Package settings"
-    )
 
 
 class Publisher:
-    def __init__(self, state, configuration, *, tier="public"):
+    def __init__(self, state, configuration, *, signing_key, tier="public"):
         self.state = Path(state)
         self.tier = tier
         manifest = load_manifest(self.state)
@@ -468,7 +535,7 @@ class Publisher:
         self.derivations = set(self.inventory["derivations"])
         self.excluded = set(self.inventory["excluded"])
 
-        self.signing_key = os.environ["ORANC_SIGNING_KEY"].strip()
+        self.signing_key = signing_key
         actual = output(
             ["nix", "key", "convert-secret-to-public"],
             input=self.signing_key,
@@ -498,12 +565,12 @@ class Publisher:
     def record(self, event, filename="timings.jsonl"):
         record(self.state, {"tier": self.tier, "phase": self.phase, **event}, filename)
 
-    def discover(self, paths):
+    def discover(self, paths, *, deadline=None):
         """Traverse runtime references up to excluded boundaries and classify local Ed25519 signatures."""
         frontier = set(paths) - self.seen
         infos = {}
         while frontier:
-            batch = path_info(frontier)
+            batch = path_info(frontier, deadline=deadline)
             self.seen.update(batch)
             infos.update(batch)
             frontier = {
@@ -546,7 +613,7 @@ class Publisher:
         if ambiguous and self.target_uri:
             missing = ambiguous if self.dry_run else set(output([
                 "nix-store", "--store", self.target_uri, "--check-validity", "--print-invalid", *sorted(ambiguous),
-            ]).splitlines())
+            ], timeout=remaining_timeout(deadline)).splitlines())
             for path in missing:
                 target_hits.remove(path)
                 newly_pending[path] = candidates[path]
@@ -573,10 +640,11 @@ class Publisher:
             "publication-paths.jsonl",
         )
 
-    def reconcile(self):
-        self.discover(valid_paths(sorted(self.outputs - self.seen)))
+    def reconcile(self, *, deadline=None):
+        paths = valid_paths(sorted(self.outputs - self.seen), timeout=remaining_timeout(deadline))
+        self.discover(paths, deadline=deadline)
 
-    def upload(self, *, drain):
+    def upload(self, *, drain, deadline=None):
         settings = self.configuration
         command = [
             settings.get("oranc", "oranc"),
@@ -611,10 +679,9 @@ class Publisher:
             self.tier == "private"
             and not self.dry_run
             and not self.visibility_verified
-            and not settings.get("no_ssl")
             and settings.get("registry", "ghcr.io").lower().removesuffix(":443") == "ghcr.io"
         ):
-            assert_ghcr_repository_private(settings["repository"])
+            assert_ghcr_repository_private(settings["repository"], deadline=deadline)
             self.visibility_verified = True
         batch_size = DRAIN_BATCH if drain else BACKGROUND_BATCH
         batches = (
@@ -622,14 +689,18 @@ class Publisher:
             if drain
             else [ordered[:batch_size]]
         )
-        timeout = settings.get("push_timeout_seconds", PUSH_TIMEOUT_SECONDS)
+        push_timeout = settings.get("push_timeout_seconds", PUSH_TIMEOUT_SECONDS)
         upload_env = os.environ | {"ORANC_SIGNING_KEY": self.signing_key}
         for batch in batches:
             parallel = max(1, min(UPLOAD_PARALLEL, len(batch)))
             nar_bytes = sum(self.pending[p]["narSize"] for p in batch)
             started = time.monotonic()
             if self.dry_run:
-                subprocess.run(["nix-store", "--verify-path", *batch], check=True, timeout=timeout)
+                subprocess.run(
+                    ["nix-store", "--verify-path", *batch], check=True,
+                    timeout=remaining_timeout(deadline, push_timeout),
+                )
+            timeout = remaining_timeout(deadline, push_timeout)
             try:
                 result = subprocess.run(
                     [*command, "--parallel", str(parallel)],
@@ -686,7 +757,7 @@ class Publisher:
                 atomic_json(self.state / receipt, sorted(self.published))
 
 
-def collect_queue(directory, publishers):
+def collect_queue(directory, publishers, *, deadline=None):
     paths = {tier: set() for tier in publishers}
     for event_file in sorted((directory / "queue").glob("*.json")):
         event = json.loads(event_file.read_text())
@@ -696,7 +767,7 @@ def collect_queue(directory, publishers):
         event_file.unlink()
     for tier, outputs in paths.items():
         if outputs:
-            publishers[tier].discover(outputs)
+            publishers[tier].discover(outputs, deadline=deadline)
 
 
 def enqueue(state):
@@ -704,18 +775,6 @@ def enqueue(state):
         Path(state) / "cache" / "queue" / (uuid.uuid4().hex + ".json"),
         {"drv": os.environ["DRV_PATH"], "outputs": os.environ["OUT_PATHS"].split()},
     )
-
-
-def publisher_running(state):
-    path = Path(state) / "cache" / "worker.lock"
-    if not path.exists():
-        return False
-    with path.open("a") as stream:
-        try:
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-    return False
 
 
 def build_publisher_configuration(
@@ -740,209 +799,161 @@ def build_publisher_configuration(
     }
 
 
-def start_publisher(
-    state,
-    inventory,
-    *,
-    public_key,
-    registry,
-    repository,
-    trusted_public_keys,
-    oranc="oranc",
-    no_ssl=False,
-    group_name=None,
-):
-    state = Path(state).resolve()
-    directory = state / "cache"
-    directory.mkdir(parents=True, exist_ok=True)
-    for sub in ("queue", "requests", "responses"):
-        (directory / sub).mkdir(exist_ok=True)
-    atomic_json(
-        directory / "configuration.json",
-        {
-            "inventory": inventory,
-            "public_key": public_key,
-            "registry": registry,
-            "repository": repository,
-            "trusted_public_keys": list(trusted_public_keys),
-            "oranc": oranc,
-            "no_ssl": no_ssl,
-            "group": group_name,
-        },
-    )
-    hook = directory / "post-build-hook"
-    hook.write_text(
-        f"#!{sys.executable}\n"
-        "import sys\n"
-        "sys.dont_write_bytecode = True\n"
-        "from pathlib import Path\n"
-        f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
-        "from cache import enqueue\n"
-        f"enqueue(Path({str(state)!r}))\n"
-    )
-    hook.chmod(0o755)
-    status_file = directory / "status.json"
-    status_file.unlink(missing_ok=True)
-    (directory / "stop").unlink(missing_ok=True)
-    with (state / "publisher.log").open("w") as log:
-        process = subprocess.Popen(
-            [sys.executable, "-IB", str(Path(__file__).resolve().parent), "cache", "serve", "--state", str(state)],
-            stdin=subprocess.DEVNULL,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
-    atomic_json(directory / "pid.json", process.pid)
-    while not status_file.exists():
-        if process.poll() is not None and not status_file.exists():
-            hook.unlink(missing_ok=True)
-            raise RuntimeError(f"Cache publisher exited during startup; see {state / 'publisher.log'}")
-        time.sleep(0.1)
-    status = json.loads(status_file.read_text())
-    if status["result"] != "running":
-        hook.unlink(missing_ok=True)
-        raise RuntimeError(status.get("error", "Cache publisher did not start"))
+class InProcessPublisher:
+    """Serialize queue consumption and checkpoints for one build invocation."""
 
+    def __init__(self, state, *, signing_key_file, group_name=None, configuration=None):
+        self.state = Path(state).resolve()
+        self.directory = self.state / "cache"
+        self.hook = self.directory / "post-build-hook"
+        self.status = self.directory / "status.json"
+        self.log = self.state / "publisher.log"
+        self.publishers = {}
+        self.lock = threading.Lock()
+        self.stop_event = threading.Event()
+        self.thread = threading.Thread(target=self._background, name="cache-publisher", daemon=True)
+        self.failure = None
+        self.finished = False
+        self.tier = "public"
 
-def serve(state):
-    state = Path(state).resolve()
-    directory = state / "cache"
-    publisher = None
-    tier = "public"
-
-    def terminate(signum, _frame):
-        raise SystemExit(128 + signum)
-
-    signal.signal(signal.SIGTERM, terminate)
-    with (directory / "worker.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        active_request = final_response = None
+        (self.directory / "queue").mkdir(parents=True, exist_ok=True)
+        self.log.touch()
         try:
-            configuration = json.loads((directory / "configuration.json").read_text())
-            publishers = {}
-            for tier in cache_targets(load_manifest(state).get("cache") or {}):
-                publishers[tier] = Publisher(state, configuration, tier=tier)
-            for tier, publisher in publishers.items():
+            signing_key = consume_signing_key_file(signing_key_file)
+            manifest = load_manifest(self.state)
+            if configuration is None:
+                configuration = build_publisher_configuration(
+                    manifest, group_name=group_name, oranc=resolve_oranc_executable(self.state),
+                )
+            for tier in cache_targets(manifest.get("cache") or {}):
+                self.tier = tier
+                self.publishers[tier] = Publisher(
+                    self.state, configuration | {"group": group_name}, tier=tier, signing_key=signing_key,
+                )
+            for tier, publisher in self.publishers.items():
+                self.tier = tier
                 publisher.reconcile()
-            atomic_json(directory / "status.json", {"result": "running"})
-            next_poll = 0.0
-            while True:
-                requests = sorted((directory / "requests").glob("*.json"))
-                if requests:
-                    active_request = requests[0]
-                    request = json.loads(active_request.read_text())
-                    for tier, publisher in publishers.items():
-                        if publisher.dry_run and request["phase"] != publisher.background_phase:
-                            raise RuntimeError("Cache checkpoint does not match the publication phase")
-                        publisher.phase = request["phase"]
-                        publisher.retry_failures = 0
-                        publisher.next_background_upload = 0.0
-                    collect_queue(directory, publishers)
-                    for tier, publisher in publishers.items():
-                        publisher.reconcile()
-                        publisher.upload(drain=True)
-                    response = directory / "responses" / active_request.name
-                    active_request.unlink()
-                    reply = {"result": "success", "tiers": list(publishers)}
-                    if request["finish"]:
-                        reply["dryRuns"] = {
-                            name: p.upgrade["head"] for name, p in publishers.items() if p.dry_run
-                        }
-                        atomic_json(directory / "status.json", {"result": "success"})
-                        final_response = response
-                    # The caller may stop the publisher as soon as the response is visible.
-                    atomic_json(response, reply)
-                    active_request = None
-                    if request["finish"]:
-                        return
-                    for publisher in publishers.values():
-                        publisher.phase = publisher.background_phase
-                    next_poll = time.monotonic() + 1.0
-                else:
-                    now = time.monotonic()
-                    if now >= next_poll:
-                        collect_queue(directory, publishers)
-                        for tier, publisher in publishers.items():
-                            if publisher.pending and now >= publisher.next_background_upload:
-                                publisher.upload(drain=False)
-                        next_poll = time.monotonic() + 1.0
-                    time.sleep(0.1)
+            self.hook.write_text(
+                f"#!{sys.executable}\n"
+                "import sys\n"
+                "sys.dont_write_bytecode = True\n"
+                "from pathlib import Path\n"
+                f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})\n"
+                "from cache import enqueue\n"
+                f"enqueue(Path({str(self.state)!r}))\n"
+            )
+            self.hook.chmod(0o755)
+            atomic_json(self.status, {"result": "running"})
+            self.thread.start()
         except BaseException as error:
-            if isinstance(error, SystemExit) and (directory / "stop").exists():
-                if final_response is None or not final_response.exists():
-                    atomic_json(directory / "status.json", {"result": "stopped"})
-                return
-            phase = publisher.phase if publisher else "publisher-start"
-            message = f"{type(error).__name__}: {error}"
-            record(state, {"kind": "cache-error", "phase": phase, "tier": tier, "error": message})
-            failure = {"result": "failure", "error": message, "tiers": [tier]}
-            try:
-                atomic_json(directory / "status.json", failure)
-            finally:
-                if active_request is not None:
-                    atomic_json(directory / "responses" / active_request.name, failure)
-                    active_request.unlink(missing_ok=True)
-            traceback.print_exc()
+            self.hook.unlink(missing_ok=True)
+            self._fail("publisher-start", error)
             raise
 
+    def _fail(self, phase, error):
+        self.failure = error
+        self.stop_event.set()
+        message = f"{type(error).__name__}: {error}"
+        traceback.print_exception(error)
+        with self.log.open("a") as stream:
+            traceback.print_exception(error, file=stream)
+        atomic_json(self.status, {"result": "failure", "error": message, "tiers": [self.tier]})
+        record(self.state, {"kind": "cache-error", "phase": phase, "tier": self.tier, "error": message})
 
-def checkpoint(state, phase, *, finish=False):
-    state = Path(state).resolve()
-    directory = state / "cache"
-    request_id = uuid.uuid4().hex + ".json"
-    started = time.monotonic()
-    returncode = 1
-    reply = {}
-    try:
-        atomic_json(directory / "requests" / request_id, {"phase": phase, "finish": finish})
-        response = directory / "responses" / request_id
-        while not response.exists():
-            status = json.loads((directory / "status.json").read_text())
-            if status["result"] == "failure":
-                reply = status
-                raise RuntimeError(f"Cache publisher failed: {status['error']}; see publisher.log")
-            if not publisher_running(state) and not response.exists():
-                status = json.loads((directory / "status.json").read_text())
-                if status["result"] == "failure":
-                    reply = status
-                    raise RuntimeError(f"Cache publisher failed: {status['error']}; see publisher.log")
-                raise RuntimeError("Cache publisher exited before completing publication; see publisher.log")
-            time.sleep(0.1)
-        reply = json.loads(response.read_text())
-        if reply["result"] == "failure":
-            raise RuntimeError(f"Cache publisher failed: {reply['error']}; see publisher.log")
-        returncode = 0
-        if finish:
-            (directory / "post-build-hook").unlink(missing_ok=True)
-    finally:
-        elapsed = time.monotonic() - started
-        for tier in reply.get("tiers", ["public"]):
-            event = {
-                "kind": "cache-checkpoint", "phase": phase, "tier": tier,
-                "seconds": elapsed, "returncode": returncode,
-            }
-            if tier in reply.get("dryRuns", {}):
-                event["dryRunCandidate"] = reply["dryRuns"][tier]
-            record(state, event)
+    def _background(self):
+        while not self.stop_event.is_set():
+            with self.lock:
+                if self.stop_event.is_set():
+                    return
+                try:
+                    # An in-flight batch must also fit within the shutdown window.
+                    deadline = time.monotonic() + FINALIZE_DRAIN_SECONDS
+                    collect_queue(self.directory, self.publishers, deadline=deadline)
+                    for tier, publisher in self.publishers.items():
+                        if self.stop_event.is_set():
+                            return
+                        self.tier = tier
+                        if publisher.pending and time.monotonic() >= publisher.next_background_upload:
+                            publisher.upload(drain=False, deadline=deadline)
+                except BaseException as error:
+                    self._fail(self.publishers[self.tier].phase, error)
+                    return
+            self.stop_event.wait(1)
 
-
-def stop_publisher(state):
-    state = Path(state).resolve()
-    directory = state / "cache"
-    if (directory / "pid.json").exists() and publisher_running(state):
-        (directory / "stop").touch()
-        pid = json.loads((directory / "pid.json").read_text())
-        for sig in (signal.SIGTERM, signal.SIGKILL):
+    def checkpoint(self, phase, *, finish=False, deadline=None):
+        if self.finished:
+            raise RuntimeError("Cache publisher has already finished")
+        started = time.monotonic()
+        returncode = 1
+        try:
+            if finish:
+                self.finished = True
+                self.stop_event.set()
+                self.hook.unlink(missing_ok=True)
+                self.thread.join(timeout=remaining_timeout(deadline))
+                if self.thread.is_alive():
+                    raise TimeoutError("Timed out waiting for background publication")
+            wait = remaining_timeout(deadline)
+            if not self.lock.acquire(timeout=wait if wait is not None else -1):
+                raise TimeoutError("Timed out waiting for the cache publisher lock")
             try:
-                os.killpg(pid, sig)
-            except ProcessLookupError:
-                break
-            deadline = time.monotonic() + 5
-            while publisher_running(state) and time.monotonic() < deadline:
-                time.sleep(0.1)
-            if not publisher_running(state):
-                break
-    (directory / "post-build-hook").unlink(missing_ok=True)
+                if self.failure is not None:
+                    raise RuntimeError(f"Cache publisher failed: {self.failure}; see publisher.log") from self.failure
+                for tier, publisher in self.publishers.items():
+                    self.tier = tier
+                    if publisher.dry_run and phase != publisher.background_phase:
+                        raise RuntimeError("Cache checkpoint does not match the publication phase")
+                    publisher.phase = phase
+                    publisher.retry_failures = 0
+                    publisher.next_background_upload = 0.0
+                collect_queue(self.directory, self.publishers, deadline=deadline)
+                for tier, publisher in self.publishers.items():
+                    self.tier = tier
+                    publisher.reconcile(deadline=deadline)
+                    publisher.upload(drain=True, deadline=deadline)
+                    publisher.phase = publisher.background_phase
+                remaining_timeout(deadline)
+                atomic_json(self.status, {"result": "success" if finish else "running"})
+                returncode = 0
+            finally:
+                self.lock.release()
+        except BaseException as error:
+            if self.failure is None:
+                self._fail(phase, error)
+            raise
+        finally:
+            elapsed = time.monotonic() - started
+            for tier in ([self.tier] if returncode else self.publishers):
+                publisher = self.publishers[tier]
+                event = {
+                    "kind": "cache-checkpoint", "phase": phase, "tier": tier,
+                    "seconds": elapsed, "returncode": returncode,
+                }
+                if finish and not returncode and publisher.dry_run:
+                    event["dryRunCandidate"] = publisher.upgrade["head"]
+                record(self.state, event)
+
+
+@contextmanager
+def publishing(state, *, signing_key_file, group_name=None, configuration=None):
+    publisher = InProcessPublisher(
+        state, signing_key_file=signing_key_file, group_name=group_name, configuration=configuration,
+    )
+    succeeded = False
+    try:
+        yield publisher
+        succeeded = True
+    finally:
+        if not publisher.finished:
+            try:
+                publisher.checkpoint(
+                    f"publish-{group_name or 'dependencies'}", finish=True,
+                    deadline=time.monotonic() + FINALIZE_DRAIN_SECONDS,
+                )
+            except BaseException:
+                # The checkpoint already recorded its failure. Preserve any primary build error.
+                if succeeded:
+                    raise
 
 
 def resolve_oranc_executable(state):
@@ -1055,47 +1066,13 @@ def configure_client(state, *, publish=False):
     return active_subs
 
 
-def run_cache_command(
-    *,
-    operation,
-    state=None,
-    phase="publication",
-    finish=False,
-    no_ssl=False,
-    publish=False,
-    group_name=None,
-):
-    if state is None:
-        raise ValueError(f"cache {operation} requires state")
+def run_cache_command(*, operation, state, signing_key_file=None, skip_initialize=False, publish=False):
     state = Path(state).resolve()
     if operation == "probe-target":
         probe_target(state)
+    elif operation == "initialize":
+        initialize_targets(state, signing_key_file=signing_key_file, skip_initialize=skip_initialize)
     elif operation == "configure-client":
         configure_client(state, publish=publish)
-    elif operation == "start":
-        manifest = load_manifest(state)
-        cfg = build_publisher_configuration(
-            manifest,
-            group_name=group_name,
-            oranc=resolve_oranc_executable(state),
-            no_ssl=no_ssl,
-        )
-        start_publisher(
-            state,
-            cfg["inventory"],
-            public_key=cfg["public_key"],
-            registry=cfg["registry"],
-            repository=cfg["repository"],
-            trusted_public_keys=cfg["trusted_public_keys"],
-            oranc=cfg["oranc"],
-            no_ssl=cfg["no_ssl"],
-            group_name=group_name,
-        )
-    elif operation == "serve":
-        serve(state)
-    elif operation == "checkpoint":
-        checkpoint(state, phase, finish=finish)
-    elif operation == "stop":
-        stop_publisher(state)
     else:
         raise ValueError(f"Unsupported cache operation: {operation}")

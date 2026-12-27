@@ -2,6 +2,8 @@
 
 [ci.yml](../.github/workflows/ci.yml) 调用 [reusable-verify.yml](../.github/workflows/reusable-verify.yml) 验证当前提交。[update.yml](../.github/workflows/update.yml) 调用 [reusable-update.yml](../.github/workflows/reusable-update.yml) 验证锁文件更新候选。两者共用并发组 `nixos-pipeline`、[runner.sh](../infra/ci/runner.sh) 和 `nix-ci`。
 
+两个可复用工作流通过 [bootstrap.sh](../infra/ci/bootstrap.sh) 定位 Runner。本仓直接使用工作树中的 `infra/`。跨仓调用时先将本仓的 `infra/` 稀疏检出到 `$RUNNER_TEMP/nix-ci-infra`，再由脚本根据调用方 `flake.lock` 选择带兼容 Runner 的锁定修订。更新候选生成后，`runner.sh sync-infra` 按候选锁重新选择。锁定修订不可用时回到默认分支并输出提示。
+
 在仓库根目录运行 `nix run ./infra#ci -- explain` 查看作用域、执行组、缓存策略、更新通道和输入归属。加 `--json` 可读取 `outputs.lib.ci.metadata`。[项目清单](../nix/ci.nix) 由 [infra.lib.ci.mkProject](../infra/nix/ci.nix) 生成。
 
 ## 触发入口与更新通道
@@ -10,7 +12,7 @@
 
 | 入口 | 可复用工作流 / 脚本 | 行为 |
 | --- | --- | --- |
-| `push` 到 `master` | `reusable-verify.yml` | 并行验证 `remote` 与 `laptop` 两个作用域，构建与 VM 验收期间由独立旁路容器增量发布可再分发签名缓存 |
+| `push` 到 `master` | `reusable-verify.yml` | 并行验证 `remote` 与 `laptop` 两个作用域，构建与 VM 验收期间由 `nix-ci` 在构建进程内增量发布可再分发签名缓存 |
 | 手动运行 `Verify and cache` | `reusable-verify.yml` | 可选 `all`、`laptop` 或 `remote`。在默认分支运行时可签名发布缓存 |
 | 定时或手动运行 `Update flake inputs` | `reusable-update.yml` | 仅在默认分支运行。手动可选单个通道。定时或选择 `all` 时按 `remote` → `laptop-addons` → `laptop-base` 依次从最新默认分支准备候选 |
 | 定时或手动运行 `Check remote rule sets` | [rule-sets.yml](../.github/workflows/rule-sets.yml) | 独立检查远程规则源，将 `purposes.toml` 中的 jsDelivr GitHub 地址映射到上游源站，验证 sing-box 编译、正则及 Shadowrocket 语法 |
@@ -28,30 +30,32 @@
 `nix-ci update prepare` 只在通道允许的锁文件内出现实质变更时生成候选提交和 `update/candidate.bundle`。例如 `laptop-addons` 只有 GeoIP、Geosite 快照变化时直接结束。全部必过项和可选 `preflight` 通过后，`nix-ci update merge` 核对远端 `refs/heads/master`。
 
 - 远端仍在候选基线 `base` 时，推送 `automation/flake-update-<lane>-*` 临时分支，创建（或复用仍处于 `OPEN` 状态的同分支 PR，拒绝复用已 `CLOSED` 的历史 PR）附带验证链接与本次触发软告警（`warnings`）摘要的 PR，以 `force=false` 原子快进默认分支并清理临时分支。
-- 远端已在候选 `head` 时，幂等确认合并并清理残留分支。
-- 远端已前进到其他提交或任务中途失败时，拒绝过期候选（Stage 2 启动 KVM 组前亦预先校验候选仍可快进目标分支），清理已创建的临时 PR 和 `automation/*` 远端分支并以非零状态退出。重新运行对应通道即可从新基线准备候选。
+- 远端已在候选 `head` 时，核对 PR 合并状态。远端继续前进时，拉取目标分支历史，用 `git merge-base --is-ancestor` 确认候选是否已包含在当前提交中。若已包含，复用匹配的已合并 PR，关闭同一分支和候选提交的重复开放 PR，清理残留候选分支，返回 `merged=true` 和原候选 SHA。快进请求与其他推送发生竞争时也执行此检查。
+- 若目标分支已偏离基线且未包含候选，则写入 `merged=false` 和远端 SHA，以非零状态退出。从新基线重跑对应通道即可。Stage 2 在启动 KVM 组前也检查目标分支能否快进到候选，或是否已包含该候选。
 
 ## 三阶段分布式流水线与容器隔离
 
-### 单租户信任边界与容器配额
+### 单租户信任边界与构建用户
 
-工作流刻意采用仅 `master` 单租户运行模型，只处理默认分支的推送、定时任务和维护者手动触发的运行，不设置 `pull_request` 触发器（不信任 GitHub Actions `pull_request` 上下文对缓存、令牌与宿主机资源的隔离边界）。构建和发布容器共用宿主 Docker 守护进程，适用于单租户可信工作区。旁路容器限制发布资源和写凭据的传递范围。
+工作流只处理默认分支的推送、定时任务和维护者手动触发的运行，不设置 `pull_request` 触发器。每个 Runner 在同一构建容器内执行 Nix 构建、缓存代理和增量发布，仅适用于可信工作区。
 
 各阶段使用独立的 `${RUNNER_TEMP}/nix-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}` 状态目录、Docker 卷和容器。Runner 统一清理冗余大体积 SDK 并挂载 8 GiB swap，具备 `/dev/kvm` 时直通给容器。Runner 持续采样资源，`teardown` 汇总诊断、卸载 swap 并销毁容器和 `/nix` 卷。
 
-构建容器以只读方式挂载工作树 `/workspace` 和 Git 配置，另挂载 `/nix`、`/ci`、`/build` 和 `/oranc-cache`。文件描述符限制为 `nofile=65536:1048576`。`NIX_USER_CONF_FILES=/ci/nix.conf` 配置单用户 Nix，使用 `sandbox = false`、`max-jobs = 1`、`require-sigs = true`。`NIX_CONFIG` 提供 GitHub 输入访问令牌。本地 `oranc` 代理监听 `127.0.0.2:37515`，读取缓存所需的 `/ci/oranc.netrc` 权限为 `0600`，结束时删除。
+构建容器以只读方式挂载工作树 `/workspace` 和 Git 配置，另挂载 `/nix`、`/ci`、`/build` 和 `/oranc-cache`。文件描述符限制为 `nofile=65536:1048576`。`NIX_USER_CONF_FILES=/ci/nix.conf` 配置 `build-users-group = nixbld`、`sandbox = false`、`max-jobs = 1`、`require-sigs = true`。`NIX_CONFIG` 提供 GitHub 输入访问令牌。本地 `oranc` 代理监听 `127.0.0.2:37515`，读取缓存所需的 `/ci/oranc.netrc` 权限为 `0600`，结束时删除。
 
-只有默认分支具备签名密钥时才启动缓存初始化与发布容器。`ORANC_USERNAME`、`ORANC_PASSWORD` 与 `ORANC_SIGNING_KEY` 只传给这两个容器。常驻发布器的内存上限为 `1536m`，通过共享的 `/nix` 卷和 `/ci/cache` 队列处理构建产物。工作流单独向钩子传入 `GITHUB_TOKEN`，在最终合并步骤向宿主命令传入 `GH_TOKEN`。
+Runner 启动后检查容器的 `/etc/group` 中 `nixbld` 有成员。只有默认分支具备签名密钥时才初始化并发布缓存。每次调用 `nix-ci cache initialize`、`run-groups --publish` 或 `build --publish` 都通过标准输入在容器内写入独立的 `0600 root:root` 文件 `/ci/cache/signing-key.once`。以 root 运行的 `nix-ci` 在读密钥前核验 Nix 实际配置的构建用户组，读完立即删除文件。只有短时运行的 `oranc push` 子进程接收 `ORANC_SIGNING_KEY` 环境变量。工作流单独向钩子传入 `GITHUB_TOKEN`，在最终合并步骤向宿主命令传入 `GH_TOKEN`。
 
 ### 三阶段执行编排（`build` → `vm` → `finalize`）
 
 | 阶段 | Runner 职责与缓存流转 |
 | --- | --- |
-| Stage 1 `build` | 恢复或构建 `oranc`，启动代理并构建 `ci-tools`。`nix-ci evaluate` 生成清单，配置缓存后执行 `pre-check` 和 `run-groups --mode non-vm`。laptop 构建 `private`、`dependencies` 和 `drivers`，remote 构建 `dependencies` 和 `vm-vps-driver`。`plan-vms` 将仍需执行的组交给下一阶段 |
-| Stage 2 `vm` | 每个未命中组使用独立 KVM Runner，矩阵设置 `fail-fast: false`。更新时先校验并检出候选 bundle，再用 `nix-ci instantiate --group <group>` 实例化本组并核对清单中的 `.drv`。按需恢复或构建依赖，以 `maxJobs = 1` 执行本组，上传计时片段和诊断 |
+| Stage 1 `build` | 恢复或构建 `oranc`，启动代理并构建 `ci-tools`。`nix-ci evaluate` 生成清单，配置缓存后执行 `pre-check` 和 `run-groups --mode non-vm --plan-vms /ci/vm-plan.json`。laptop 构建 `private`、`dependencies` 和 `drivers`，remote 构建 `dependencies` 和 `vm-vps-driver`。VM 规划将仍需执行的组交给下一阶段 |
+| Stage 2 `vm` | 每个未命中组使用独立 KVM Runner，矩阵设置 `fail-fast: false`。更新时先校验并检出候选 bundle，再用 `nix-ci instantiate --group <group>` 实例化本组并核对清单中的 `.drv`。按需恢复或构建依赖，用 `nix-ci build --group <group>` 以 `maxJobs = 1` 执行本组，上传计时片段和诊断 |
 | Stage 3 `finalize` | 更新时先校验并检出候选。`nix-ci report merge-timings` 合并记录，`nix-ci report verify` 核验必过目标，`nix-ci report summary` 生成摘要。验收通过后按配置执行合并前检查、合并和合并后发布或导出 |
 
-阶段间传递 `infra/`、`infra-rev`、`manifest.json`、`evaluation.jsonl` 和 `timings.jsonl`。更新时还传递 `update/` 下的候选记录和 bundle。传输制品不含 NAR。`oranc` 的启动缓存单独使用 `signed-v2-*` Actions Cache：默认分支未命中且归档不超过 512 MiB 时，先以 `ORANC_SIGNING_KEY` 完成签名再回写归档，恢复阶段全程保持 Nix 签名校验。Stage 1 旁路缓存发布器持续运行至 `plan-vms`（含回退补建的 `.driver`）结束后再完成排空与停止，重试目标的耗时按累计真实构建时间归因。
+阶段间传递 `infra/`、`infra-rev`、`manifest.json`、`evaluation.jsonl` 和 `timings.jsonl`。更新时还传递 `update/` 下的候选记录和 bundle。传输制品不含 NAR。`oranc` 的启动缓存单独使用 `signed-v2-*` Actions Cache：默认分支未命中且归档不超过 512 MiB 时，在断网容器中通过一次性文件和 `nix store sign --key-file` 签名，删除密钥并核验整个 closure 的签名后回写归档。恢复阶段保持 Nix 签名校验。
+
+启用发布时，Stage 1 的后台线程覆盖非 VM 组和 VM 规划（含回退补建的 `.driver`），Stage 2 仅处理当前 VM 组。两阶段退出时都在 `finally` 中停用构建钩子、停止后台线程，并在 12 分钟内核对有效输出、排空待上传路径。检查点分别为 `publish-dependencies` 和 `publish-<group>`。构建成功后排空失败或超时会使任务失败。构建失败时仍尝试发布已完成的路径，保留原始构建错误。重试目标按累计真实构建时间归因。
 
 声明告警的检查统一采用单一底层执行 derivation（`rawCheck`），在输出目录写入 `upgrade-result.json`；严格 `checks.*` 以零构建开销的本地 `runCommandLocal` 门禁校验 `warnings == []`，使 `update.yml`、`ci.yml` 与本地构建 100% 共享同一套执行产物与二进制缓存。更新工作流用 `nix-ci evaluate --upgrade` 读取 `lib.ci.upgradeScopes`，执行器将结果记入 `timings.jsonl`，按初始求值、候选、阶段和每组最新一次构建核对作业名、`.drv`、输出路径及允许的告警。两个作用域都须有缓存和更新流程的前置检查结果，laptop 还须有在线规则检查结果。
 
@@ -74,7 +78,7 @@ Nix 随后给出的具体原因写入 `timings.jsonl` 中 `build` 记录的可�
 | `manifest.json`、`timings.jsonl` | 对照清单查找对应组的最新 `attempt`、来源、`upgradeResult`、`evidence-error` 或 `evidence-missing`，按记录中的 `log` 和 `path` 定位现场 |
 | `logs/<pass>/<group>/<attempt>.log` | Stage 1 构建组与 Stage 2 单 VM 组的完整构建及串口控制台输出 |
 | `evaluation.jsonl` | Stage 1 `nix-eval-jobs` 逐项求值的 derivation、输出路径、耗时与报错详情 |
-| `publication-paths.jsonl`、`published-paths.json`、`publisher.log`、`cache/status.json` | 本地签名验签命中/排除统计、已上传对象清单、NAR 体积及旁路发布容器状态 |
+| `publication-paths.jsonl`、`published-paths.json`、`publisher.log`、`cache/status.json` | 本地签名验签命中/排除统计、已上传对象清单、NAR 体积及进程内发布器状态 |
 | `resources.jsonl`、`oom-*.log`、`oranc.log`、`monitor.log` | CPU/内存/swap/磁盘采样、容器 cgroup 内存峰值与 `oom_kill` 计数及本地缓存代理请求日志 |
 | `vm/<pass>/<check>/<attempt>/` | VM 测试导出的截图、OCR 记录、分阶段流量统计、应用工作流状态与失败现场 |
 | `update/` | 更新工作流候选提交元数据 `update.json` 与 `candidate.bundle`，用于[复现候选检查](validation.md#完整验收与计时) |
@@ -82,6 +86,6 @@ Nix 随后给出的具体原因写入 `timings.jsonl` 中 `build` 记录的可�
 ## 首次启用步骤
 
 1. 在公开仓库 **Settings → Actions → General** 允许 GitHub 官方 Actions，并勾选允许工作流创建与批准 PR。
-2. 按 [构建缓存签名密钥](cache.md#签名密钥管理) 生成密钥对，将公钥写入 `infra/nix/cache-identity.json`，私钥写入仓库 Actions Secret `NIX_CACHE_SIGNING_KEY`。
+2. 按 [构建缓存签名密钥](cache.md#ci-签名密钥管理) 生成密钥对，将公钥写入 `infra/nix/cache-identity.json`，私钥写入仓库 Actions Secret `NIX_CACHE_SIGNING_KEY`。
 3. 推送或手动在 `master` 运行一次 **Verify and cache**。首次运行会自动初始化公开缓存 package（`*-cache`）与声明了私有层作用域的私有受限缓存 package（`*-cache-private`），写入 `nix-cache-info` 并将源仓库加入 **Manage Actions access**（`Write` 权限）。
-4. 公开仓库通过内置 `GITHUB_TOKEN` 首次创建的 GHCR package 默认继承源仓库的 **Public** 可见性。首次初始化后，打开 GitHub **Packages → Package settings → Danger Zone → Change visibility** 将私有缓存 `*-cache-private` 设为 **Private**（同时确认 **Manage Actions access** 中源仓库仍保留 `Write` 权限），公开缓存 `*-cache` 保持 **Public** 供外部匿名读取。CI 发布器在实际上传私有层产物前会做无凭据匿名探测，拒绝向公开可见的 GHCR 包写入 `privateBuilds`。
+4. 在 GitHub **Packages → Package settings** 核对可见性。将 `*-cache-private` 设为 **Private**，确认 **Manage Actions access** 中源仓库仍有 `Write` 权限。公开缓存 `*-cache` 设为 **Public** 供匿名读取。发布器通过带鉴权的 GitHub Packages REST API 核验私有包，只有明确返回 `visibility == "private"` 才会上传受限产物。首次运行若因此中止，调整设置后重新运行工作流。

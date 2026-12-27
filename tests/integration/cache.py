@@ -189,33 +189,18 @@ def build_gate():
         thread.join()
 
 
-@contextmanager
+def one_time_key(state, secret):
+    path = state / "cache/signing-key.once"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.touch(mode=0o600, exist_ok=False)
+    path.write_bytes(secret.read_bytes())
+    return path
+
+
 def publishing(state, inventory, *, secret, **settings):
-    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-        cache.start_publisher(state, inventory, **settings)
-    try:
-        yield
-    except BaseException:
-        if (state / "publisher.log").exists():
-            print((state / "publisher.log").read_text(), file=sys.stderr)
-        raise
-    finally:
-        cache.stop_publisher(state)
-
-
-def checkpoint(state, phase, *, finish=False):
-    run([
-        sys.executable,
-        "-B",
-        str(ROOT / "infra/ci"),
-        "cache",
-        "checkpoint",
-        "--state",
-        str(state),
-        "--phase",
-        phase,
-        *(["--finish"] if finish else []),
-    ])
+    return cache.publishing(
+        state, signing_key_file=one_time_key(state, secret), configuration=settings | {"inventory": inventory},
+    )
 
 
 @contextmanager
@@ -289,18 +274,17 @@ def authenticated_recovery(
         origin = f"http://127.0.0.1:{proxy_port}/{registry}/synthetic/source"
         run(["nix", "build", "--no-link", entry["drv"] + "^*"])
         content = Path(output_path).read_bytes()
-        with patch.dict(os.environ, credentials):
-            push = [
-                "oranc",
-                "push",
-                "--registry",
-                registry,
-                "--repository",
-                "synthetic/source",
-                "--no-ssl",
-            ]
-            run([*push, "initialize", "--priority", "41"])
-            run([*push, "--no-closure"], input=(output_path + "\n").encode())
+        push = [
+            "oranc",
+            "push",
+            "--registry",
+            registry,
+            "--repository",
+            "synthetic/source",
+            "--no-ssl",
+        ]
+        run([*push, "initialize", "--priority", "41"], env=os.environ | credentials)
+        run([*push, "--no-closure"], input=(output_path + "\n").encode(), env=os.environ | credentials)
         run(["nix-store", "--delete", output_path])
         config = os.environ.get("NIX_CONFIG", "") + f"\nnetrc-file = {netrc}\n"
         config += (
@@ -312,30 +296,30 @@ def authenticated_recovery(
             auth_dedup_state = work / "auth-dedup"
             run(["nix", "copy", "--from", origin, output_path])
             assert Path(output_path).read_bytes() == content
-            with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-                dedup_pub = cache.Publisher(
-                    auth_dedup_state,
-                    {
-                        **publisher_settings,
-                        "inventory": {
-                            "outputs": [output_path],
-                            "derivations": [],
-                            "excluded": [],
-                        },
+            dedup_pub = cache.Publisher(
+                auth_dedup_state,
+                {
+                    **publisher_settings,
+                    "inventory": {
+                        "outputs": [output_path],
+                        "derivations": [],
+                        "excluded": [],
                     },
-                )
-                dedup_pub.phase = "auth-dedup"
-                dedup_pub.discover([output_path])
-                assert not dedup_pub.pending, "authenticated upstream hit should not be re-uploaded"
-                dedup_events = read_records(auth_dedup_state / "timings.jsonl")
-                assert dedup_events[-1]["upstreamHits"] == 1, dedup_events
+                },
+                signing_key=cache.consume_signing_key_file(one_time_key(auth_dedup_state, secret)),
+            )
+            dedup_pub.phase = "auth-dedup"
+            dedup_pub.discover([output_path])
+            assert not dedup_pub.pending, "authenticated upstream hit should not be re-uploaded"
+            dedup_events = read_records(auth_dedup_state / "timings.jsonl")
+            assert dedup_events[-1]["upstreamHits"] == 1, dedup_events
 
             # 2. Interrupted NAR download falls back to local build and publishes to target.
             run(["nix-store", "--delete", output_path])
             state = work / "recovery"
             with (
                 interrupted_download(origin) as (uri, interruptions),
-                publishing(state, inventory, secret=secret, **publisher_settings),
+                publishing(state, inventory, secret=secret, **publisher_settings) as publisher,
                 patch.dict(
                     os.environ,
                     {
@@ -345,7 +329,7 @@ def authenticated_recovery(
                 ),
             ):
                 run_build([entry], state=state, phase="dependencies")
-                checkpoint(state, "recovery", finish=True)
+                publisher.checkpoint("recovery", finish=True)
                 target = [
                     event
                     for event in read_records(state / "timings.jsonl")
@@ -443,9 +427,8 @@ def check_upgrade_cache(work, entry, strict, secret, public, private_output):
             assert cache.configure_client(coordinator, publish=True) == [uri]
             with patch.dict(os.environ, {
                 "ORANC_USERNAME": "fixture", "ORANC_PASSWORD": "fixture",
-                "ORANC_SIGNING_KEY": secret.read_text().strip(),
             }):
-                cache.initialize_targets(coordinator)
+                cache.initialize_targets(coordinator, signing_key_file=one_time_key(coordinator, secret))
                 with publishing(
                     coordinator, {
                         "outputs": [output], "derivations": [], "excluded": [private_output],
@@ -454,7 +437,7 @@ def check_upgrade_cache(work, entry, strict, secret, public, private_output):
                     secret=secret, registry=registry, repository="fixture/cache",
                     public_key=public, trusted_public_keys=[public],
                 ):
-                    checkpoint(coordinator, "publish-dependencies", finish=True)
+                    pass
         assert not (coordinator / "published-paths.json").exists()
         assert not (coordinator / "private-published-paths.json").exists()
         events = read_records(coordinator / "timings.jsonl")
@@ -514,49 +497,221 @@ def check_upgrade_cache(work, entry, strict, secret, public, private_output):
             raise AssertionError("Strict VM execution accepted an upgrade warning")
 
 
-def check_finish_checkpoint(state):
-    directory = state.resolve() / "cache"
-    status = directory / "status.json"
-    write = cache.atomic_json
-    write(directory / "configuration.json", {})
-    started, release = threading.Event(), threading.Event()
-    publisher = Mock(dry_run=False, pending={})
-
-    def pause_after_reply(path, value):
-        write(path, value)
-        if path == status:
-            started.set()
-        elif path.parent == directory / "responses":
-            assert release.wait(10), "checkpoint did not consume the response"
-            # The publishing context can stop the worker immediately after the caller returns.
-            (directory / "stop").touch()
-            raise SystemExit(128 + cache.signal.SIGTERM)
-
-    with (
-        patch.object(cache, "Publisher", return_value=publisher),
-        patch.object(cache.signal, "signal"),
-        patch.object(cache, "atomic_json", pause_after_reply),
-        ThreadPoolExecutor(max_workers=1) as pool,
-    ):
-        worker = pool.submit(cache.serve, state)
-        try:
-            assert started.wait(10)
-            cache.checkpoint(state, "results", finish=True)
-            publisher.upload.assert_called_once_with(drain=True)
-            assert not list((directory / "requests").glob("*.json"))
-            assert json.loads(status.read_text())["result"] == "success"
-        finally:
-            release.set()
-            worker.result(timeout=10)
-        assert json.loads(status.read_text())["result"] == "success"
-
-    # A previous success cannot acknowledge a new request after the worker exited.
+@contextmanager
+def expect_error(error_type, text):
     try:
-        cache.checkpoint(state, "late", finish=True)
-    except RuntimeError as error:
-        assert "exited before completing publication" in str(error)
+        yield
+    except error_type as error:
+        assert text in str(error), error
     else:
-        raise AssertionError("accepted a checkpoint without its response")
+        raise AssertionError(f"Expected {error_type.__name__} containing {text!r}")
+
+
+def check_signing_key(state):
+    state.mkdir()
+    secret = state / "fixture"
+    secret.write_text("fixture-key\n")
+    once = one_time_key(state, secret)
+    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": ""}), expect_error(RuntimeError, "os.environ"):
+        cache.consume_signing_key_file(once)
+    with patch.object(cache, "output", return_value="") as config:
+        cache.verify_build_isolation(euid=1000)
+        config.assert_not_called()
+        with patch.object(cache.os, "geteuid", return_value=0), expect_error(RuntimeError, "nixbld"):
+            cache.consume_signing_key_file(once)
+        config.assert_called_once_with(["nix", "config", "show", "build-users-group"])
+        config.return_value = "nixbld"
+        cache.verify_build_isolation(euid=0)
+    assert once.exists()
+    assert cache.consume_signing_key_file(once) == "fixture-key"
+    assert not once.exists() and "ORANC_SIGNING_KEY" not in os.environ
+    for mode in (0o400, 0o640, 0o644, 0o700):
+        one_time_key(state, secret).chmod(mode)
+        with expect_error(RuntimeError, "0600"):
+            cache.consume_signing_key_file(once)
+        assert not once.exists()
+    once.symlink_to(secret)
+    with expect_error(RuntimeError, "Cannot open"):
+        cache.consume_signing_key_file(once)
+    assert secret.read_text() == "fixture-key\n"
+    once.unlink()
+    os.mkfifo(once, mode=0o600)
+    with expect_error(RuntimeError, "regular file"):
+        cache.consume_signing_key_file(once)
+    once.unlink()
+    for uid, gid in ((1, 0), (0, 1)):
+        one_time_key(state, secret)
+        info = Mock(st_mode=once.stat().st_mode, st_uid=uid, st_gid=gid)
+        with patch.object(cache.os, "fstat", return_value=info), expect_error(RuntimeError, "root:root"):
+            cache.consume_signing_key_file(once, require_root_owner=True)
+
+
+def check_ghcr_visibility():
+    requests, responses = [], deque()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            requests.append((self.path, self.headers))
+            status, payload = responses.popleft()
+            self.send_response(status)
+            if status == 302:
+                self.send_header("Location", "/redirect")
+            self.end_headers()
+            self.wfile.write(json.dumps(payload).encode())
+
+        def log_message(self, *args):
+            pass
+
+    check = cache.assert_ghcr_repository_private
+    repo = "fixture/cache/nested"
+    private = {"visibility": "private"}
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        api = f"http://127.0.0.1:{server.server_port}/api/"
+        try:
+            with patch.dict(os.environ, {"GITHUB_API_URL": api, "ORANC_PASSWORD": "", "GITHUB_TOKEN": ""}):
+                with expect_error(RuntimeError, "token"):
+                    check(repo)
+                for invalid in ("", "owner", "/name", "owner/", "../name", "owner//name", "owner/../name"):
+                    with expect_error(RuntimeError, "GHCR"):
+                        check(invalid, token="fixture")
+                assert requests == []
+                responses.extend([(200, private), (404, {}), (200, private)])
+                with patch.dict(os.environ, {"GITHUB_TOKEN": "fallback"}):
+                    check(repo)
+                    with patch.dict(os.environ, {"ORANC_PASSWORD": "registry"}):
+                        check(repo)
+                assert [path for path, _ in requests] == [
+                    f"/api/{kind}/fixture/packages/container/cache%2Fnested" for kind in ("users", "users", "orgs")
+                ]
+                for (_, headers), token in zip(requests, ("fallback", "registry", "registry"), strict=True):
+                    assert headers["Authorization"] == f"Bearer {token}"
+                    assert headers["Accept"] == "application/vnd.github+json"
+                    assert headers["X-GitHub-Api-Version"] == "2022-11-28"
+                    assert headers["User-Agent"] == "nix-ci"
+                for status, payload in [
+                    (200, {"visibility": "public"}), (200, {"visibility": "internal"}), (200, {}), (200, []),
+                    (201, private), (302, private), (401, {}), (403, {}), (404, {}), (500, {}),
+                ]:
+                    requests.clear()
+                    responses.append((status, payload))
+                    if status == 404:
+                        responses.append((404, {}))
+                    with expect_error(RuntimeError, "GitHub Packages"):
+                        check(repo, token="explicit", api_url=api)
+                    assert requests[0][1]["Authorization"] == "Bearer explicit"
+                    assert len(requests) == (2 if status == 404 else 1) and not responses
+                requests.clear()
+                with expect_error(TimeoutError, "deadline"):
+                    check(repo, token="fixture", deadline=time.monotonic() - 1)
+                assert not requests
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+def check_stage_drains(work, secret, public):
+    """Realize a subset without hook events and exercise both stages' finally blocks."""
+    paths = [f"/nix/store/fixture-{i}" for i in range(68)]
+    manifest = {
+        "groups": [{"name": "dependencies", "entries": []}, {"name": "suite", "vm": "nixos", "entries": []}],
+        "cache": {"mode": "incremental", "registry": "fixture", "repository": "fixture/cache", "publicKey": public},
+    }
+
+    def scenario(stage, build_fails, push_fails):
+        state = work / f"{stage}-{build_fails}-{push_fails}"
+        cache.atomic_json(state / "manifest.json", manifest)
+        once = one_time_key(state, secret)
+        realized, pushes = set(), []
+        live = [f"/nix/store/live-{i}" for i in range(16)] if not (build_fails or push_fails) else []
+        uploaded = threading.Event()
+        clock = Mock()
+        clock.monotonic.return_value = 100
+        errors = io.StringIO()
+
+        def execute(*args, **kwargs):
+            assert not once.exists() and "ORANC_SIGNING_KEY" not in os.environ
+            assert (state / "cache/post-build-hook").stat().st_mode & 0o111
+            assert kwargs["phase"] == stage
+            if live:
+                cache.atomic_json(state / "cache/queue/live.json", {"drv": "/nix/store/live.drv", "outputs": live})
+                assert uploaded.wait(5), "No incremental publication while the build was running"
+            realized.update(paths[:-1])
+            if build_fails:
+                raise RuntimeError("primary build failure")
+
+        def push(command, *, input, env, timeout, **kwargs):
+            assert command[:2] == ["oranc", "push"]
+            assert env["ORANC_SIGNING_KEY"] == secret.read_text().strip()
+            assert "ORANC_SIGNING_KEY" not in os.environ
+            if threading.current_thread().daemon:
+                assert set(input.splitlines()) == set(live) and command[-1] == "4"
+                uploaded.set()
+                return subprocess.CompletedProcess(command, 0)
+            assert not (state / "cache/post-build-hook").exists()
+            pushes.append((input.splitlines(), timeout, command[-1]))
+            clock.monotonic.return_value += 17
+            if push_fails and len(pushes) == 2:
+                raise subprocess.TimeoutExpired(command, timeout)
+            return subprocess.CompletedProcess(command, 0)
+
+        def query(command, **kwargs):
+            if command == ["nix", "config", "show", "build-users-group"]:
+                return "nixbld"
+            assert command == ["nix", "key", "convert-secret-to-public"] and not once.exists()
+            return public
+
+        def run_stage():
+            if stage == "dependencies":
+                build.run_all_groups(state=state, publish=True, signing_key_file=once)
+            else:
+                build.build_group(state=state, group_name=stage, publish=True, signing_key_file=once)
+
+        with (
+            patch.object(cache, "time", clock),
+            patch.object(cache, "output", query),
+            patch.object(cache, "prepare_inventory", return_value={
+                "derivations": ["live.drv"], "outputs": paths + live, "excluded": [],
+            }),
+            patch.object(cache, "valid_paths", side_effect=lambda candidates, **kw: realized.intersection(candidates)),
+            patch.object(cache, "path_info", side_effect=lambda batch, **kw: {
+                p: {"narSize": 1, "references": []} for p in batch
+            }),
+            patch.object(build, "run_build", execute),
+            patch.object(cache.subprocess, "run", push),
+            redirect_stderr(errors),
+        ):
+            if build_fails:
+                with expect_error(RuntimeError, "primary build failure"):
+                    run_stage()
+            elif push_fails:
+                with expect_error(TimeoutError, "oranc push timed out"):
+                    run_stage()
+            else:
+                run_stage()
+        assert [(len(batch), timeout, parallel) for batch, timeout, parallel in pushes] == [
+            (64, 720, "4"), (3, 703, "3"),
+        ]
+        assert set(pushes[0][0] + pushes[1][0]) == realized
+        assert set(json.loads((state / "published-paths.json").read_text())) == (
+            set(pushes[0][0]) if push_fails else realized | set(live)
+        )
+        status = json.loads((state / "cache/status.json").read_text())
+        assert status["result"] == ("failure" if push_fails else "success")
+        event = read_records(state / "timings.jsonl")[-1]
+        assert event == {
+            "kind": "cache-checkpoint", "phase": f"publish-{stage}", "tier": "public",
+            "seconds": 34, "returncode": int(push_fails),
+        }
+        if push_fails:
+            for text in (errors.getvalue(), (state / "publisher.log").read_text()):
+                assert "TimeoutError" in text and secret.read_text().strip() not in text
+
+
+    for stage in ("dependencies", "suite"):
+        for build_fails, push_fails in ((False, False), (True, False), (False, True), (True, True)):
+            scenario(stage, build_fails, push_fails)
 
 
 def check_cache_config(work):
@@ -627,89 +782,167 @@ def check_publisher_startup(state, secret, public, other_public):
     target = {"registry": "ghcr.io", "repository": "fixture/public", "publicKey": public}
     private = target | {"repository": "fixture/private", "publicKey": other_public}
     (state / "manifest.json").write_text(json.dumps({"cache": target | {"private": private}}))
-    empty = {"outputs": [], "derivations": [], "excluded": []}
-    with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-        try:
-            cache.initialize_targets(state, skip_initialize=True)
-        except RuntimeError as error:
-            assert "private cache public key" in str(error)
-        else:
-            raise AssertionError("Accepted a mismatched private signing key")
-        try:
-            cache.start_publisher(
-                state, empty | {"private": empty}, public_key=public, trusted_public_keys=[public],
-                registry=target["registry"], repository=target["repository"],
-            )
-        except RuntimeError as error:
-            assert "ORANC_SIGNING_KEY" in str(error)
-        else:
-            cache.stop_publisher(state)
+    with expect_error(RuntimeError, "private cache public key"):
+        cache.initialize_targets(state, signing_key_file=one_time_key(state, secret), skip_initialize=True)
+    with redirect_stderr(io.StringIO()), expect_error(RuntimeError, "ORANC_SIGNING_KEY"):
+        with cache.publishing(state, signing_key_file=one_time_key(state, secret)):
             raise AssertionError("Started a publisher with a mismatched private key")
     assert json.loads((state / "cache/status.json").read_text())["result"] == "failure"
     assert not (state / "cache/post-build-hook").exists()
 
+    private["publicKey"] = public
+    manifest = {"cache": target | {"private": private}}
+    cache.atomic_json(state / "manifest.json", manifest)
+    restricted = cache.Publisher(
+        state, cache.build_publisher_configuration(manifest), tier="private",
+        signing_key=cache.consume_signing_key_file(one_time_key(state, secret)),
+    )
+    restricted.pending["/nix/store/restricted"] = {"narSize": 1}
+    with (
+        patch.object(cache, "assert_ghcr_repository_private", side_effect=RuntimeError("visibility denied")) as check,
+        patch.object(cache.subprocess, "run") as push,
+    ):
+        with expect_error(RuntimeError, "visibility denied"):
+            restricted.upload(drain=True)
+        assert check.call_args.args == ("fixture/private",)
+        push.assert_not_called()
+        assert not restricted.visibility_verified and not restricted.published
+
+    cache.atomic_json(state / "manifest.json", {
+        "cache": target | {"mode": "incremental"},
+        "groups": [{"name": "suite", "vm": "nixos", "entries": []}],
+    })
+    for args in (["cache", "initialize", "--skip-initialize"], ["run-groups", "--plan-vms", str(state / "plan")],
+                 ["build", "--group", "suite"]):
+        once = one_time_key(state, secret)
+        output = run([
+            "nix-ci", "--state", str(state), *args, "--signing-key-file", str(once),
+            *([] if args[0] == "cache" else ["--publish"]),
+        ])
+        assert not once.exists()
+        if args[0] == "run-groups":
+            assert json.loads(output) == json.loads((state / "plan").read_text()) == {
+                "cachedGroups": [], "uncachedGroups": ["suite"],
+            }
+    assert [e["phase"] for e in read_records(state / "timings.jsonl") if e["kind"] == "cache-checkpoint"] == [
+        "publish-dependencies", "publish-suite",
+    ]
+    for args in (["cache", "start"], ["cache", "initialize"], ["run-groups", "--publish"]):
+        invalid = subprocess.run(["nix-ci", "--state", str(state), *args], capture_output=True)
+        assert invalid.returncode == 2 and invalid.stderr and not invalid.stdout
+
+    with cache.publishing(state, signing_key_file=one_time_key(state, secret)) as publisher:
+        assert publisher.thread.is_alive() and publisher.thread.daemon
+    assert not publisher.thread.is_alive()
+    with expect_error(RuntimeError, "already finished"):
+        publisher.checkpoint("late", finish=True)
+    with (
+        redirect_stderr(io.StringIO()),
+        patch.object(cache, "collect_queue", side_effect=RuntimeError("background failure")),
+        expect_error(RuntimeError, "background failure"),
+    ):
+        with cache.publishing(state, signing_key_file=one_time_key(state, secret)) as publisher:
+            assert publisher.stop_event.wait(5)
+    assert "background failure" in (state / "publisher.log").read_text()
+    assert json.loads((state / "cache/status.json").read_text())["result"] == "failure"
+    assert not (state / "cache/post-build-hook").exists() and not publisher.thread.is_alive()
+
 
 def check_runner(state, bootstrap, secret, public):
-    """Run the host and container shell commands against temporary mounts and the real Nix store."""
+    """Run host and container commands against temporary mounts and the real Nix store."""
     archive = state / "archive"
     archive.mkdir(parents=True)
     (state / "cache").mkdir()
+    (state / "build").mkdir()
     (state / "bin").mkdir()
-    for tool in ("nix", "python3", "jq", "cat", "find", "rm", "chown"):
+    for tool in ("nix", "python3", "jq", "cat", "find", "rm", "chown", "chmod", "stat", "mktemp", "cmp"):
         (state / "bin" / tool).symlink_to(shutil.which(tool))
     (state / "tools").write_text(str(state))
     (state / "oranc-root").write_text(bootstrap["path"])
     (state / "manifest.json").write_text(json.dumps({"cache": {"mode": "incremental"}}))
-    (state / "nix.conf").write_text(f"require-sigs = true\ntrusted-public-keys = {public}\n")
+    (state / "nix.conf").write_text(
+        f"require-sigs = true\nbuild-users-group = nixbld\ntrusted-public-keys = {public}\n"
+    )
     docker = state / "bin/docker"
     docker.write_text(r'''#!/usr/bin/env bash
 set -euo pipefail
+[[ ! -v ORANC_SIGNING_KEY && "$*" != *ORANC_SIGNING_KEY* ]]
 case "$1" in
-  run) if [[ "$*" == *--detach* ]]; then exit 0; fi ;;
-  rm) echo remove >> "$NIX_CI_STATE/events"; exit 0 ;;
-  exec) ;;
+  run) [[ "$*" == *'--network none'* ]] ;;
+  exec) [[ "$*" == *' builder bash '* ]] ;;
   *) exit 2 ;;
 esac
 for arg in "$@"; do
   case "$arg" in
-    PUBLISH_CACHE=*|HOST_UID=*|HOST_GID=*) export "$arg" ;;
+    PUBLISH_CACHE=*|HOST_UID=*|HOST_GID=*|GROUP_NAME=*|SKIP_INITIALIZE=*) export "$arg" ;;
   esac
 done
+chown() {
+  if [[ "$1" == 0:0 ]]; then
+    [[ "$(stat -c %a "$2")" == 600 ]]
+    return
+  fi
+  command chown "$@"
+}
+check_key() {
+  [[ "$(stat -c %a "$1")" == 600 ]]
+  cmp "$EXPECTED_KEY_FILE" "$1"
+}
 nix() {
   if [[ "$1" == build ]]; then
     command nix build --no-link --print-out-paths "$BOOTSTRAP_DRV^*"
   else
+    if [[ "$1 $2" == 'store sign' ]]; then
+      check_key "$5"
+      printf '%s' "$5" > "$NIX_CI_STATE/export-key-path"
+    fi
     command nix "$@"
   fi
 }
 nix-ci() {
+  key="$NIX_CI_STATE/cache/signing-key.once"
+  if [[ "$*" == *--signing-key-file* ]]; then
+    [[ "$*" == *"--signing-key-file $key"* || "$*" == *"--signing-key-file /ci/cache/signing-key.once"* ]]
+    check_key "$key"
+    if [[ -n ${FAIL_START:-} ]]; then exit 42; fi
+    rm "$key"
+    if [[ "$1" != cache ]]; then [[ "$*" == *--publish* ]]; fi
+    echo signed >> "$NIX_CI_STATE/events"
+  else
+    [[ ! -e "$key" && ( "$1" == cache || "$*" != *--publish* ) ]]
+  fi
   case "$1 $2" in
-    "cache start")
-      echo start >> "$NIX_CI_STATE/events"
-      if [[ -n ${FAIL_START:-} ]]; then exit 42; fi
-      echo '{"result":"running"}' > "$NIX_CI_STATE/cache/status.json" ;;
-    "cache checkpoint")
-      echo finish >> "$NIX_CI_STATE/events"
-      echo '{"result":"success"}' > "$NIX_CI_STATE/cache/status.json" ;;
-    run-groups*) echo build >> "$NIX_CI_STATE/events" ;;
-    plan-vms*)
-      echo plan >> "$NIX_CI_STATE/events"
-      echo '{"uncachedGroups":[]}' > "$NIX_CI_STATE/vm-plan.json" ;;
+    "cache initialize") echo initialize >> "$NIX_CI_STATE/events" ;;
     "cache configure-client") ;;
+    run-groups*)
+      [[ "$*" == *"--mode non-vm --plan-vms /ci/vm-plan.json"* ]]
+      echo stage1 >> "$NIX_CI_STATE/events"
+      echo '{"uncachedGroups":[]}' > "$NIX_CI_STATE/vm-plan.json" ;;
+    instantiate*) echo instantiate >> "$NIX_CI_STATE/events" ;;
+    build*) [[ "$*" == *"--group suite"* ]]; echo stage2 >> "$NIX_CI_STATE/events" ;;
     *) exit 2 ;;
   esac
 }
-export -f nix nix-ci
-script="$(cat)"
-if [[ $script == *'server --listen'* ]]; then exit 0; fi
-sed -e "s|/ci/|$NIX_CI_STATE/|g" -e "s|/oranc-cache|$NIX_CI_ORANC_CACHE|g" \
-    -e "s|/infra/ci|$NIX_CI_INFRA_DIR/ci|g" <<<"$script" | bash -euo pipefail
+export -f nix nix-ci chown check_key
+while [[ "$1" != bash ]]; do shift; done
+shift 3
+if [[ "${1:-}" == -c ]]; then
+  script="$2"
+  shift 2
+else
+  script="$(cat)"
+  if [[ "$script" == *'server --listen'* ]]; then exit 0; fi
+  if [[ "${1:-}" == -s ]]; then shift 2; fi
+fi
+script="$(sed -e "s|/ci/|$NIX_CI_STATE/|g" -e "s|/oranc-cache|$NIX_CI_ORANC_CACHE|g" \
+    -e "s|/infra/ci|$NIX_CI_INFRA_DIR/ci|g" -e "s|find /build |find $NIX_CI_STATE/build |g" <<<"$script")"
+bash -euo pipefail -c "$script" -- "$@"
 ''')
     docker.chmod(0o755)
     env = os.environ | {
         "PATH": f"{state}/bin:{os.environ['PATH']}", "GITHUB_OUTPUT": str(state / "output"),
         "NIX_IMAGE": "fixture", "NIX_CI_STATE": str(state), "NIX_CI_INFRA_DIR": str(ROOT / "infra"),
-        "NIX_CI_CONTAINER": "builder", "NIX_CI_PUBLISHER": "publisher", "NIX_CI_STORE_VOLUME": "store",
+        "NIX_CI_CONTAINER": "builder", "EXPECTED_KEY_FILE": str(secret), "NIX_CI_STORE_VOLUME": "store",
         "NIX_CI_PROJECT_DIR": str(ROOT), "NIX_CI_ORANC_CACHE": str(archive), "ORANC_CACHE_MAX_BYTES": "1048576",
         "NIX_CI_FLAKE_REF": "fixture", "NIX_CI_SYSTEM": "x86_64-linux", "BOOTSTRAP_DRV": bootstrap["drv"],
         "NIX_USER_CONF_FILES": str(state / "nix.conf"), "NIX_CONFIG": "substituters =",
@@ -726,6 +959,7 @@ sed -e "s|/ci/|$NIX_CI_STATE/|g" -e "s|/oranc-cache|$NIX_CI_ORANC_CACHE|g" \
     run(runtime, env=env)
     assert not list(archive.iterdir()) and Path(bootstrap["path"]).exists()
     run([*runner, "export-oranc"], env=signed)
+    assert not Path((state / "export-key-path").read_text()).exists()
     assert "ready=true" in (state / "output").read_text()
     verify(archive.as_uri(), [bootstrap["path"]], public)
     run(["nix-store", "--delete", bootstrap["path"]])
@@ -738,14 +972,17 @@ sed -e "s|/ci/|$NIX_CI_STATE/|g" -e "s|/oranc-cache|$NIX_CI_ORANC_CACHE|g" \
     stage = [*runner, "run-stage1"]
     events = state / "events"
     assert subprocess.run(stage, env=signed | {"FAIL_START": "1"}).returncode == 42
-    assert events.read_text().splitlines() == ["start"]
-    events.unlink()
+    once = state / "cache/signing-key.once"
+    assert not once.exists() and not events.exists()
+    run([*runner, "start-runtime", "--skip-initialize"], env=signed)
     run(stage, env=signed)
-    assert events.read_text().splitlines() == ["start", "build", "plan", "finish", "remove"]
+    run([*runner, "run-vm-group"], env=signed | {"GROUP_NAME": "suite"})
+    assert events.read_text().splitlines() == [
+        "signed", "initialize", "signed", "stage1", "instantiate", "signed", "stage2",
+    ]
     events.unlink()
-    run(stage, env=signed)
-    assert events.read_text().splitlines() == ["build", "plan"]
-    assert json.loads((state / "cache/status.json").read_text())["result"] == "success"
+    run(stage, env=signed | {"GITHUB_REF": "refs/heads/topic", "NIX_CI_DEFAULT_BRANCH": "main"})
+    assert events.read_text().splitlines() == ["stage1"] and not once.exists()
 
 
 def check_build_diagnostics(state):
@@ -881,7 +1118,8 @@ def _run_suite(args):
     with tempfile.TemporaryDirectory(prefix="report-verify-contract-") as report_tmp:
         rroot = Path(report_tmp)
         check_cache_config(rroot)
-        check_finish_checkpoint(rroot / "finish")
+        check_signing_key(rroot / "signing-key")
+        check_ghcr_visibility()
         check_build_diagnostics(rroot / "diagnostics")
         empty_state = rroot / "missing-manifest"
         empty_state.mkdir()
@@ -1185,6 +1423,7 @@ def _run_suite(args):
                 .strip()
             )
             check_publisher_startup(work / "startup", secret, public, upstream_public)
+            check_stage_drains(work / "drains", secret, public)
             check_upgrade_cache(
                 work, entry("upgradeVm", vm=True), entry("strictVm", vm=True),
                 upstream_secret, upstream_public, fixture["publicLocal"]["path"],
@@ -1358,20 +1597,20 @@ def _run_suite(args):
 
                 # Upload sharedOci ONLY to secondary shared OCI cache, then delete its local
                 # store path so nix build substitutes it with a verified upstream signature.
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": shared_secret.read_text().strip()}):
-                    run(
-                        [
-                            "oranc",
-                            "push",
-                            "--registry",
-                            f"127.0.0.1:{registry_port}",
-                            "--repository",
-                            "synthetic/shared-core",
-                            "--no-ssl",
-                            "--no-closure",
-                        ],
-                        input=(fixture["sharedOci"]["path"] + "\n").encode(),
-                    )
+                run(
+                    [
+                        "oranc",
+                        "push",
+                        "--registry",
+                        f"127.0.0.1:{registry_port}",
+                        "--repository",
+                        "synthetic/shared-core",
+                        "--no-ssl",
+                        "--no-closure",
+                    ],
+                    input=(fixture["sharedOci"]["path"] + "\n").encode(),
+                    env=os.environ | {"ORANC_SIGNING_KEY": shared_secret.read_text().strip()},
+                )
                 run(["nix-store", "--delete", fixture["sharedOci"]["path"]])
 
                 with urlopen(target_uri + "/nix-cache-info", timeout=10) as response:
@@ -1408,7 +1647,7 @@ def _run_suite(args):
                 # 1. Incremental publication during live build + error reporting + checkpoints.
                 with (
                     patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}),
-                    publishing(state, inventory, secret=secret, **publisher_settings),
+                    publishing(state, inventory, secret=secret, **publisher_settings) as publisher,
                 ):
                     run_build([entry("large")], state=state, phase="preparation")
                     annotations = io.StringIO()
@@ -1493,7 +1732,7 @@ def _run_suite(args):
                     head = render(state).split("### Cache publication")[0]
                     assert "synthetic builder stderr" in head and failed_batch["log"] in head
                     assert valid_paths([fixture["root"]["path"]]) == set()
-                    checkpoint(state, "dependencies")
+                    publisher.checkpoint("dependencies")
                     first = set(json.loads(receipt.read_text()))
                     # child, large, largePeer, driver, and forgedSigned (forged cache.nixos.org-1 +
                     # rotated-out key) are published, while publicLocal and sharedOci were substituted
@@ -1564,7 +1803,7 @@ def _run_suite(args):
                     run_build([test], state=state, phase="vm-fixture")
                     report.verify_results(state, "candidate")
 
-                    checkpoint(state, "results", finish=True)
+                    publisher.checkpoint("results", finish=True)
                     published_incremental = set(json.loads(receipt.read_text()))
                     assert published_incremental - first == {
                         fixture[name]["path"] for name in ("root", "runtimeInput", "referencedLocal")
@@ -1598,19 +1837,19 @@ def _run_suite(args):
                 # 2. Wrapper reference truncation test.
                 wrapper_state = work / "wrapper-exclusion"
                 wrapper_state.mkdir()
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}):
-                    wrapper_publisher = cache.Publisher(
-                        wrapper_state,
-                        {
-                            "inventory": {
-                                "outputs": [fixture["excludedWrapper"]["path"]],
-                                "derivations": [],
-                                "excluded": [fixture["excludedWrapper"]["path"]],
-                            },
-                            **publisher_settings,
+                wrapper_publisher = cache.Publisher(
+                    wrapper_state,
+                    {
+                        "inventory": {
+                            "outputs": [fixture["excludedWrapper"]["path"]],
+                            "derivations": [],
+                            "excluded": [fixture["excludedWrapper"]["path"]],
                         },
-                    )
-                    wrapper_publisher.discover([fixture["excludedWrapper"]["path"]])
+                        **publisher_settings,
+                    },
+                    signing_key=cache.consume_signing_key_file(one_time_key(wrapper_state, secret)),
+                )
+                wrapper_publisher.discover([fixture["excludedWrapper"]["path"]])
                 assert fixture["innerPayload"]["path"] not in wrapper_publisher.seen
                 assert not wrapper_publisher.pending
 
@@ -1670,8 +1909,8 @@ def _run_suite(args):
                 eop_cfg["inventory"]["outputs"] = [
                     path for path in eop_cfg["inventory"]["outputs"] if f"-{work.name}-" in path
                 ]
-                with publishing(eop_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
-                    checkpoint(eop_state, "post-substitute", finish=True)
+                with publishing(eop_state, eop_cfg["inventory"], secret=secret, **publisher_settings) as publisher:
+                    publisher.checkpoint("post-substitute", finish=True)
                 eop_published = json.loads((eop_state / "published-paths.json").read_text())
                 eop_pubs = [
                     e for e in read_records(eop_state / "timings.jsonl") if e["kind"] == "publication"
@@ -1847,8 +2086,8 @@ def _run_suite(args):
 
                 zero_dup_state = work / "post-restore-zero-upload"
                 zero_dup_state.mkdir()
-                with publishing(zero_dup_state, eop_cfg["inventory"], secret=secret, **publisher_settings):
-                    checkpoint(zero_dup_state, "post-restore", finish=True)
+                with publishing(zero_dup_state, eop_cfg["inventory"], secret=secret, **publisher_settings) as publisher:
+                    publisher.checkpoint("post-restore", finish=True)
                 duplicate_receipt = zero_dup_state / "published-paths.json"
                 if duplicate_receipt.exists():
                     assert set(json.loads(duplicate_receipt.read_text())) <= eop_target_paths | {fresh}
@@ -1864,10 +2103,7 @@ def _run_suite(args):
                     fixture["tinyRegular"]["drv"] + "^out",
                 ])
                 priority_state = work / "background-priority"
-                with (
-                    patch.dict(os.environ, {"ORANC_SIGNING_KEY": secret.read_text().strip()}),
-                    patch.object(cache, "BACKGROUND_BATCH", 1),
-                ):
+                with patch.object(cache, "BACKGROUND_BATCH", 1):
                     priority_pub = cache.Publisher(
                         priority_state,
                         {
@@ -1881,6 +2117,7 @@ def _run_suite(args):
                             },
                             **publisher_settings,
                         },
+                        signing_key=cache.consume_signing_key_file(one_time_key(priority_state, secret)),
                     )
                     priority_pub.reconcile()
                     priority_pub.upload(drain=False)
@@ -2139,20 +2376,20 @@ def _run_suite(args):
                 # then delete untrusted-vm and untrusted-vm-driver from /nix/store so `--dry-run` sees
                 # the narinfo while `plan_vms` rejects the untrusted signature and recovers the driver!
                 run(["nix", "build", "--no-link", untrusted_vm_entry["drv"] + "^*"])
-                with patch.dict(os.environ, {"ORANC_SIGNING_KEY": rotated_old_secret.read_text().strip()}):
-                    run(
-                        [
-                            "oranc",
-                            "push",
-                            "--registry",
-                            f"127.0.0.1:{registry_port}",
-                            "--repository",
-                            "synthetic/cache-test",
-                            "--no-ssl",
-                            "--no-closure",
-                        ],
-                        input=(untrusted_vm_path + "\n").encode(),
-                    )
+                run(
+                    [
+                        "oranc",
+                        "push",
+                        "--registry",
+                        f"127.0.0.1:{registry_port}",
+                        "--repository",
+                        "synthetic/cache-test",
+                        "--no-ssl",
+                        "--no-closure",
+                    ],
+                    input=(untrusted_vm_path + "\n").encode(),
+                    env=os.environ | {"ORANC_SIGNING_KEY": rotated_old_secret.read_text().strip()},
+                )
                 run(["nix-store", "--delete", untrusted_vm_path, untrusted_driver_path])
 
                 # 4c. Multi-runner Stage 1 (`run-groups --mode non-vm` + live publisher) + `plan-vms` +
@@ -2182,23 +2419,26 @@ def _run_suite(args):
                     ],
                     "excluded": stage1_cfg["inventory"]["excluded"],
                 }
-                stage1_pub_settings = {k: v for k, v in stage1_cfg.items() if k != "inventory"}
+                plan_out = work / "plan-github-output"
+                plan_json = work / "vm-plan.json"
+                plan = build.plan_vms
+
+                def plan_with_fallback(**kwargs):
+                    assert (stage1_state / "cache/post-build-hook").exists()
+                    assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
+                    return plan(**kwargs)
 
                 with patch.dict(os.environ, {"NIX_CONFIG": client_nix_config}):
-                    with publishing(
-                        stage1_state,
-                        stage1_inv,
-                        secret=secret,
-                        **stage1_pub_settings,
+                    with (
+                        patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}),
+                        patch.object(cache, "build_publisher_configuration", return_value=stage1_cfg | {"inventory": stage1_inv}),
+                        patch.object(build, "plan_vms", plan_with_fallback),
                     ):
-                        build.run_all_groups(state=stage1_state, mode="non-vm")
-
-                        assert valid_paths([fixture["driver"]["path"], untrusted_driver_path]) == set()
-                        plan_out = work / "plan-github-output"
-                        plan_json = work / "vm-plan.json"
-                        with patch.dict(os.environ, {"GITHUB_OUTPUT": str(plan_out)}):
-                            vm_plan = build.plan_vms(state=stage1_state, output_json=plan_json)
-                        checkpoint(stage1_state, "publish-dependencies", finish=True)
+                        vm_plan = build.run_all_groups(
+                            state=stage1_state, mode="non-vm", publish=True, plan_vms_path=plan_json,
+                            signing_key_file=one_time_key(stage1_state, secret),
+                        )
+                    assert not (stage1_state / "cache/post-build-hook").exists()
                     assert valid_paths([uncached_driver_path, export_oci_path, export_cli_path]) == {
                         uncached_driver_path,
                         export_oci_path,
@@ -2361,13 +2601,22 @@ def _run_suite(args):
                         ],
                         "excluded": stage2_cfg["inventory"]["excluded"],
                     }
-                    stage2_pub_settings = {k: v for k, v in stage2_cfg.items() if k != "inventory"}
                     with (
                         patch.dict(os.environ, {"NIX_CONFIG": client_nix_config + f"extra-substituters = {private_uri}\n"}),
-                        publishing(stage2_state, stage2_inv, secret=secret, **stage2_pub_settings),
+                        patch.object(
+                            cache, "build_publisher_configuration", return_value=stage2_cfg | {"inventory": stage2_inv},
+                        ) as configure,
                     ):
-                        build.build_group(state=stage2_state, group_name="vm-uncached")
-                        checkpoint(stage2_state, "publish-vm-uncached", finish=True)
+                        build.build_group(
+                            state=stage2_state, group_name="vm-uncached", publish=True,
+                            signing_key_file=one_time_key(stage2_state, secret),
+                        )
+                        assert configure.call_args.kwargs["group_name"] == "vm-uncached"
+                    assert not (stage2_state / "cache/post-build-hook").exists()
+                    assert any(
+                        event["kind"] == "cache-checkpoint" and event["phase"] == "publish-vm-uncached"
+                        and event["returncode"] == 0 for event in read_records(stage2_state / "timings.jsonl")
+                    )
 
                     assert cache.closure_signed(delta_bundle_path)
                     assert not (stage2_state / "private-published-paths.json").exists()
@@ -2740,13 +2989,13 @@ def _run_suite(args):
 
                 # 8. Target registry outage during upload propagates failure cleanly.
                 failure_state = work / "publication-failure"
-                with publishing(failure_state, inventory, secret=secret, **publisher_settings):
-                    checkpoint(failure_state, "ready")
+                with publishing(failure_state, inventory, secret=secret, **publisher_settings) as publisher:
+                    publisher.checkpoint("ready")
                     registry_process.terminate()
                     registry_process.wait(timeout=10)
                     run_build([entry("late")], state=failure_state, phase="new-output")
                     try:
-                        checkpoint(failure_state, "unavailable-registry", finish=True)
+                        publisher.checkpoint("unavailable-registry", finish=True)
                     except subprocess.CalledProcessError:
                         status = json.loads((failure_state / "cache/status.json").read_text())
                         assert status["result"] == "failure", status
@@ -2790,6 +3039,8 @@ def _run_suite(args):
                 "local path-info Ed25519 signature provenance (file:// + shared OCI + target OCI)",
                 "forged key-name and rotated-out signing key rejected and re-uploaded",
                 "same-name Ed25519 key rotation and signed bootstrap archive recovery",
+                "one-time signing key, nixbld isolation and authenticated private GHCR visibility",
+                "live Stage 1 and Stage 2 uploads, deadline-limited drains and primary build failures",
                 "private closure publication, per-tier dry runs and scoped restoration",
                 "fragment name validation, publisher startup, VM planning and retry timings",
                 "shared signed VM results and strict warning gates during planning and execution",

@@ -65,51 +65,15 @@ jobs:
       - name: Resolve CI infrastructure runner
         id: infra
         run: |
-          if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
-            infra_dir="$GITHUB_WORKSPACE/infra"
-          else
+          bootstrap="$GITHUB_WORKSPACE/infra/ci/bootstrap.sh"
+          if [[ ! -f "$bootstrap" ]]; then
             clone_dir="$RUNNER_TEMP/nix-ci-infra"
-            rm -rf -- "$clone_dir"
-            git clone --filter=blob:none --no-checkout --depth=1 \
+            git clone --filter=blob:none --sparse --depth=1 \
               "${GITHUB_SERVER_URL:-https://github.com}/hellodword/nixos-config.git" "$clone_dir"
-            git -C "$clone_dir" sparse-checkout init --cone
             git -C "$clone_dir" sparse-checkout set infra
-            locked_rev=""
-            if [[ -f "$GITHUB_WORKSPACE/flake.lock" ]]; then
-              locked_rev="$(jq -r '
-                . as $lock
-                | ($lock.nodes[$lock.root // "root"].inputs // {})
-                | to_entries[]
-                | select(.value | type == "string")
-                | $lock.nodes[.value]
-                | select(
-                    ((.locked.dir // .original.dir // "") == "infra")
-                    and (
-                      (((.locked.owner // .original.owner // "") == "hellodword") and ((.locked.repo // .original.repo // "") == "nixos-config"))
-                      or (((.locked.url // .original.url // "") | test("hellodword/nixos-config(\\.git)?$")))
-                    )
-                  )
-                | .locked.rev // empty
-              ' "$GITHUB_WORKSPACE/flake.lock" | head -n1)"
-            fi
-            checked_out=false
-            if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
-              if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
-                && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
-                && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
-                git -C "$clone_dir" checkout --detach "$locked_rev"
-                checked_out=true
-              else
-                echo "::notice::Locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
-              fi
-            fi
-            if [[ "$checked_out" != true ]]; then
-              git -C "$clone_dir" checkout
-            fi
-            infra_dir="$clone_dir/infra"
+            bootstrap="$clone_dir/infra/ci/bootstrap.sh"
           fi
-          printf 'NIX_CI_INFRA_DIR=%s\n' "$infra_dir" >> "$GITHUB_ENV"
-          printf 'runner=%s/ci/runner.sh\n' "$infra_dir" >> "$GITHUB_OUTPUT"
+          bash "$bootstrap"
 
       - name: Resolve artifact names
         id: names

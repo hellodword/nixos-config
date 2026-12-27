@@ -150,7 +150,10 @@ def build_parser():
         default="non-vm",
         help="Execute Stage 1 non-VM groups",
     )
-    groups_parser.add_argument("--publish", action="store_true", help="Run incremental cache checkpoints")
+    groups_parser.add_argument("--plan-vms", type=Path, metavar="PATH", help="Plan VM groups and write JSON before draining")
+    for command in (groups_parser, bld_parser):
+        command.add_argument("--publish", action="store_true", help="Publish signed cache paths during the build")
+        command.add_argument("--signing-key-file", type=Path, help="One-time signing key for --publish")
     groups_parser.add_argument("--github-actions", action="store_true", help="Emit ::error:: annotations")
 
     # 4c. plan-vms
@@ -175,27 +178,15 @@ def build_parser():
         help="Configure substituters and publish signed OCI cache paths",
     )
     add_state_argument(cache_parser, state_required=False)
-    cache_parser.add_argument(
-        "operation",
-        choices=[
-            "probe-target",
-            "configure-client",
-            "start",
-            "serve",
-            "checkpoint",
-            "stop",
-        ],
-        help="Cache client or publication lifecycle operation",
-    )
-    cache_parser.add_argument("--phase", default="publication", help="Checkpoint or publication phase label")
-    cache_parser.add_argument("--finish", action="store_true", help="Exit incremental publisher after checkpoint")
-    cache_parser.add_argument("--no-ssl", action="store_true", help="Use plaintext HTTP when pushing to a local test registry")
-    cache_parser.add_argument("--publish", action="store_true", help="Require target substituter availability")
-    cache_parser.add_argument(
-        "--group",
-        default=None,
-        help="Scope publisher inventory to a single manifest execution group",
-    )
+    cache_sub = cache_parser.add_subparsers(dest="operation", required=True)
+    probe_parser = cache_sub.add_parser("probe-target", help="Probe direct registry connectivity")
+    init_parser = cache_sub.add_parser("initialize", help="Verify signing identity and initialize cache targets")
+    client_parser = cache_sub.add_parser("configure-client", help="Write Nix client configuration")
+    for command in (probe_parser, init_parser, client_parser):
+        add_state_argument(command)
+    init_parser.add_argument("--signing-key-file", type=Path, required=True, help="One-time signing key")
+    init_parser.add_argument("--skip-initialize", action="store_true", help="Only verify the signing identity")
+    client_parser.add_argument("--publish", action="store_true", help="Require target substituter availability")
 
     # 6. report
     report_parser = subparsers.add_parser(
@@ -318,11 +309,16 @@ def main(argv=None):
         )
         return 0
 
+    if args.subcommand in ("build", "run-groups") and args.publish and not args.signing_key_file:
+        parser.error("--publish requires --signing-key-file")
+
     if args.subcommand == "build":
         state = require_state(parser, args)
         build_group(
             state=state,
             group_name=args.group,
+            publish=args.publish,
+            signing_key_file=args.signing_key_file,
             jobs=args.jobs,
             github_actions=args.github_actions,
         )
@@ -335,6 +331,8 @@ def main(argv=None):
             publish=args.publish,
             github_actions=args.github_actions,
             mode=args.mode,
+            signing_key_file=args.signing_key_file,
+            plan_vms_path=args.plan_vms,
         )
         return 0
 
@@ -364,11 +362,9 @@ def main(argv=None):
         run_cache_command(
             operation=args.operation,
             state=state,
-            phase=args.phase,
-            finish=args.finish,
-            no_ssl=args.no_ssl,
-            publish=args.publish,
-            group_name=args.group,
+            signing_key_file=getattr(args, "signing_key_file", None),
+            skip_initialize=getattr(args, "skip_initialize", False),
+            publish=getattr(args, "publish", False),
         )
         return 0
 

@@ -29,6 +29,10 @@ sudo bootctl list
 
 根仓库的 `nixpkgs` 跟随 `./infra` 子 flake 的 `nixpkgs`。运行 `nix run ./infra#ci -- explain` 查看当前输入归类、自动更新通道和对应命令。定时更新和手动重跑都通过 GitHub Actions 的 **Update flake inputs** 入口。 [CI 工作流](ci.md#触发入口与更新通道)
 
+重跑更新前先查看 `finalize` 摘要。如果目标分支已包含候选 SHA，合并步骤会确认已有合并、清理残留候选分支并返回原 SHA。如果报告 `merged=false` 和 `remote_head`，则从最新默认分支重新运行对应通道。
+
+缓存发布失败时，先检查该阶段诊断中的 `cache/status.json`、`publisher.log` 和 `timings.jsonl`。若构建失败，检查原始构建日志，并通过 `cache-checkpoint` 核对 12 分钟收尾结果。签名初始化失败时核对 `nixbld` 成员、实际 `build-users-group` 和[一次性密钥文件要求](cache.md#ci-签名密钥管理)。私有包检查失败时，在 GitHub Packages 确认包为 **Private** 且源仓库具备读写权限，再重跑工作流。
+
 手动更新根输入时运行 `nix flake update <名称>`。手动更新子 flake 输入时运行 `nix flake update <名称> --flake ./infra`，接着运行 `nix flake update infra`，将根锁指向新的子 flake。
 
 锁文件仅通过 `nix flake lock` / `nix flake update` 更新（更新子目录 flake 时使用 `./infra` 或 `"git+file://$PWD?dir=infra"`）。本地推进依赖后，按 [验证指南](validation.md#配置求值) 执行对应范围的清单求值与行为检查：

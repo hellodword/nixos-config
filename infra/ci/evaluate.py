@@ -262,8 +262,8 @@ def format_explain(metadata, *, project_dir=None):
     lines.append(
         "  - Error (non-zero exit): "
         "modified/untracked files outside allowedLockfiles; flake check, manifest eval, lint, "
-        "build group, VM suite, or cache drain failure; or remote target branch advanced past "
-        "candidate base during verification."
+        "build group, VM suite, or cache drain failure; or remote target branch advanced "
+        "without including the verified candidate."
     )
     lines.append(
         "  - Commit & Merge (changed=true, merged=true): "

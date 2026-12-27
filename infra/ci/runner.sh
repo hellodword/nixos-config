@@ -3,9 +3,15 @@
 # Host and container lifecycle subcommands for 3-stage distributed verify and update workflows.
 set -euo pipefail
 
+# GitHub passes the secret to this step only. Keep it out of child environments.
+export -n ORANC_SIGNING_KEY
+
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INFRA_DIR="$(cd -- "$SCRIPT_DIR/.." && pwd)"
 NIX_DEFAULT_IMAGE="docker.io/nixos/nix@sha256:53b5ec518b696373829ea305c3c07a8c870113e44648c88ec484ef078550fd4f"
+
+# shellcheck source=infra/ci/bootstrap.sh
+source "$SCRIPT_DIR/bootstrap.sh"
 
 resolve_workspace_env() {
   local workspace_dir="${1:-${NIX_CI_PROJECT_DIR:-.}}"
@@ -22,33 +28,10 @@ resolve_workspace_env() {
   export NIX_CI_SYSTEM NIX_CI_FLAKE_REF
 }
 
-locked_infra_field() {
-  local lock_file="$1"
-  local field="$2"
-  if [[ ! -f "$lock_file" ]]; then
-    return 0
-  fi
-  jq -r --arg field "$field" '
-    . as $lock
-    | ($lock.nodes[$lock.root // "root"].inputs // {})
-    | to_entries[]
-    | select(.value | type == "string")
-    | . as $entry
-    | ($lock.nodes[$entry.value] // {}) as $node
-    | select(
-        (($node.locked.dir // $node.original.dir // "") == "infra")
-        and (
-          ((($node.locked.owner // $node.original.owner // "") == "hellodword") and (($node.locked.repo // $node.original.repo // "") == "nixos-config"))
-          or ((($node.locked.url // $node.original.url // "") | test("(^|/)nixos-config(\\.git)?$")))
-        )
-      )
-    | if $field == "key" then $entry.key else ($node.locked.rev // empty) end
-  ' "$lock_file" | head -n1
-}
-
 effective_signing_key() {
   local raw_key default_branch
-  raw_key="$(printf '%s' "${ORANC_SIGNING_KEY:-}" | tr -d '[:space:]')"
+  raw_key="${ORANC_SIGNING_KEY:-}"
+  raw_key="${raw_key//[[:space:]]/}"
   if [[ -z "$raw_key" ]]; then
     return 0
   fi
@@ -127,7 +110,7 @@ cmd_init() {
   done
 
   local project_dir run_tag state build_tmp oranc_cache
-  local container_name publisher_name store_volume
+  local container_name store_volume
   local infra_sha git_remote default_branch nix_config delimiter changed commit_sha
   local public_substituters public_keys
 
@@ -138,7 +121,6 @@ cmd_init() {
   build_tmp="${RUNNER_TEMP}/nix-build-${run_tag}"
   oranc_cache="${RUNNER_TEMP}/nix-ci-oranc-cache"
   container_name="nix-ci-${run_tag}"
-  publisher_name="nix-ci-publisher-${run_tag}"
   store_volume="nix-ci-store-${run_tag}"
   if [[ -n "$transfer_dir" && -f "$transfer_dir/infra-rev" ]]; then
     infra_sha="$(cat "$transfer_dir/infra-rev")"
@@ -151,10 +133,11 @@ cmd_init() {
   public_keys="$(jq -er '."trusted-public-keys" | join(" ")' "$INFRA_DIR/nix/public-caches.json")"
 
   rm -rf -- "$state" "$build_tmp"
-  mkdir -p "$state" "$build_tmp" "$oranc_cache"
+  mkdir -p "$state/cache" "$build_tmp" "$oranc_cache"
   cat > "$state/nix-base.conf" <<CONFIG
 experimental-features = nix-command flakes
 sandbox = false
+build-users-group = nixbld
 accept-flake-config = false
 system-features = nixos-test benchmark big-parallel
 max-jobs = 1
@@ -187,7 +170,6 @@ GITCONFIG
     printf 'NIX_CI_BUILD_TMP=%s\n' "$build_tmp"
     printf 'NIX_CI_ORANC_CACHE=%s\n' "$oranc_cache"
     printf 'NIX_CI_CONTAINER=%s\n' "$container_name"
-    printf 'NIX_CI_PUBLISHER=%s\n' "$publisher_name"
     printf 'NIX_CI_STORE_VOLUME=%s\n' "$store_volume"
     printf 'NIX_CI_INFRA_DIR=%s\n' "$INFRA_DIR"
     printf 'NIX_CI_PROJECT_DIR=%s\n' "$project_dir"
@@ -321,31 +303,12 @@ BASH
 }
 
 cmd_sync_infra() {
-  if [[ -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
-    return 0
+  if [[ ! -f "$GITHUB_WORKSPACE/infra/ci/runner.sh" ]]; then
+    checkout_locked_infra
+    local infra_sha
+    infra_sha="$(git -C "$INFRA_DIR" rev-parse HEAD)"
+    printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha" >> "$GITHUB_ENV"
   fi
-  local clone_dir="$RUNNER_TEMP/nix-ci-infra"
-  local locked_rev="" checked_out=false default_ref infra_sha
-  locked_rev="$(locked_infra_field "$GITHUB_WORKSPACE/flake.lock" rev)"
-  if [[ "$locked_rev" =~ ^[0-9a-f]{40}$ ]]; then
-    if git -C "$clone_dir" fetch --filter=blob:none --depth=1 origin "$locked_rev" 2>/dev/null \
-      && git -C "$clone_dir" cat-file -e "${locked_rev}:infra/ci/runner.sh" 2>/dev/null \
-      && git -C "$clone_dir" grep -q '^# nix-ci-runner-v2$' "$locked_rev" -- infra/ci/runner.sh 2>/dev/null; then
-      git -C "$clone_dir" checkout --detach "$locked_rev"
-      checked_out=true
-    else
-      echo "::notice::Candidate locked infra revision $locked_rev unavailable on origin; using default branch runner.sh."
-    fi
-  fi
-  if [[ "$checked_out" != true ]]; then
-    default_ref="$(git -C "$clone_dir" for-each-ref --format='%(refname:short)' refs/heads/ | head -n1)"
-    if [[ -n "$default_ref" ]]; then
-      git -C "$clone_dir" checkout "$default_ref"
-    fi
-  fi
-  infra_sha="$(git -C "$clone_dir/infra" rev-parse HEAD 2>/dev/null || true)"
-  printf 'NIX_CI_INFRA_SHA=%s\n' "$infra_sha" >> "$GITHUB_ENV"
-  exit 0
 }
 
 cmd_prepare_host() {
@@ -421,6 +384,11 @@ cmd_prepare_host() {
     --env TMPDIR=/build \
     -- sleep infinity
 
+  if ! docker exec "$NIX_CI_CONTAINER" grep -Eq '^nixbld:[^:]*:[0-9]+:[^,:[:space:]]+' /etc/group; then
+    echo 'Nix build container requires a populated nixbld group' >&2
+    exit 1
+  fi
+
   container_pid="$(docker inspect --format '{{.State.Pid}}' "$NIX_CI_CONTAINER")"
   env -u RUNNER_TRACKING_ID setsid python3 -IB "$NIX_CI_INFRA_DIR/ci" report monitor \
     --state "$NIX_CI_STATE" \
@@ -462,23 +430,30 @@ cmd_export_oranc() {
   host_uid="$(id -u)"
   host_gid="$(id -g)"
   signing_key="$(effective_signing_key)"
-  ORANC_SIGNING_KEY="$signing_key" \
+  printf '%s' "$signing_key" |
     bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i --network none \
       --volume "$NIX_CI_STORE_VOLUME:/nix" \
       --volume "$NIX_CI_STATE:/ci:ro" \
       --volume "$NIX_CI_INFRA_DIR:/infra:ro" \
       --volume "$NIX_CI_ORANC_CACHE:/oranc-cache" \
-      --env ORANC_SIGNING_KEY \
       --env HOST_UID="$host_uid" \
       --env HOST_GID="$host_gid" \
-      -- bash -euo pipefail <<'BASH'
+      -- bash -euo pipefail -c "$(cat <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 oranc_root="$(cat /ci/oranc-root)"
 find /oranc-cache -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-if [[ -n "$ORANC_SIGNING_KEY" ]]; then
-  printf '%s' "$ORANC_SIGNING_KEY" | nix store sign --recursive --key-file /dev/stdin "$oranc_root"
-  unset ORANC_SIGNING_KEY
-fi
+(
+  umask 077
+  key="$(mktemp)"
+  trap 'rm -f -- "$key"' EXIT
+  cat > "$key"
+  if [[ -s "$key" ]]; then
+    chown 0:0 "$key"
+    chmod 0600 "$key"
+    [[ "$(nix config show build-users-group)" == nixbld ]]
+    nix store sign --recursive --key-file "$key" "$oranc_root"
+  fi
+)
 cd /infra/ci
 signed="$(python3 -sEB -c 'import cache, sys; print(cache.closure_signed(sys.argv[1]))' "$oranc_root")"
 if [[ "$signed" != True ]]; then
@@ -487,6 +462,7 @@ fi
 nix copy --to "file:///oranc-cache?compression=none" "$oranc_root"
 chown -R "$HOST_UID:$HOST_GID" /oranc-cache
 BASH
+)"
   if ! compgen -G "$NIX_CI_ORANC_CACHE/*.narinfo" >/dev/null; then
     echo 'skip-reason=Runtime closure lacks trusted signatures' >> "$GITHUB_OUTPUT"
     return 0
@@ -564,6 +540,18 @@ BASH
   fi
 }
 
+write_signing_key() {
+  printf '%s' "$1" | docker exec -i "$NIX_CI_CONTAINER" bash -euo pipefail -c '
+    umask 077
+    key="$(mktemp /ci/cache/signing-key.XXXXXXXX)"
+    trap "rm -f -- $key" EXIT
+    cat > "$key"
+    chown 0:0 "$key"
+    chmod 0600 "$key"
+    mv -fT "$key" /ci/cache/signing-key.once
+  '
+}
+
 cmd_setup_cache() {
   local read_only="$1"
   local skip_initialize="$2"
@@ -579,27 +567,19 @@ cmd_setup_cache() {
       docker exec "$NIX_CI_CONTAINER" bash -euo pipefail -c \
         '"$(cat /ci/tools)/bin/nix-ci" cache probe-target --state /ci'
     fi
-    ORANC_SIGNING_KEY="$signing_key" \
-    SKIP_INITIALIZE="$skip_initialize" \
-      bash "$NIX_CI_INFRA_DIR/ci/container.sh" --rm -i \
-        --volume "$NIX_CI_STORE_VOLUME:/nix:ro" \
-        --volume "$NIX_CI_INFRA_DIR:/infra:ro" \
-        --volume "$NIX_CI_STATE:/ci:ro" \
-        --env ORANC_USERNAME \
-        --env ORANC_PASSWORD \
-        --env ORANC_SIGNING_KEY \
-        --env SKIP_INITIALIZE \
-        -- bash -euo pipefail <<'BASH'
+    write_signing_key "$signing_key"
+    docker exec -i \
+      --env ORANC_USERNAME \
+      --env ORANC_PASSWORD \
+      --env SKIP_INITIALIZE="$skip_initialize" \
+      "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
-cd /infra/ci
-python3 -sEB - <<'PY'
-import os
-from pathlib import Path
-
-import cache
-
-cache.initialize_targets(Path("/ci"), skip_initialize=os.environ["SKIP_INITIALIZE"] == "true")
-PY
+trap 'rm -f -- /ci/cache/signing-key.once' EXIT
+args=()
+if [[ "$SKIP_INITIALIZE" == true ]]; then
+  args+=(--skip-initialize)
+fi
+nix-ci cache initialize --state /ci --signing-key-file /ci/cache/signing-key.once "${args[@]}"
 BASH
   fi
 
@@ -652,64 +632,30 @@ cmd_start_runtime() {
   fi
 }
 
-start_publisher_if_enabled() {
-  local group_name="${1:-}"
+run_build_command() {
   local signing_key cache_mode
-  publish_flag=false
+  local -a args=("$@" --state /ci --github-actions) credentials=()
   signing_key="$(effective_signing_key)"
   cache_mode="$(jq -r '.cache.mode // "none"' "$NIX_CI_STATE/manifest.json")"
-  if [[ -z "$signing_key" || "$cache_mode" != "incremental" ]]; then
-    return 0
+  if [[ -n "$signing_key" && "$cache_mode" == "incremental" ]]; then
+    write_signing_key "$signing_key"
+    args+=(--publish --signing-key-file /ci/cache/signing-key.once)
+    credentials+=(--env ORANC_USERNAME --env ORANC_PASSWORD --env GITHUB_API_URL)
   fi
-  if [[ -f "$NIX_CI_STATE/cache/status.json" ]] && jq -e '.result == "success"' "$NIX_CI_STATE/cache/status.json" >/dev/null; then
-    return 0
-  fi
-
-  ORANC_SIGNING_KEY="$signing_key" \
-    bash "$NIX_CI_INFRA_DIR/ci/container.sh" --detach --name "$NIX_CI_PUBLISHER" \
-      --network "container:$NIX_CI_CONTAINER" \
-      --cpu-shares=256 \
-      --memory=1536m --memory-swap=1536m \
-      --volume "$NIX_CI_STORE_VOLUME:/nix" \
-      --volume "$NIX_CI_PROJECT_DIR:/workspace:ro" \
-      --volume "$NIX_CI_STATE:/ci" \
-      --env ORANC_USERNAME \
-      --env ORANC_PASSWORD \
-      --env ORANC_SIGNING_KEY \
-      -- sleep infinity >/dev/null
-  docker exec -i \
-    --env GROUP_NAME="$group_name" \
-    "$NIX_CI_PUBLISHER" bash -euo pipefail >/dev/null <<'BASH'
+  docker exec -i "${credentials[@]}" "$NIX_CI_CONTAINER" bash -euo pipefail -s -- "${args[@]}" <<'BASH'
 export PATH="$(cat /ci/tools)/bin"
 export PYTHONNOUSERSITE=1
-extra_args=()
-if [[ -n "${GROUP_NAME:-}" ]]; then
-  extra_args+=(--group "$GROUP_NAME")
+trap 'rm -f -- /ci/cache/signing-key.once' EXIT
+nix-ci "$@"
+if [[ "$1" == build ]]; then
+  find /build -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 fi
-nix-ci cache start --state /ci "${extra_args[@]}"
 BASH
-  publish_flag=true
 }
 
 cmd_run_stage1() {
-  local publish_flag vm_groups has_vms
-  start_publisher_if_enabled
-
-  docker exec -i \
-    --env PUBLISH_CACHE="$publish_flag" \
-    "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-export PATH="$(cat /ci/tools)/bin"
-export PYTHONNOUSERSITE=1
-nix-ci run-groups --state /ci --mode non-vm --github-actions
-nix-ci plan-vms --state /ci --output-json /ci/vm-plan.json
-if [[ "$PUBLISH_CACHE" == true ]] && ! jq -e '.result == "success"' /ci/cache/status.json >/dev/null; then
-  nix-ci cache checkpoint --state /ci --phase publish-dependencies --finish
-fi
-BASH
-
-  if [[ "$publish_flag" == true ]]; then
-    docker rm -f "$NIX_CI_PUBLISHER" >/dev/null 2>&1 || true
-  fi
+  local vm_groups has_vms
+  run_build_command run-groups --mode non-vm --plan-vms /ci/vm-plan.json
 
   vm_groups="$(jq -c '.uncachedGroups' "$NIX_CI_STATE/vm-plan.json")"
   has_vms="$(jq -r 'if (.uncachedGroups | length) > 0 then "true" else "false" end' "$NIX_CI_STATE/vm-plan.json")"
@@ -745,7 +691,6 @@ BASH
 
 cmd_run_vm_group() {
   : "${GROUP_NAME:?GROUP_NAME is required for run-vm-group}"
-  local publish_flag
 
   python3 -IB "$NIX_CI_INFRA_DIR/ci" report run --state "$NIX_CI_STATE" --phase "instantiate-${GROUP_NAME}" -- \
     docker exec -i \
@@ -756,24 +701,7 @@ export PYTHONNOUSERSITE=1
 nix-ci instantiate --state /ci --project-dir /workspace --group "$GROUP_NAME"
 BASH
 
-  start_publisher_if_enabled "$GROUP_NAME"
-
-  docker exec -i \
-    --env GROUP_NAME="$GROUP_NAME" \
-    --env PUBLISH_CACHE="$publish_flag" \
-    "$NIX_CI_CONTAINER" bash -euo pipefail <<'BASH'
-export PATH="$(cat /ci/tools)/bin"
-export PYTHONNOUSERSITE=1
-nix-ci build --state /ci --group "$GROUP_NAME" --github-actions
-find /build -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-if [[ "$PUBLISH_CACHE" == true ]]; then
-  nix-ci cache checkpoint --state /ci --phase "publish-${GROUP_NAME}" --finish
-fi
-BASH
-
-  if [[ "$publish_flag" == true ]]; then
-    docker rm -f "$NIX_CI_PUBLISHER" >/dev/null 2>&1 || true
-  fi
+  run_build_command build --group "$GROUP_NAME"
 
   cp "$NIX_CI_STATE/timings.jsonl" "$NIX_CI_STATE/timings-${GROUP_NAME}.jsonl"
   printf 'timings-file=%s/timings-%s.jsonl\n' "$NIX_CI_STATE" "$GROUP_NAME" >> "$GITHUB_OUTPUT"
@@ -901,12 +829,7 @@ cmd_teardown() {
   if [[ -z "$state" || ! -d "$state" ]]; then
     return 0
   fi
-  if [[ -n "${NIX_CI_PUBLISHER:-}" ]] && docker inspect "$NIX_CI_PUBLISHER" >/dev/null 2>&1; then
-    docker exec "$NIX_CI_PUBLISHER" bash -euo pipefail -c \
-      'export PATH="$(cat /ci/tools)/bin" PYTHONNOUSERSITE=1; nix-ci cache stop --state /ci' || true
-    docker rm -f "$NIX_CI_PUBLISHER" >/dev/null 2>&1 || true
-  fi
-  rm -f -- "$state/oranc.netrc"
+  rm -f -- "$state/oranc.netrc" "$state/cache/signing-key.once"
   touch "$state/monitor.stop"
   if [[ -f "$state/monitor.pid" ]]; then
     local monitor_pid

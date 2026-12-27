@@ -472,6 +472,35 @@ def _report_stale_target_branch(*, target_branch, lane_label, base, head, curren
     raise RuntimeError(message)
 
 
+def _origin_git(project_dir):
+    if is_local_git_remote(project_dir):
+        return ["git"]
+    return ["git", "-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
+
+
+def _contains_candidate(project_dir, target, head, current):
+    # The checkout predates verification. Fetch the history containing the API's observed SHA.
+    subprocess.run(
+        [*_origin_git(project_dir), "fetch", "--no-tags", "origin",
+         f"+refs/heads/{target}:refs/remotes/origin/{target}"],
+        cwd=project_dir, check=True,
+    )
+    result = subprocess.run(["git", "merge-base", "--is-ancestor", head, current], cwd=project_dir)
+    if result.returncode == 1:
+        return False
+    result.check_returncode()
+    return True
+
+
+def _candidate_pulls(project_dir, repository, target, branch):
+    pulls = json.loads(run(
+        ["gh", "pr", "list", "--repo", repository, "--base", target, "--head", branch,
+         "--state", "all", "--json", "url,state,headRefOid,mergeCommit,isCrossRepository"],
+        cwd=project_dir,
+    ))
+    return [item for item in pulls if not item.get("isCrossRepository")]
+
+
 def _fast_forward(project_dir, repository, target, record, pr):
     head, base = record["head"], record["base"]
     try:
@@ -486,13 +515,16 @@ def _fast_forward(project_dir, repository, target, record, pr):
             cwd=project_dir,
         )
         if current == head:
-            return
+            return head
+        if current != base and _contains_candidate(project_dir, target, head, current):
+            return current
         run(["gh", "pr", "close", pr, "--repo", repository], cwd=project_dir)
         if current != base:
             _report_stale_target_branch(
                 target_branch=target, lane_label=record["lane"], base=base, head=head, current=current,
             )
         raise
+    return head
 
 
 def _wait_for_merge(project_dir, repository, pr):
@@ -507,6 +539,25 @@ def _wait_for_merge(project_dir, repository, pr):
         if status == "CLOSED" or time.monotonic() >= deadline:
             raise RuntimeError(f"GitHub has not confirmed {pr} as merged (state {status})")
         time.sleep(2)
+
+
+def _confirm_existing_merge(project_dir, repository, pulls, head, current):
+    merged = next((
+        item["url"] for item in pulls if item["state"] == "MERGED"
+        and head in (item.get("headRefOid"), (item.get("mergeCommit") or {}).get("oid"))
+    ), None)
+    duplicates = [
+        item["url"] for item in pulls if item["state"] == "OPEN" and item["headRefOid"] == head
+    ]
+    if current == head and not merged:
+        if not duplicates:
+            raise RuntimeError(f"No pull request confirms the verified candidate {head}")
+        _wait_for_merge(project_dir, repository, duplicates[0])
+        return duplicates[0]
+    # A later fast-forward can leave a duplicate PR open even though the target contains head.
+    for duplicate in duplicates:
+        run(["gh", "pr", "close", duplicate, "--repo", repository], cwd=project_dir)
+    return merged or next(iter(duplicates), "")
 
 
 def merge(*, project_dir, state, timings=None):
@@ -531,7 +582,7 @@ def merge(*, project_dir, state, timings=None):
         ["gh", "api", f"repos/{repository}/git/ref/heads/{target}", "--jq", ".object.sha"],
         cwd=project_dir,
     )
-    if current not in (base, head):
+    if current not in (base, head) and not _contains_candidate(project_dir, target, head, current):
         _report_stale_target_branch(
             target_branch=target,
             lane_label=lane_label,
@@ -563,57 +614,49 @@ def merge(*, project_dir, state, timings=None):
         encoding="utf-8",
     )
 
-    pulls = json.loads(run(
-        ["gh", "pr", "list", "--repo", repository, "--base", target, "--head", branch,
-         "--state", "all", "--json", "url,state,headRefOid,mergeCommit,isCrossRepository"],
-        cwd=project_dir,
-    ))
-    pulls = [item for item in pulls if not item.get("isCrossRepository")]
-    merged = next((
-        item["url"] for item in pulls
-        if current == head and item["state"] == "MERGED"
-        and head in (item.get("headRefOid"), (item.get("mergeCommit") or {}).get("oid"))
-    ), None)
-    pr = merged or next((
-        item["url"] for item in pulls
-        if item["state"] == "OPEN" and (current == base or item["headRefOid"] == head)
-    ), None)
-
-    if current == base:
-        push_cmd = ["git"]
-        if not is_local_git_remote(project_dir, "origin"):
-            push_cmd += ["-c", "credential.helper=", "-c", "credential.helper=!gh auth git-credential"]
-        subprocess.run([*push_cmd, "push", "origin", f"{head}:refs/heads/{branch}"], cwd=project_dir, check=True)
-    elif not pr:
-        raise RuntimeError(f"No pull request confirms the verified candidate {head}")
-
+    pulls = _candidate_pulls(project_dir, repository, target, branch)
+    pushed = current == base
+    if pushed:
+        subprocess.run(
+            [*_origin_git(project_dir), "push", "origin", f"{head}:refs/heads/{branch}"],
+            cwd=project_dir, check=True,
+        )
     try:
-        if not pr:
-            pr = run(
-                ["gh", "pr", "create", "--repo", repository, "--base", target, "--head", branch,
-                 "--title", commit_title, "--body-file", str(body)],
-                cwd=project_dir,
-            )
-        elif not merged:
-            run(["gh", "pr", "edit", pr, "--repo", repository, "--body-file", str(body)], cwd=project_dir)
-        if current == base:
-            _fast_forward(project_dir, repository, target, record, pr)
-        if not merged:
+        if pushed:
+            pr = next((item["url"] for item in pulls if item["state"] == "OPEN"), None)
+            if pr:
+                run(["gh", "pr", "edit", pr, "--repo", repository, "--body-file", str(body)], cwd=project_dir)
+            else:
+                pr = run(
+                    ["gh", "pr", "create", "--repo", repository, "--base", target, "--head", branch,
+                     "--title", commit_title, "--body-file", str(body)],
+                    cwd=project_dir,
+                )
+            current = _fast_forward(project_dir, repository, target, record, pr)
+            if current != head:
+                pulls = _candidate_pulls(project_dir, repository, target, branch)
+        if pushed and current == head:
             _wait_for_merge(project_dir, repository, pr)
+        else:
+            pr = _confirm_existing_merge(project_dir, repository, pulls, head, current)
     finally:
-        if current == base:
+        # A retry may find the temporary branch already removed or reused by another candidate.
+        ref = f"refs/heads/{branch}"
+        if pushed or run(
+            [*_origin_git(project_dir), "ls-remote", "--refs", "origin", ref], cwd=project_dir,
+        ) == f"{head}\t{ref}":
             deleted = subprocess.run(
                 ["gh", "api", "--method", "DELETE", f"repos/{repository}/git/refs/heads/{branch}"],
                 cwd=project_dir, stdout=subprocess.DEVNULL, check=False,
             )
             if deleted.returncode:
                 print(f"::warning::Could not confirm deletion of branch {branch}", flush=True)
-    print(f"Merged {pr} into '{target}' at verified revision {head}.", flush=True)
+    print(f"Verified revision {head} is merged into '{target}'.", flush=True)
     if summary_path := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary_path).open("a", encoding="utf-8") as summary:
             summary.write(
-                f"Verified `{lane_label}` update: {pr}\n\n"
-                f"Merged revision into `{target}`: `{head}`.\n\n"
+                f"Verified `{lane_label}` update{f' via {pr}' if pr else ''}.\n\n"
+                f"Target `{target}` contains revision `{head}`.\n\n"
             )
     write_github_outputs(merged="true", sha=head, pr=pr, target_branch=target)
     return {"merged": True, "head": head, "pr": pr, "targetBranch": target}

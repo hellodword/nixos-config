@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build evaluated derivations by execution group, classify sources, and collect VM evidence."""
 
+from contextlib import nullcontext
 import json
 import os
 from pathlib import Path
@@ -38,7 +39,7 @@ def build_diagnostic(messages):
     return error_excerpt(causes or distinct)
 
 
-def valid_paths(paths):
+def valid_paths(paths, *, timeout=None):
     if not paths:
         return set()
     result = subprocess.run(
@@ -46,6 +47,7 @@ def valid_paths(paths):
         check=True,
         text=True,
         stdout=subprocess.PIPE,
+        timeout=timeout,
     )
     return set(paths) - set(result.stdout.splitlines())
 
@@ -626,7 +628,21 @@ def run_build(
         raise collection_error
 
 
-def build_group(*, state, group_name, pass_name="candidate", jobs=None, github_actions=False):
+def publication(state, manifest, *, publish, signing_key_file, group_name=None):
+    if not publish or (manifest.get("cache") or {}).get("mode") != "incremental":
+        return nullcontext()
+    # Host-side report and update commands run without the CI cryptography package.
+    if __package__:
+        from .cache import publishing
+    else:
+        from cache import publishing
+    return publishing(state, signing_key_file=signing_key_file, group_name=group_name)
+
+
+def build_group(
+    *, state, group_name, pass_name="candidate", jobs=None, github_actions=False,
+    publish=False, signing_key_file=None,
+):
     state = Path(state).resolve()
     manifest = load_manifest(state)
     group = next((g for g in manifest.get("groups", []) if g["name"] == group_name), None)
@@ -640,16 +656,19 @@ def build_group(*, state, group_name, pass_name="candidate", jobs=None, github_a
     ]
     effective_jobs = jobs if jobs is not None else group.get("maxJobs")
     kvm = bool(group.get("kvm", False))
-    run_build(
-        entries,
-        state=state,
-        phase=group_name,
-        pass_name=pass_name,
-        jobs=effective_jobs,
-        kvm=kvm,
-        github_actions=github_actions,
-        upgrade=manifest.get("upgrade"),
-    )
+    with publication(
+        state, manifest, publish=publish, signing_key_file=signing_key_file, group_name=group_name,
+    ):
+        run_build(
+            entries,
+            state=state,
+            phase=group_name,
+            pass_name=pass_name,
+            jobs=effective_jobs,
+            kvm=kvm,
+            github_actions=github_actions,
+            upgrade=manifest.get("upgrade"),
+        )
 
 
 def link_job_outputs(state, manifest=None):
@@ -765,33 +784,27 @@ def run_all_groups(
     state,
     pass_name="candidate",
     publish=False,
+    signing_key_file=None,
+    plan_vms_path=None,
     github_actions=False,
     mode="non-vm",
 ):
-    """Execute Stage 1 non-VM manifest groups, expose /ci/jobs symlinks, verify targets, and drain cache."""
+    """Keep Stage 1 publication active through verification and fallback driver builds."""
     if mode != "non-vm":
         raise ValueError(f"Unsupported run-groups mode: {mode!r}")
     state = Path(state).resolve()
     manifest = load_manifest(state)
-    cache_mode = (manifest.get("cache") or {}).get("mode") or "none"
-    incremental_publish = bool(publish and cache_mode == "incremental")
-    checkpoint_fn = None
-    if incremental_publish:
-        try:
-            from .cache import checkpoint as checkpoint_fn
-        except ImportError:
-            from cache import checkpoint as checkpoint_fn
-
     non_vm_groups = [group for group in manifest.get("groups", []) if group.get("vm") is None]
-    for group in non_vm_groups:
-        build_group(
-            state=state,
-            group_name=group["name"],
-            pass_name=pass_name,
-            github_actions=github_actions,
-        )
-        link_job_outputs(state, manifest)
-    if any(group.get("entries") for group in non_vm_groups):
-        verify_results(state, pass_name, include_vms=False)
-    if incremental_publish:
-        checkpoint_fn(state, "publish-dependencies", finish=True)
+    with publication(state, manifest, publish=publish, signing_key_file=signing_key_file):
+        for group in non_vm_groups:
+            build_group(
+                state=state,
+                group_name=group["name"],
+                pass_name=pass_name,
+                github_actions=github_actions,
+            )
+            link_job_outputs(state, manifest)
+        if any(group.get("entries") for group in non_vm_groups):
+            verify_results(state, pass_name, include_vms=False)
+        if plan_vms_path is not None:
+            return plan_vms(state=state, pass_name=pass_name, output_json=plan_vms_path)

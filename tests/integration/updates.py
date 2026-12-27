@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -141,6 +142,58 @@ def upgrade_timings(state, candidate):
 
 
 class UpdateContractAndCandidates(unittest.TestCase):
+    def test_reusable_workflow_bootstrap(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            origin = init_git_repo(work / "hellodword/nixos-config.git")
+            scripts = origin / "infra/ci"
+            scripts.mkdir(parents=True)
+            for script in ("runner.sh", "bootstrap.sh"):
+                shutil.copy(ROOT / "infra/ci" / script, scripts)
+            git(origin, "add", "--", "infra/ci/runner.sh", "infra/ci/bootstrap.sh")
+            git_commit(origin, "locked runner")
+            locked = git(origin, "rev-parse", "HEAD")
+            (origin / "infra/version").write_text("default branch")
+            git(origin, "add", "--", "infra/version")
+            git_commit(origin, "new runner")
+            current = git(origin, "rev-parse", "HEAD")
+            caller = work / "external"
+            caller.mkdir()
+            lock = {"root": "project", "nodes": {
+                "project": {"inputs": {"core": "pinned", "follow": ["core"]}},
+                "pinned": {"locked": {"owner": "hellodword", "repo": "nixos-config", "dir": "infra", "rev": locked}},
+            }}
+            (caller / "flake.lock").write_text(json.dumps(lock))
+            for mode in ("verify", "update"):
+                workflow = (ROOT / f".github/workflows/reusable-{mode}.yml").read_text()
+                step = workflow.split("id: infra\n", 1)[1].split("run: |\n", 1)[1].split("\n\n", 1)[0]
+                temp = work / mode
+                temp.mkdir()
+                env = os.environ | {
+                    "GITHUB_SERVER_URL": work.as_uri(), "RUNNER_TEMP": str(temp),
+                    "GITHUB_ENV": str(temp / "env"), "GITHUB_OUTPUT": str(temp / "output"),
+                }
+                for workspace in (origin, caller):
+                    subprocess.run(
+                        ["bash", "-euo", "pipefail", "-c", textwrap.dedent(step)], check=True,
+                        env=env | {"GITHUB_WORKSPACE": str(workspace)}, capture_output=True,
+                    )
+                    repo = origin if workspace == origin else temp / "nix-ci-infra"
+                    self.assertIn(f"runner={repo}/infra/ci/runner.sh", (temp / "output").read_text().splitlines())
+                    self.assertIn(f"NIX_CI_INFRA_DIR={repo}/infra", (temp / "env").read_text().splitlines())
+                    self.assertEqual(git(repo, "rev-parse", "HEAD"), current if workspace == origin else locked)
+                for revision, expected in ((current, current), (locked, locked), ("0" * 40, current)):
+                    lock["nodes"]["pinned"]["locked"]["rev"] = revision
+                    (caller / "flake.lock").write_text(json.dumps(lock))
+                    subprocess.run(
+                        ["bash", str(repo / "infra/ci/runner.sh"), "sync-infra"], check=True,
+                        env=env | {"GITHUB_WORKSPACE": str(caller)}, capture_output=True,
+                    )
+                    self.assertEqual(git(repo, "rev-parse", "HEAD"), expected)
+                    self.assertEqual((temp / "env").read_text().splitlines()[-1], f"NIX_CI_INFRA_SHA={expected}")
+                lock["nodes"]["pinned"]["locked"]["rev"] = locked
+                (caller / "flake.lock").write_text(json.dumps(lock))
+
     def test_mkproject_compile_time_input_classification_invariants(self):
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
@@ -799,6 +852,9 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 "        if data.get('fail') == 'patch': raise SystemExit(1)\n"
                 "        branch, sha = endpoint.split('/git/refs/heads/', 1)[1], fields['sha']\n"
                 "        cur = git_bare('rev-parse', f'refs/heads/{branch}')\n"
+                "        if data.get('patchAdvance'):\n"
+                "            git_bare('update-ref', f'refs/heads/{branch}', data['patchAdvance'], cur)\n"
+                "            raise SystemExit(1)\n"
                 "        anc = subprocess.run(['git', f'--git-dir={ORIGIN}', 'merge-base', '--is-ancestor', cur, sha])\n"
                 "        if fields.get('force') == 'false' and anc.returncode != 0: raise SystemExit(1)\n"
                 "        git_bare('update-ref', f'refs/heads/{branch}', sha, cur)\n"
@@ -957,6 +1013,17 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertIn(rec_2b["head"], prs[-1]["body"])
             self.assertNotIn("### Upgrade warnings", prs[-1]["body"])
 
+            # The earlier lane is still merged after another verified fast-forward.
+            git(project, "push", "--quiet", "origin", f"HEAD:refs/heads/{rec_remote['branch']}")
+            retry_out = work / "retry-output"
+            with patch.dict(os.environ, merge_env | {"GITHUB_OUTPUT": str(retry_out)}):
+                retry = update_mod.merge(project_dir=project, state=st_remote, timings=st_remote.parent / "timings.jsonl")
+            self.assertTrue(retry["merged"])
+            self.assertEqual(retry["pr"], m1_vals["pr"])
+            self.assertEqual(dict(line.split("=", 1) for line in retry_out.read_text().splitlines()), m1_vals)
+            self.assertEqual(git(origin_bare, "rev-parse", "refs/heads/main"), rec_2b["head"])
+            self.assertEqual(git(origin_bare, "branch", "--list", rec_remote["branch"]), "")
+
             # Lane 3: laptop-base updates both infra/flake.lock and flake.lock while manual inputs stay pinned.
             checkout_3 = work / "checkout-3"
             git(work, "clone", "--quiet", "--branch", "main", str(origin_bare), str(checkout_3))
@@ -988,6 +1055,34 @@ class UpdateContractAndCandidates(unittest.TestCase):
             stale_vals = dict(line.split("=", 1) for line in stale_out.read_text().splitlines())
             self.assertEqual((stale_vals["merged"], stale_vals["remote_head"]), ("false", concurrent_sha))
             checks.expect(stale_summary.is_file() and "laptop-base" in stale_summary.read_text(), "display")
+
+            # Advance the target between the initial read and PATCH, with and without the candidate.
+            git(writer, "fetch", "--quiet", str(checkout_3), "HEAD")
+            git(writer, "checkout", "--quiet", "--detach", "FETCH_HEAD")
+            (writer / "after").write_text("advance after verified candidate")
+            git(writer, "add", "--", "after")
+            git_commit(writer, "after candidate")
+            after = git(writer, "rev-parse", "HEAD")
+            git(writer, "push", "--quiet", "origin", "HEAD:refs/heads/after")
+            for target, advance, expected in (("includes", after, "true"), ("diverged", concurrent_sha, "false")):
+                git(origin_bare, "update-ref", f"refs/heads/{target}", rec_3["base"])
+                data = json.loads(gh_state_path.read_text())
+                gh_state_path.write_text(json.dumps(data | {"patchAdvance": advance}))
+                race_out, race_summary = work / f"{target}-out", work / f"{target}-summary"
+                raced = subprocess.run(
+                    [*NIX_CI, "update", "merge", "--project-dir", str(checkout_3), "--state", str(st_3)],
+                    env=base_env | {
+                        "NIX_CI_DEFAULT_BRANCH": target, "GITHUB_OUTPUT": str(race_out),
+                        "GITHUB_STEP_SUMMARY": str(race_summary),
+                    }, capture_output=True, text=True,
+                )
+                self.assertEqual(raced.returncode == 0, expected == "true", raced.stderr)
+                vals = dict(line.split("=", 1) for line in race_out.read_text().splitlines())
+                self.assertEqual((vals["merged"], vals["sha"], vals["target_branch"]), (expected, rec_3["head"], target))
+                self.assertIn(rec_3["head"], race_summary.read_text())
+                self.assertEqual(git(origin_bare, "rev-parse", f"refs/heads/{target}"), advance)
+                self.assertEqual(git(origin_bare, "branch", "--list", rec_3["branch"]), "")
+                self.assertEqual(json.loads(gh_state_path.read_text())["prs"][-1]["state"], "CLOSED")
 
             # Bootstrap overrides allow lane discovery when the pinned core lacks mkProject.
             core_origin = init_git_repo(work / "nixos-config", branch="main")
@@ -1288,6 +1383,9 @@ class UpdateContractAndCandidates(unittest.TestCase):
             self.assertIn(f"NIX_CI_INFRA_SHA={'deadbeef' * 5}", gh_env_file.read_text(encoding="utf-8"))
             init_vals = dict(line.split("=", 1) for line in gh_out_file.read_text().splitlines())
             finalize_state = Path(init_vals["state-dir"])
+            self.assertIn("build-users-group = nixbld", (finalize_state / "nix-base.conf").read_text().splitlines())
+            once = finalize_state / "cache/signing-key.once"
+            once.touch(mode=0o600)
 
             vm_timings_dir = work / "vm-timings"
             vm_timings_dir.mkdir()
@@ -1345,6 +1443,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 text=True,
             )
             diag_dir = finalize_state / "diagnostics"
+            self.assertFalse(once.exists())
             self.assertTrue((diag_dir / "manifest.json").is_file())
             self.assertTrue((diag_dir / "timings.jsonl").is_file())
             self.assertTrue((diag_dir / "update/update.json").is_file())

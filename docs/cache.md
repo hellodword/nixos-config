@@ -95,14 +95,17 @@ PATH="$ci_tools/bin:$PATH" python3 -sE -m tests.integration.cache --nixpkgs-inpu
 [nix/ci.nix](../nix/ci.nix) 声明构建组、VM 组与缓存策略，[nix/cache-policy.nix](../nix/cache-policy.nix)（调用 `inputs.infra.lib.cache.mkPolicy`）与 [infra/ci/cache.py](../infra/ci/cache.py) 协同管理**公开与私有双层签名 GHCR 二进制缓存**以及**跨阶段无 store 载荷的按需 `.drv` 实例化**：
 
 - **源码树、受限载荷分层与发布种子筛选**：`flake.outPath` 始终列入 `excludedPaths`；`mkPolicy` 对候选包、`extraRestricted` 与 `extraExcluded`（含启用 unRAR 的 `p7zip`、`anytype`、`anytype-heart`、`google-chrome`、`vscode`、`vscodeServer`、`vscode-pylance` 及其 XWayland、Bubblewrap 与项目工具沙箱外层包装）递归解包 `passthru.unwrapped` / `unwrapped` 检查可再分发性，并对 `bundles` 声明的聚合镜像做输入图传染分析。不可公开再分发的受限产物严禁进入公共缓存，同时自动归入 `privateBuilds`，在配置了 `privateTarget`（如 `hellodword/nixos-config-cache-private` 及下游 `hellodword/devcontainers-nix-cache-private`）的作用域中单独签名发布至私有 GHCR 仓库。`prepare_inventory()`（Stage 1 覆盖全量 `manifest.roots`，Stage 2 通过 `--group <group>` 限定为当前单 VM 组已实例化的 `.drv` 子图及关联 `bundles`）选择允许二进制替代（`allowSubstitutes`）、非本地拼装（`!preferLocalBuild`）且非中间 `kvm` 建盘步骤（仅保留当前作用域 `roots` 顶层任务中的 `kvm` 测试结果）的 derivation 输出作为公共缓存发布种子。
-- `Publisher.discover()` 按 `public` 与 `private` 两层独立遍历运行时 `references`：公共层遇到 `excluded` 路径时记录该路径并停止展开其引用；私有层以 `privateBuilds` 输出为种子，发布受限产物及其未进入公共缓存的依赖路径。向 `ghcr.io` 推送私有层产物前，发布器校验私有包可见性，若目标包处于公开可见状态则立即中止上传。
+- `Publisher.discover()` 按 `public` 与 `private` 两层独立遍历运行时 `references`：公共层遇到 `excluded` 路径时记录该路径并停止展开其引用；私有层以 `privateBuilds` 输出为种子，发布受限产物及其未进入公共缓存的依赖路径。向 `ghcr.io` 首次推送私有层产物前，发布器使用 `ORANC_PASSWORD` 或 `GITHUB_TOKEN` 作为 Bearer token，向 [GitHub Packages REST API](https://docs.github.com/en/rest/packages/packages) 请求 `GET /users/{owner}/packages/container/{package}`。包名中的斜杠编码为 `%2F`。仅在用户端点返回 404 时再查 `/orgs/{owner}/packages/container/{package}`。只有 HTTP 200 且 JSON 对象中 `visibility` 为 `private` 才允许上传。缺少令牌、请求失败、字段缺失或可见性为 `internal`、`public` 均会阻止发布。
+- Stage 1 和 Stage 2 的 `nix-ci` 进程内各有一个发布线程。`post-build-hook` 将已完成的 derivation 和输出原子写入 `/ci/cache/queue/*.json`。线程定期消费队列，在同一把锁下与检查点串行更新各层的待上传集合。每阶段收尾时再检查本地已实现的输出，补齐未触发钩子的路径。即使构建失败也保留 12 分钟排空窗口，每批推送超时取单批上限与剩余时间的较小值。各层的 `cache-checkpoint` 写入 `timings.jsonl`。
 - **公共签名缓存（`oranc` / GHCR）的 Ed25519 验签分流**：`nix build` 在 `require-sigs = true` 下统一从公共只读 substituters、共享缓存与目标缓存并发恢复已有产物并写入 `/nix/var/nix/db/db.sqlite`。发布器读取本地 `nix path-info --json` 元数据，在内存中以 `trustedPublicKeys` 校验每条可再分发路径的 Ed25519 指纹签名：
   - 通过当前目标缓存公钥验签的路径计入 `targetHits` 并跳过上传；
   - 通过其他可信上游或共享缓存公钥验签的路径计入 `upstreamHits` 并跳过上传；
-  - 无可信签名的本地构建可再分发路径（含密钥轮换后仅带旧签名的路径）列入待上传队列，按 NAR 体积从大到小分批（后台增量每批 16 条、检查点排空每批 64 条，固定并发度 4 及单批超时保护）通过 `oranc push --no-closure --already-signed --excluded-signing-key-pattern 'a^' --zstd-level 3 --max-retry 3` 流式签名写入目标 GHCR 仓库，每批上传成功后原子更新 `<state>/published-paths.json`。
+  - 无可信签名的本地构建可再分发路径（含密钥轮换后仅带旧签名的路径）列入待上传队列，按 NAR 体积从大到小分批（后台增量每批 16 条、检查点排空每批 64 条，固定并发度 4 及单批超时保护）通过 `oranc push --no-closure --already-signed --excluded-signing-key-pattern 'a^' --zstd-level 3 --max-retry 3` 流式签名写入目标 GHCR 仓库，每批上传成功后按层原子更新 `<state>/published-paths.json` 或 `<state>/private-published-paths.json`。
 - **跨阶段轻量传输与按需 `.drv` 实例化**：二进制缓存仅保存已实现的输出路径而不存放 `.drv` 文件或工作树源码，跨阶段 Actions `transfer` 制品也仅携带 `infra/`、`manifest.json`、计时元数据与可选 `update/` Git bundle，不在阶段间打包传输任何 `/nix/store` NAR 归档。Stage 2 VM Runner 在全新 `/nix/store` 上通过 `nix-ci instantiate --group <group>` 仅对所属执行组求值生成 `.drv` 图并校验与 `manifest.json` 一致，再由 Nix 直接从 `oranc` 与上游缓存拉取全部可再分发依赖，仅在本地构建轻量 `preferLocalBuild` 系统拼装项、受限包与 `kvm` 磁盘镜像；Stage 3 `nix-ci prepare-exports` 则优先通过 `nix build --max-jobs 0` 直接替代已发布到 `oranc` 的可再分发 `exportJobs`（无需实例化 `.drv`），仅对排除在公共缓存外的导出目标按需实例化 `.drv` 并构建后链接至 `/ci/jobs/<名称>`。
 
 ## CI 签名密钥管理
+
+CI 通过 `--signing-key-file` 传入一次性常规文件，权限必须为 `0600`，不接受符号链接。以 root 运行时，文件必须属于 `root:root`，`nix config show build-users-group` 必须返回 `nixbld`。读取后立即关闭并删除文件。私钥仅保存在内存中，经标准输入交给 `nix key convert-secret-to-public` 核对各层公钥，并通过子进程环境传给 `oranc push`。`nix-ci` 拒绝从自身环境接收 `ORANC_SIGNING_KEY`。
 
 首次创建 Ed25519 缓存签名密钥对（已有缓存身份时直接复用原私钥，轮换时使用新 key-name 如 `nixos-config-2`）：
 
