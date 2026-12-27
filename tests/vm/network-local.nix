@@ -12,7 +12,20 @@ let
   caches = import ../../nix/cache-config.nix;
   oranc = inputs.self.packages.${pkgs.stdenv.hostPlatform.system}.oranc;
   cachePayload = pkgs.writeText "network-cache-payload" "shared host cache content\n";
+  cacheNarinfo = "${builtins.substring 0 32 (builtins.baseNameOf cachePayload)}.narinfo";
   cacheURI = "http://${caches.local.listen}/cache.test.nix:5000/synthetic/network-cache";
+  upstreamPublicKey = "network-cache-test:WjE+d1T8CEiWTNjboZjvcErwIc2ZvaxxGJIg2xlQZMY=";
+  uploadPublicKey = "devcontainer-local-1:R5qKwREJQgkNP38RhFlfDYev7KYt/Aak+pGyyGolQwQ=";
+  # Assemble Nix's 64-byte Ed25519 fixture keys only inside the guests.
+  cacheKey = pkgs.writeText "network-cache-key.py" ''
+    from base64 import b64decode, b64encode
+    from hashlib import sha256
+    import sys
+
+    name, public = sys.argv[1].split(":")
+    seed = sha256(sys.argv[2].encode()).digest()
+    print(name + ":" + b64encode(seed + b64decode(public)).decode())
+  '';
   pruneImage = pkgs.dockerTools.buildLayeredImage {
     name = "cache-prune";
     tag = "test";
@@ -28,6 +41,7 @@ let
         rm stale
       '')
     ];
+    extraCommands = "mkdir -p usr/bin && ln -s /bin/devcontainer-runtime usr/bin/devcontainer-runtime";
     config.User = "1000:100";
     config.Labels."devcontainers.nix.cache-layout" = builtins.toJSON {
       version = 1;
@@ -124,6 +138,13 @@ in
         notification.credentials
       ];
       site.containers.enable = true;
+      site.containers.sharedCache = {
+        publicKey = uploadPublicKey;
+        upstream = {
+          urls = [ cacheURI ];
+          publicKeys = [ upstreamPublicKey ];
+        };
+      };
       site.containers.sharedCachePrune.image = "${pruneImage.imageName}:${pruneImage.imageTag}";
       site.network = {
         dns.fakeIP.excludeFile = "/var/lib/network-policy/fakeip-exclude.jsonc";
@@ -150,7 +171,7 @@ in
       services.chrony.servers = lib.mkForce [ "nts.test.nix" ];
       systemd.services.chronyd.wantedBy = lib.mkOverride 40 [ "multi-user.target" ];
       virtualisation.docker.daemon.settings = {
-        bip = "${caches.project.listenAddress}/16";
+        bip = "${caches.bridgeAddress}/16";
         ipv6 = true;
         fixed-cidr-v6 = "fd12:3456:789b::/64";
       };
@@ -319,42 +340,109 @@ in
             )
             harness.intercepted_dns(client, "web.proxy.test", ["", "docker exec ordinary ", compose_exec + " "])
 
+        def cache_fields(text):
+            return dict(line.split(": ", 1) for line in text.splitlines() if ": " in line)
+
+        def fetch_cache_path(prefix, uri, narinfo, store_path, nar_hash):
+            fields = cache_fields(client.wait_until_succeeds(
+                f"{prefix}curl --max-time 15 -fsS {uri}/{narinfo}", timeout=60,
+            ))
+            assert fields["StorePath"] == store_path, fields
+            nar_url = uri + "/" + fields["URL"]
+            command = "set -eu; curl --max-time 15 -fsS " + shlex.quote(nar_url) + " -o /tmp/cache-payload.nar.zst; "
+            command += "zstd -dc /tmp/cache-payload.nar.zst | sha256sum | cut -d' ' -f1 | grep -Fx " + nar_hash
+            container_request(client, prefix + "sh -c " + shlex.quote(command))
+            return fields["Sig"]
+
+        def container_upload():
+            client.succeed(
+                "rm -rf /run/ncps-export",
+                "umask 077; python3 ${cacheKey} ${uploadPublicKey} devcontainer-ncps-vm-fixture-v1 > /run/ncps-upload-key",
+                "echo 'container upload' > /run/ncps-payload",
+            )
+
+            # Both paths reference the same NAR, so a missing blob cannot explain a rejection.
+            def export_path(name, options):
+                path = client.succeed(f"nix store add --name {name} /run/ncps-payload").strip()
+                client.succeed(f"nix copy --to 'file:///run/ncps-export?compression=zstd{options}' {path}")
+                return path, path.removeprefix("/nix/store/")[:32] + ".narinfo"
+
+            path, signed = export_path("ncps-signed", "&secret-key=/run/ncps-upload-key")
+            _, unsigned = export_path("ncps-unsigned", "")
+            fields = cache_fields(client.succeed(f"cat /run/ncps-export/{signed}"))
+            unsigned_fields = cache_fields(client.succeed(f"cat /run/ncps-export/{unsigned}"))
+            assert fields["Sig"].startswith("devcontainer-local-1:"), fields
+            assert "Sig" not in unsigned_fields and unsigned_fields["URL"] == fields["URL"], unsigned_fields
+            file_nix32 = fields["FileHash"].removeprefix("sha256:")
+            client.succeed("docker exec ordinary rm -rf /tmp/ncps-export && docker cp /run/ncps-export ordinary:/tmp/ncps-export")
+
+            def put(relative):
+                response = client.succeed(
+                    f"docker exec ordinary curl --max-time 15 -sS -T /tmp/ncps-export/{relative} "
+                    f"-w '\\n%{{http_code}}' ${caches.sharedCache.uri}/upload/{relative}"
+                )
+                body, _, code = response.rstrip().rpartition("\n")
+                return int(code), body
+
+            for relative in (f"nar/{file_nix32}.nar.zst", signed):
+                status, body = put(relative)
+                assert 200 <= status < 300, (relative, status, body)
+            status, body = put(unsigned)
+            # ncps 0.10.1 reports an untrusted signature as HTTP 500.
+            assert 400 <= status < 500 or (status == 500 and "no trusted signature" in body), (status, body)
+            missing = client.succeed(
+                compose_exec + " curl --max-time 15 -sS -o /dev/null -w '%{http_code}' "
+                + f"${caches.sharedCache.uri}/{unsigned}"
+            )
+            assert missing.strip() == "404", missing
+            nar_hash = client.succeed("nix hash path --type sha256 --base16 " + path).strip()
+            signature = fetch_cache_path(compose_exec + " ", "${caches.sharedCache.uri}", signed, path, nar_hash)
+            assert signature == fields["Sig"], signature
+
         def shared_cache(cache_nar_hash):
             client.wait_for_unit("oranc.service")
-            narinfo = client.succeed("curl --max-time 15 -fsS ${cacheURI}/${
-              builtins.substring 0 32 (builtins.baseNameOf cachePayload)
-            }.narinfo")
-            fields = dict(line.split(": ", 1) for line in narinfo.splitlines() if ": " in line)
-            assert fields["StorePath"] == "${cachePayload}" and fields["Sig"].startswith("network-cache-test:"), fields
-            nar_url = "${cacheURI}/" + fields["URL"]
-            for prefix in ("", "docker exec ordinary ", compose_exec + " "):
-                command = "set -eu; curl --max-time 15 -fsS " + shlex.quote(nar_url) + " -o /tmp/cache-payload.nar.zst; "
-                command += "zstd -dc /tmp/cache-payload.nar.zst | sha256sum | cut -d' ' -f1 | grep -Fx " + cache_nar_hash
-                container_request(client, prefix + "sh -c " + shlex.quote(command))
+            upstream_sig = fetch_cache_path("", "${cacheURI}", "${cacheNarinfo}", "${cachePayload}", cache_nar_hash)
+            assert upstream_sig.startswith("network-cache-test:"), upstream_sig
+            status, opened = client.execute(
+                "docker exec ordinary curl --noproxy '*' --max-time 4 -s -o /dev/null -w '%{num_connects}' "
+                "http://${caches.bridgeAddress}:${toString caches.project.port}/nix-cache-info"
+            )
+            assert status in (7, 28) and opened.strip() == "0", (status, opened)
 
             client.wait_for_unit("harmonia.socket")
             client.wait_for_unit("harmonia.service")
             cache_info = client.succeed("curl --max-time 5 -fsS ${caches.hostStore.uri}/nix-cache-info")
-            info_fields = dict(line.split(": ", 1) for line in cache_info.splitlines() if ": " in line)
+            info_fields = cache_fields(cache_info)
             assert info_fields.get("StoreDir") == "/nix/store" and info_fields.get("Priority") == "${toString caches.hostStore.priority}", info_fields
             system_path = client.succeed("readlink -f /run/current-system").strip()
             system_hash = system_path.removeprefix("/nix/store/")[:32]
-            store_narinfo = client.succeed(f"curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo")
-            store_fields = dict(line.split(": ", 1) for line in store_narinfo.splitlines() if ": " in line)
-            assert store_fields["StorePath"] == system_path, store_fields
-            store_nar_url = "${caches.hostStore.uri}/" + store_fields["URL"]
-            for prefix in ("", "docker exec ordinary ", compose_exec + " "):
+            containers = ("docker exec ordinary ", compose_exec + " ")
+            for prefix in ("", *containers):
+                store_fields = cache_fields(client.succeed(
+                    f"{prefix}curl --max-time 10 -fsS ${caches.hostStore.uri}/{system_hash}.narinfo"
+                ))
+                assert store_fields["StorePath"] == system_path, store_fields
+                store_nar_url = "${caches.hostStore.uri}/" + store_fields["URL"]
                 command = "set -eu; curl --max-time 15 -fsS -H 'Accept-Encoding: zstd' " + shlex.quote(store_nar_url) + " -o /tmp/host-store.nar.zst; "
                 command += "test -s /tmp/host-store.nar.zst"
                 container_request(client, prefix + "sh -c " + shlex.quote(command))
 
-            target.succeed("ip route replace ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
+            client.wait_for_unit("ncps.service")
+            for prefix in containers:
+                signature = fetch_cache_path(
+                    prefix, "${caches.sharedCache.uri}", "${cacheNarinfo}", "${cachePayload}", cache_nar_hash,
+                )
+                assert signature == upstream_sig, signature
+            container_upload()
+
+            target.succeed("ip route replace ${caches.bridgeAddress}/32 via 192.168.1.10 dev eth1")
             try:
-                harness.blocked_ingress(target, "192.168.1.30", "${caches.hostStore.listenAddress}",
-                                        ${toString caches.hostStore.port}, path="/nix-cache-info")
+                for source in ("192.168.1.30", "192.0.2.30"):
+                    for port in (${toString caches.hostStore.port}, ${toString caches.sharedCache.port}):
+                        harness.blocked_ingress(target, source, "${caches.bridgeAddress}", port, path="/nix-cache-info")
                 harness.audit_ingress()
             finally:
-                target.execute("ip route del ${caches.hostStore.listenAddress}/32 via 192.168.1.10 dev eth1")
+                target.execute("ip route del ${caches.bridgeAddress}/32 via 192.168.1.10 dev eth1")
             harness.user(
                 "set -eu; cd ~/.local/state/devcontainers/cache; mkdir -p -m700 fixture unrelated; "
                 "echo expired > fixture/stale; echo current > fixture/keep; echo unrelated > unrelated/stale"
@@ -434,7 +522,9 @@ in
         target.wait_for_unit("lan-discovery-recorder.service")
         target.wait_until_succeeds("ss -Hlun 'sport = :1716' | grep -q .", timeout=30)
 
-        target.succeed("umask 077; nix key generate-secret --key-name network-cache-test > /run/cache-signing-key")
+        target.succeed(
+            "umask 077; python3 ${cacheKey} ${upstreamPublicKey} network-local-oranc-fixture-v1 > /run/cache-signing-key"
+        )
         publisher = (
             'ORANC_SIGNING_KEY="$(cat /run/cache-signing-key)" '
             "${oranc}/bin/oranc push --registry cache.test.nix:5000 --repository synthetic/network-cache "

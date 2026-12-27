@@ -150,11 +150,21 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 
   # Nix supplies the host cache endpoints. They are unreachable with --network=none.
   if ((net_none == 0)); then
-    if [[ -n "${DEVC_LOCAL_CACHE_ADDR:-}" ]]; then
-      cache_env_args+=(-e "DEVCONTAINER_LOCAL_CACHE_ADDR=$DEVC_LOCAL_CACHE_ADDR")
-    fi
     if [[ -n "${DEVC_HOST_STORE_CACHE_ADDR:-}" ]]; then
       cache_env_args+=(-e "DEVCONTAINER_HOST_STORE_CACHE_ADDR=$DEVC_HOST_STORE_CACHE_ADDR")
+    fi
+    if [[ -n "${DEVC_SHARED_CACHE_ADDR:-}" && -n "${DEVC_SHARED_CACHE_PUBKEY:-}" ]]; then
+      cache_env_args+=(
+        -e "DEVCONTAINER_SHARED_CACHE_ADDR=$DEVC_SHARED_CACHE_ADDR"
+        -e "DEVCONTAINER_SHARED_CACHE_PUBKEY=$DEVC_SHARED_CACHE_PUBKEY"
+      )
+      upload_key="${DEVC_SHARED_CACHE_UPLOAD_KEY:-/persist/etc/nix/devcontainer-cache.sec}"
+      if [[ -n "$upload_key" && ! -L "$upload_key" && -f "$upload_key" && -r "$upload_key" ]]; then
+        upload_key_real="$(realpath -e -- "$upload_key" 2>/dev/null || true)"
+        if [[ -n "$upload_key_real" && -f "$upload_key_real" && -r "$upload_key_real" ]]; then
+          ro_mounts+=(-v "$upload_key_real:/run/devcontainer-nix-upload.key:ro")
+        fi
+      fi
     fi
   fi
 

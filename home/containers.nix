@@ -30,18 +30,6 @@ let
     else
       addr;
 
-  siteCache = nixosConfig.site.cache or { };
-  localCacheHost =
-    if (siteCache.enable or false) then
-      resolveBridgeAddr (siteCache.listenAddress or "127.0.0.1")
-    else
-      null;
-  localCacheEndpoint =
-    if localCacheHost != null then
-      "${formatEndpointHost localCacheHost}:${toString (siteCache.port or 37515)}"
-    else
-      "";
-
   siteContainers = nixosConfig.site.containers or { };
   hostStoreCfg = siteContainers.hostStoreCache or { };
   hostStoreHost =
@@ -55,6 +43,21 @@ let
     else
       "";
 
+  sharedCacheCfg = siteContainers.sharedCache or { };
+  sharedCacheHost =
+    if (siteContainers.enable or false) && (sharedCacheCfg.enable or false) then
+      resolveBridgeAddr (sharedCacheCfg.listenAddress or "172.17.0.1")
+    else
+      null;
+  sharedCacheEndpoint =
+    if sharedCacheHost != null then
+      "${formatEndpointHost sharedCacheHost}:${toString (sharedCacheCfg.port or 37517)}"
+    else
+      "";
+  sharedCachePubKey = if sharedCacheEndpoint != "" then (sharedCacheCfg.publicKey or "") else "";
+  sharedCacheUploadKey =
+    if sharedCacheEndpoint != "" then (sharedCacheCfg.uploadKeyFile or "") else "";
+
   devcBin = pkgs.writeShellApplication {
     name = "devc";
     runtimeInputs = with pkgs; [
@@ -64,8 +67,10 @@ let
       python3
     ];
     runtimeEnv = {
-      DEVC_LOCAL_CACHE_ADDR = localCacheEndpoint;
       DEVC_HOST_STORE_CACHE_ADDR = hostStoreEndpoint;
+      DEVC_SHARED_CACHE_ADDR = sharedCacheEndpoint;
+      DEVC_SHARED_CACHE_PUBKEY = sharedCachePubKey;
+      DEVC_SHARED_CACHE_UPLOAD_KEY = sharedCacheUploadKey;
       DEVC_CACHE_LAYOUT = "${../scripts/containers/cache_layout.py}";
     };
     text = builtins.readFile ../scripts/containers/devc.sh;

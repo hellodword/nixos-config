@@ -427,7 +427,12 @@ class PruneCachesTests(unittest.TestCase):
 
             self.assertEqual(rc, 0)
             self.assertEqual(len(commands), 1)
-            self.assertIn(f"{cache_root / 'cargo'}:/home/vscode/.cargo:ro", commands[0])
+            command = commands[0]
+            image = command.index("sha256:img")
+            options = command[:image]
+            self.assertIn(f"{cache_root / 'cargo'}:/home/vscode/.cargo:ro", options)
+            self.assertEqual(options[options.index("--entrypoint") + 1], "/usr/bin/devcontainer-runtime")
+            self.assertEqual(command[image + 1:], ["prune-caches", "--idle", "--dry-run"])
 
     def test_advisory_lock_coordinates_idle_prune_and_devc(self):
         with tempfile.TemporaryDirectory(prefix="prune-lock-") as tmp:
