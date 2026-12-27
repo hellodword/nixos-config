@@ -7,6 +7,7 @@
 let
   cfg = config.site.network;
   lockdown = import ../../lib/lockdown.nix;
+  upstreams = builtins.fromTOML (builtins.readFile ../../data/network/dns-upstreams.toml);
   directDNS = map (
     upstream:
     let
@@ -14,7 +15,7 @@ let
       port = lib.optionalString (upstream.port != defaultPort) ":${toString upstream.port}";
     in
     "${upstream.protocol}://${upstream.address}${port}${upstream.path or ""}"
-  ) (builtins.fromTOML (builtins.readFile ../../data/network/dns-upstreams.toml)).direct;
+  ) upstreams.direct;
   state = "/run/site-network-exclude";
   address = "169.254.53.54";
   policy = pkgs.writeText "network-exclude.json" (
@@ -25,7 +26,10 @@ let
       tailnet = config.services.tailscale.enable;
       user = "site-exclude-dns";
       python = "${pkgs.python3}/bin/python3";
-      dnsproxy = "${pkgs.dnsproxy}/bin/dnsproxy";
+      dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
+      curl = "${pkgs.curl}/bin/curl";
+      caStore = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
+      knownUpstreams = upstreams.direct ++ upstreams.proxy;
       setpriv = "${pkgs.util-linux}/bin/setpriv";
       mount = "${pkgs.util-linux}/bin/mount";
       sudo = "/run/wrappers/bin/sudo";

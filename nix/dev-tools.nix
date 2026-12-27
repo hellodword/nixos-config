@@ -99,8 +99,6 @@ in
   };
   sing-box = networkTool "sing-box" pkgs.sing-box;
   dnsdist = networkTool "dnsdist" pkgs.dnsdist;
-  dnsproxy = networkTool "dnsproxy" pkgs.dnsproxy;
-  dns-collector = networkTool "go-dnscollector" pkgs.dns-collector;
   actionlint = sandbox {
     package = pkgs.actionlint;
     runtime = [ pkgs.shellcheck ];

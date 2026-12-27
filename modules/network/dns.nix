@@ -11,25 +11,15 @@ let
   resolver6 = cfg.dns.ingressIPv6;
   tailnet = config.services.tailscale.enable;
   tailInterface = config.services.tailscale.interfaceName;
-  raceUnits = map (name: "site-dns-race-${name}") (
-    [
-      "cn"
-      "global"
-    ]
-    ++ cfg.purposeGroups
-  );
-  collectorConfig = (pkgs.formats.yaml { }).generate "dns-events.yaml" (
-    import ../../lib/dns-collector.nix { }
-  );
-  hardened = import ../../lib/service-hardening.nix // {
-    LogRateLimitIntervalSec = 0;
-    Restart = "on-failure";
-    RestartSec = "2s";
-    SupplementaryGroups = [
-      "site-network-logs"
-      "site-network-policy"
-    ];
-  };
+  frontPort = toString (cfg.dnsPolicy.frontPort or 5300);
+  clientPort = toString (cfg.dnsPolicy.clientPort or 5302);
+  internalPorts = lib.concatMapStringsSep ", " toString [
+    frontPort
+    (cfg.dnsPolicy.bootstrapPort or 5301)
+    clientPort
+    (cfg.dnsPolicy.allocPort or 5303)
+    (cfg.dnsPolicy.controlPort or 5309)
+  ];
 in
 {
   options.site.network.dns = {
@@ -61,7 +51,7 @@ in
     services.resolved = {
       enable = true;
       settings.Resolve = {
-        DNS = [ ];
+        DNS = [ "127.0.0.1:${clientPort}" ];
         FallbackDNS = [ ];
         Domains = [ "~." ];
         DNSOverTLS = false;
@@ -69,10 +59,6 @@ in
         LLMNR = false;
         MulticastDNS = false;
         Cache = false;
-        DNSStubListenerExtra = [
-          resolver4
-          resolver6
-        ];
       };
     };
     networking.nameservers = lib.mkForce [ ];
@@ -81,13 +67,26 @@ in
     networking.networkmanager.dns = lib.mkIf config.networking.networkmanager.enable (
       lib.mkForce "none"
     );
+    networking.nftables.preCheckRuleset = lib.mkAfter ''
+      sed -e 's/"sing-box"/0/g' -e 's/"vboxusers"/0/g' -i ruleset.conf
+    '';
     networking.nftables.tables.site_dns = {
       family = "inet";
       content = ''
         set docker_bridges { type ifname; }
         chain dns_dnat {
-          ip daddr { 127.0.0.0/8, ${resolver4}${lib.optionalString tailnet ", 100.100.100.100"}, ${lockdown.peer.gatewayIPv4} } return
-          ip6 daddr { ::1, ${resolver6}${lib.optionalString tailnet ", fd7a:115c:a1e0::53"}, ${lockdown.peer.gatewayIPv6} } return
+          ${lib.concatMapStringsSep "\n"
+            (proto: ''
+              ${proto} dport 53 ip daddr ${lockdown.peer.gatewayIPv4} ct mark set ${lockdown.ctMark} meta mark set ${lockdown.mark} dnat ip to 127.0.0.1:${clientPort}
+              ${proto} dport 53 ip6 daddr ${lockdown.peer.gatewayIPv6} ct mark set ${lockdown.ctMark} meta mark set ${lockdown.mark} dnat ip6 to [::1]:${clientPort}
+            '')
+            [
+              "tcp"
+              "udp"
+            ]
+          }
+          ip daddr { 127.0.0.0/8, ${resolver4}${lib.optionalString tailnet ", 100.100.100.100"} } return
+          ip6 daddr { ::1, ${resolver6}${lib.optionalString tailnet ", fd7a:115c:a1e0::53"} } return
           meta nfproto ipv4 ct mark set ${lockdown.ctMark} meta mark set ${lockdown.mark} dnat ip to ${resolver4}
           meta nfproto ipv6 ct mark set ${lockdown.ctMark} meta mark set ${lockdown.mark} dnat ip6 to ${resolver6}
         }
@@ -109,8 +108,22 @@ in
           ${lib.optionalString tailnet ''iifname "${tailInterface}" ct mark set ${lockdown.ctMark} accept''}
           drop
         }
+        chain real_dns {
+          iifname "lo" meta skuid { 0, "sing-box" } accept
+          ${lib.optionalString config.virtualisation.virtualbox.host.enable ''iifname "lo" meta skgid "vboxusers" accept''}
+          oifname "lo" meta skuid { 0, "sing-box" } accept
+          ${lib.optionalString config.virtualisation.virtualbox.host.enable ''oifname "lo" meta skgid "vboxusers" accept''}
+          meta l4proto tcp reject with tcp reset
+          reject
+        }
+        chain local_output {
+          type filter hook output priority -20; policy accept;
+          # Check the sending socket before loopback delivery detaches it.
+          oifname "lo" meta l4proto { tcp, udp } th dport ${frontPort} jump real_dns
+        }
         chain input {
           type filter hook input priority -20; policy accept;
+          iifname != "lo" meta l4proto { tcp, udp } th dport { ${internalPorts} } drop
           ip daddr ${resolver4} meta l4proto { tcp, udp } th dport 53 jump clients
           ip6 daddr ${resolver6} meta l4proto { tcp, udp } th dport 53 jump clients
           ip daddr ${resolver4} drop
@@ -133,67 +146,30 @@ in
       ip daddr ${resolver4} meta l4proto { tcp, udp } th dport 53 ct mark ${lockdown.ctMark} accept
       ip6 daddr ${resolver6} meta l4proto { tcp, udp } th dport 53 ct mark ${lockdown.ctMark} accept
     '';
-    users.groups.site-network-logs = { };
-    systemd.services = {
-      site-dns-events = {
-        description = "DNS query and response journal";
-        wantedBy = [ "multi-user.target" ];
-        before = [ "site-dns.service" ];
-        serviceConfig = hardened // {
-          ExecStart = "${pkgs.dns-collector}/bin/go-dnscollector -config ${collectorConfig}";
-          MemoryDenyWriteExecute = true;
-          Group = "site-network-logs";
-          RuntimeDirectory = "site-dns-events";
-          RuntimeDirectoryMode = "0750";
-          UMask = "0007";
-        };
+    systemd.services.site-dns = {
+      description = "DNS policy, client queries and encrypted upstream failover";
+      wantedBy = [ "multi-user.target" ];
+      after = [
+        "network.target"
+        "network-addresses-lo.service"
+        "site-network-policy.service"
+      ];
+      requires = [
+        "network-addresses-lo.service"
+        "site-network-policy.service"
+      ];
+      partOf = [ "site-network-policy.service" ];
+      serviceConfig = import ../../lib/service-hardening.nix // {
+        Type = "notify";
+        Restart = "on-failure";
+        RestartSec = "2s";
+        SupplementaryGroups = [ "site-network-policy" ];
+        AmbientCapabilities = [ "CAP_NET_BIND_SERVICE" ];
+        CapabilityBoundingSet = [ "CAP_NET_BIND_SERVICE" ];
+        ExecStart = "${pkgs.dnsdist}/bin/dnsdist --supervised --disable-syslog -C ${cfg.activePolicy}/dnsdist.conf";
+        LimitNOFILE = 65536;
       };
-      site-dns = {
-        description = "DNS classification, per-policy caches and authenticated race branches";
-        wantedBy = [ "multi-user.target" ];
-        after = [
-          "network.target"
-          "site-dns-events.service"
-        ]
-        ++ [ "site-network-policy.service" ];
-        requires = [ "site-network-policy.service" ];
-        partOf = [ "site-network-policy.service" ];
-        wants = [ "site-dns-events.service" ] ++ map (unit: "${unit}.service") raceUnits;
-        serviceConfig = hardened // {
-          ExecStart = "${pkgs.dnsdist}/bin/dnsdist --supervised --disable-syslog -C ${cfg.activePolicy}/dnsdist.conf";
-          LimitNOFILE = 65536;
-        };
-      };
-    }
-    // lib.genAttrs raceUnits (
-      unit:
-      let
-        group = lib.removePrefix "site-dns-race-" unit;
-      in
-      {
-        description = "Parallel DNS race for ${group}";
-        unitConfig.ConditionPathExists = "${cfg.activePolicy}/race-${group}.json";
-        wantedBy = [ "multi-user.target" ];
-        after = [
-          "network.target"
-          "site-dns-events.service"
-        ]
-        ++ [ "site-network-policy.service" ];
-        requires = [ "site-network-policy.service" ];
-        partOf = [ "site-network-policy.service" ];
-        serviceConfig = hardened // {
-          ExecStart = "${pkgs.dnsproxy}/bin/dnsproxy --config-path ${cfg.activePolicy}/race-${group}.json";
-          MemoryDenyWriteExecute = true;
-        };
-      }
-    );
-    environment.systemPackages = [
-      pkgs.dig
-      (pkgs.writeShellScriptBin "network-dns-log" ''
-        exec ${
-          pkgs.python3.withPackages (p: [ p.dnspython ])
-        }/bin/python3 ${../../scripts/network/dns_log.py} "$@"
-      '')
-    ];
+    };
+    environment.systemPackages = [ pkgs.dig ];
   };
 }

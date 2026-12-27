@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Real resolver races through the shipped proxy, with observable egress paths."""
+"""Real DNS and FakeIP through the shipped proxy, with observable egress paths."""
 import argparse
 import contextlib
 import copy
@@ -8,8 +8,8 @@ from http.server import BaseHTTPRequestHandler, SimpleHTTPRequestHandler, Thread
 import json
 import ipaddress
 from pathlib import Path
+import socket
 import subprocess
-import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -21,7 +21,7 @@ from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server
 from tests.fixtures.network_fixture import (
     PortReservations, TCP, UDP, TCPServer6, http_server, socks_server, socks_http, serve, serve_pair,
-    proxy_process, wait_for_proxy,
+    proxy_process, read_exact, socks_handshake,
 )
 
 
@@ -38,14 +38,41 @@ def reserve_listeners(stack, policy, base, *, ipv4_only=False):
     proxy_ports = stack.enter_context(PortReservations())
     front = dns_ports.reserve(TCP, UDP, ipv6=not ipv4_only)
     bootstrap = dns_ports.reserve(TCP, UDP)
+    client = dns_ports.reserve(TCP, UDP, ipv6=not ipv4_only)
+    alloc = proxy_ports.reserve(TCP, UDP)
     mixed = proxy_ports.reserve(address="0.0.0.0", ipv6=not ipv4_only)
-    policy.update(frontPort=front, bootstrapPort=bootstrap)
+    policy.update(frontPort=front, bootstrapPort=bootstrap, clientPort=client, allocPort=alloc,
+                  fakeIP=base["_fakeIP"])
+    by_tag = {"dns-policy": front, "dns-bootstrap": bootstrap, "dns-client": client}
     for server in base["dns"]["servers"]:
         if server["type"] == "tcp":
-            server["server_port"] = front if server["tag"] == "dns-policy" else bootstrap
+            server["server_port"] = by_tag[server["tag"]]
     for inbound in base["inbounds"]:
-        inbound["listen_port"] = mixed
+        inbound["listen_port"] = alloc if inbound["tag"] == "alloc-in" else mixed
     return dns_ports, proxy_ports, front, mixed
+
+
+def wait_for_tunnels(front):
+    # On boot dnsdist's first health checks precede the sing-box transports.
+    deadline = time.monotonic() + 15
+    while not dns_test.query(front, "ready.proxy.test").answer:
+        assert time.monotonic() < deadline, "encrypted DNS tunnels did not recover after sing-box started"
+        time.sleep(0.1)
+
+
+def hijacked_query(mixed, name):
+    """Send DNS over TCP to a public destination through the mixed inbound."""
+    with socket.create_connection(("127.0.0.1", mixed), timeout=5) as sock:
+        socks_handshake(sock)
+        sock.sendall(b"\x05\x01\x00\x01" + socket.inet_aton("192.0.2.53") + b"\x00\x35")
+        version, result, _, kind = read_exact(sock, 4)
+        assert (version, result) == (5, 0)
+        read_exact(sock, {1: 4, 4: 16}[kind] + 2)
+        query = dns.message.make_query(name, "A")
+        sock.sendall(query.to_wire(prepend_length=True))
+        reply = dns.message.from_wire(read_exact(sock, int.from_bytes(read_exact(sock, 2), "big")))
+        assert query.is_response(reply)
+        return dns_test.marker(reply)
 
 
 def remote_ip_rules(executable, root):
@@ -135,7 +162,7 @@ def purpose_paths(args, templates):
         policy = json.loads(Path(args.purpose_policy).read_text())
         policy.update(groups={name: {"upstreams": upstreams} for name in ["cn", "global", *policy["purposeGroups"]]},
                       tunnelGroups=["global", *policy["purposeGroups"]], caStore=str(cert),
-                      legPortBase=17400, racePortBase=17500, tunnelPortBase=17600)
+                      tunnelPortBase=17600)
         # No test process can reach the public addresses from the catalog or DNS answers.
         base = copy.deepcopy(templates["combined"])
         base["outbounds"] = [node if node["tag"] != "direct" else {
@@ -163,8 +190,6 @@ def purpose_paths(args, templates):
                 selections=selection, fragments=None, connections=None,
                 dnsdist=args.dnsdist, sing_box=args.sing_box, ipv4_only=True,
                 fakeip_exclude=None, wireguard_key=None, wireguard_peer=None), generation)
-            effective = json.loads((generation / "provider.json").read_text())
-            bound = compiler.bind_groups(policy, effective)
             renderer.render(generation / "network.json", generation / "provider.json", generation / "network.json", args.sing_box)
             aliases = json.loads((generation / "dns-groups.json").read_text())
             assert aliases["giffgaff"] == aliases["cryptocurrency"]
@@ -172,7 +197,7 @@ def purpose_paths(args, templates):
             proxy_ports.close()
             with (generation / "sing-box.log").open("w") as log, \
                     proxy_process(args.sing_box, generation, log, mixed), \
-                    dns_test.processes(args, bound, generation / "dns", ipv4_only=True, reservations=dns_ports):
+                    dns_test.running(args.dnsdist, generation, [front, policy["bootstrapPort"], policy["clientPort"]], dns_ports):
                 cases = [
                     ("github.com", "west"), ("release-assets.githubusercontent.com", "east"),
                     ("storage.googleapis.com", "east"), ("discord-attachments.storage.googleapis.com", "east"),
@@ -196,23 +221,10 @@ def purpose_paths(args, templates):
                         calls.clear()
                     assert dns_test.marker(dns_test.query(front, domain)) == "223.5.5.5"
                     assert socks_http(mixed, domain, origin) == "proxy", domain
-                    assert ("223.5.5.5", origin) in exits[expected][1], (domain, expected, exits)
-                    assert all(("223.5.5.5", origin) not in calls for name, (_, calls) in exits.items() if name != expected)
+                    assert (domain, origin) in exits[expected][1], (domain, expected, exits)
+                    assert all((domain, origin) not in calls for name, (_, calls) in exits.items() if name != expected)
                 if chosen == "east":
                     assert ("127.0.0.1", exits[chosen][0]) in relay_calls, relay_calls
-                pools = {"east": "global", "west": "hideme", "media": "streaming", "push": "apns",
-                         "apple": "apple", "google": "google", "cn": "cn"}
-                deadline = time.monotonic() + 5
-                while True:
-                    events = dns_test.read_events(generation / "dns/events.jsonl")
-                    if all(any(event["name"] == domain and event["identity"] == "dnsdist-client"
-                               and event["policy"].get("group") == aliases["cryptocurrency" if domain == "binance.com" else pools[expected]]
-                               for event in events) for domain, expected in cases):
-                        break
-                    if time.monotonic() >= deadline:
-                        checks.expect(False, "purpose_log", chosen)
-                        break
-                    time.sleep(0.1)
                 for _, calls in exits.values():
                     calls.clear()
                 assert socks_http(mixed, "223.5.5.5", origin) == "proxy"
@@ -242,8 +254,9 @@ def purpose_paths(args, templates):
                     calls.clear()
                 try:
                     socks_http(mixed, "musicps.p2p.qq.com", origin)
-                except OSError as error:
-                    assert str(error) == "SOCKS connection rejected", error
+                except (OSError, EOFError) as error:
+                    # A rejection after sniffing closes the accepted SOCKS stream.
+                    assert str(error) in {"SOCKS connection rejected", "connection closed without an HTTP response"}, error
                     assert not any(port == origin for _, calls in exits.values() for _, port in calls)
                 else:
                     raise AssertionError("PCDN request reached an exit")
@@ -260,7 +273,7 @@ def purpose_paths(args, templates):
 
 def main():
     parser = argparse.ArgumentParser()
-    for arg in ("sing-box", "template", "purpose-policy", "dnsdist", "dnsproxy", "dnscollector", "collector-template"):
+    for arg in ("sing-box", "template", "purpose-policy", "dnsdist"):
         parser.add_argument("--" + arg, required=True)
     args = parser.parse_args()
     purpose_paths(args, json.loads(Path(args.template).read_text()))
@@ -291,7 +304,7 @@ def main():
         proxy, proxy_calls = proxy_context.__enter__()
         stack.callback(proxy_context.__exit__, None, None, None)
         policy = {"groups": groups, "tunnelGroups": ["global"], "caStore": str(cert),
-                  "legPortBase": 16400, "racePortBase": 16500, "tunnelPortBase": 16600,
+                  "tunnelPortBase": 16600,
                   "routeFragments": {
                     "00-defaults.json": {"final": "proxy"},
                     "20-private.json": {"rules": [{"domain_suffix": ["home.arpa", "ts.net"], "outbound": "private"}]},
@@ -360,19 +373,14 @@ def main():
         renderer.render(template, provider, output, args.sing_box)
         log = stack.enter_context((root / "sing-box.log").open("w"))
         proxy_ports.close()
-        process = subprocess.Popen([args.sing_box, "run", "-D", str(root), "-c", str(output)], stdout=log, stderr=log)
-        try:
-            wait_for_proxy(process, root, mixed)
-            with dns_test.processes(args, policy, root / "dns", reservations=dns_ports):
+        with dns_test.processes(args, policy | dns_test.control(root, dns_ports), root / "dns", reservations=dns_ports):
+            with proxy_process(args.sing_box, root, log, mixed):
                 assert "fixture" in api()["all"]
                 api("PUT", {"name": "fixture"})
-                process.terminate()
-                process.wait(timeout=5)
-                process = subprocess.Popen([args.sing_box, "run", "-D", str(root), "-c", str(output)], stdout=log, stderr=log)
-                wait_for_proxy(process, root, mixed)
+            with proxy_process(args.sing_box, root, log, mixed):
+                wait_for_tunnels(front)
                 deadline = time.monotonic() + 30
                 while time.monotonic() < deadline:
-                    assert process.poll() is None, (root / "sing-box.log").read_text()
                     try:
                         if api()["now"] == "fixture":
                             break
@@ -409,7 +417,7 @@ def main():
                     else:
                         raise AssertionError("blocked connection reached an origin")
                 assert dns_test.marker(dns_test.query(front, "route.proxy.test")) == "127.0.0.1"
-                assert dns_test.marker(dns_test.query(front, "sf.race.proxy.test")) == "127.0.0.1"
+                assert dns_test.marker(dns_test.query(front, "sf.retry.proxy.test")) == "127.0.0.1"
                 deadline = time.monotonic() + 8
                 while not all(("127.0.0.1", port) in proxy_calls for port in global_ports):
                     assert time.monotonic() < deadline, "both TLS legs must cross proxy"
@@ -423,26 +431,21 @@ def main():
                 # The registered cleanup is idempotent for this fixture.
                 assert dns_test.query(front, "allfail-after-stop.proxy.test").rcode() == 2
                 assert dns_test.marker(dns_test.query(front, "still-online.direct.test")) == "127.0.0.1"
-                process.terminate()
-                process.wait(timeout=5)
-                assert dns_test.query(front, "allfail-without-process.proxy.test").rcode() == 2
-                assert dns_test.marker(dns_test.query(front, "direct-without-process.direct.test")) == "127.0.0.1"
-                assert not direct_calls, direct_calls
-                assert [call for call in proxy_calls if call[1] == origin] == forwarded
+            # Verify both the live transport error above and the no-server state
+            # after the lazy probes have observed the stopped listeners.
+            deadline = time.monotonic() + 12
+            while True:
+                servers, _ = dns_test.status(args, root / "dns")
+                if all(servers["global", order][3] == "DOWN" for order in (1, 2)):
+                    break
+                assert time.monotonic() < deadline, servers
+                time.sleep(0.2)
+            assert dns_test.query(front, "allfail-without-process.proxy.test").rcode() == 2
+            assert dns_test.marker(dns_test.query(front, "direct-without-process.direct.test")) == "127.0.0.1"
+            assert not direct_calls, direct_calls
+            assert [call for call in proxy_calls if call[1] == origin] == forwarded
 
-        except BaseException:
-            print((root / "sing-box.log").read_text()[-10000:], file=sys.stderr, flush=True)
-            raise
-        finally:
-            process.terminate()
-            try:
-                process.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait()
-
-        # A hostname sent over SOCKS must become an IPv4 destination before
-        # reaching a remote proxy. Reopen the real stack in each family mode.
+        # SOCKS forwards ordinary domain names intact in either address family mode.
         family_policy = policy | {"routeFragments": policy["routeFragments"] | {
             "30-family.json": {"rules": [{"domain_suffix": "proxy.test", "outbound": "proxy"}]}
         }}
@@ -458,15 +461,15 @@ def main():
                     transports, family_model, only4)))
                 renderer.render(template, provider, output, args.sing_box)
                 proxy_ports.close()
-                with proxy_process(args.sing_box, root, log, mixed), \
-                     dns_test.processes(args, family_policy, directory, ipv4_only=only4, reservations=dns_ports):
+                with dns_test.processes(args, family_policy, directory, ipv4_only=only4, reservations=dns_ports), \
+                     proxy_process(args.sing_box, root, log, mixed):
+                    wait_for_tunnels(front)
                     answer = dns_test.query(front, "family.proxy.test", "AAAA")
                     assert answer.rcode() == 0 and bool(answer.answer) != only4
                     assert socks_http(mixed, "family.direct.test", origin) == "direct"
                     calls.clear()
                     assert socks_http(mixed, "family.proxy.test", origin) == "proxy"
-                    destination = "127.0.0.1" if only4 else "family.proxy.test"
-                    assert (destination, origin) in calls, calls
+                    assert ("family.proxy.test", origin) in calls, calls
                     if only4:
                         try:
                             socks_http(mixed, "::1", origin)
@@ -480,50 +483,55 @@ def main():
 
         # Two domains resolve to the same origin but retain different egress
         # when clients send only an address, including after a process restart.
-        fake_policy = policy | {"connectionFragments": {
+        fake_policy = policy | {"tunnelGroups": ["cn", "global"], "connectionFragments": {
             "30-fakeip.json": {"rules": [
                 {"domain": "foo.direct.test", "outbound": "first"},
                 {"domain": "bar.direct.test", "outbound": "second"},
+                {"domain": "ip.direct.test", "action": "resolve", "server": "dns-policy"},
                 {"domain": "ip.direct.test", "ip_cidr": "127.0.0.1/32", "outbound": "second"},
             ]}}}
         fake_base = templates["fakeip"]
         fake_model = assembler.domain_policy.compile_policy(fake_policy | {
             "connectionFragments": fake_base["_connectionFragments"] | fake_policy["connectionFragments"]})
         exclude = root / "fakeip-exclude.jsonc"
-        exclude.write_text('// Applications that need real addresses\n{"domain":["real.direct.test"],"domain_suffix":[]}')
+        exclude.write_text('// Applications that need real addresses\n{"domain":["real.direct.test"],"domain_suffix":["exclude.direct.test"]}')
         saved = {}
         with socks_server(global_ports, origin) as (first, first_calls), socks_server([], origin) as (second, second_calls):
             dns_ports, proxy_ports, front, mixed = reserve_listeners(stack, fake_policy, fake_base)
-            fake_dns = proxy_ports.reserve(TCP, UDP)
-            fake_base["inbounds"].append({"type": "direct", "tag": "test-dns", "listen": "127.0.0.1",
-                                         "listen_port": fake_dns, "override_address": "1.1.1.1", "override_port": 53})
+            fake_dns = fake_policy["clientPort"]
             provider.write_text(json.dumps({"outbounds": [node | {"tag": tag, "server_port": port}
                 for tag, port in (("first", first), ("second", second))]}))
             for only4 in (False, True, False):
                 directory = root / "fakeip-dns"
                 _, transports = compiler.compile_policy(fake_policy, directory, fake_model, only4)
                 template.write_text(json.dumps(assembler.assemble(fake_base, fake_policy,
-                    transports, fake_model, only4,
-                    assembler.domain_policy.read_json(exclude))))
+                    transports, fake_model, only4)))
                 renderer.render(template, provider, output, args.sing_box)
                 proxy_ports.close()
-                with proxy_process(args.sing_box, root, log, mixed), \
-                     dns_test.processes(args, fake_policy, directory, ipv4_only=only4, reservations=dns_ports):
+                with dns_test.processes(args, fake_policy, directory, ipv4_only=only4, reservations=dns_ports,
+                                        fakeip_exclude=exclude), proxy_process(args.sing_box, root, log, mixed):
+                    wait_for_tunnels(front)
                     for name, calls in (("foo.direct.test", first_calls), ("bar.direct.test", second_calls),
                                         ("ip.direct.test", second_calls)):
-                        address = dns_test.marker(dns_test.query(fake_dns, name))
+                        reply = dns_test.query(fake_dns, name)
+                        assert 1 <= reply.answer[0].ttl <= 5
+                        address = dns_test.marker(reply)
                         assert ipaddress.ip_address(address) in ipaddress.ip_network("198.18.0.0/15"), address
                         assert address == saved.setdefault(name, address), "FakeIP changed across restart"
                         first_calls.clear()
                         second_calls.clear()
                         assert socks_http(mixed, address, origin, payload=b"opaque payload") == "proxy"
-                        assert ("127.0.0.1", origin) in calls, (name, first_calls, second_calls)
+                        destination = "127.0.0.1" if name == "ip.direct.test" else name
+                        assert (destination, origin) in calls, (name, first_calls, second_calls)
                         assert sum(port == origin for _, port in first_calls + second_calls) == 1
                     assert saved["foo.direct.test"] != saved["bar.direct.test"]
+                    assert hijacked_query(mixed, "foo.direct.test") == saved["foo.direct.test"]
+                    assert hijacked_query(mixed, "real.direct.test") == "127.0.0.1"
                     first_calls.clear()
                     assert socks_http(mixed, saved["foo.direct.test"], origin,
                         payload=b"GET / HTTP/1.0\r\nHost: bar.direct.test\r\n\r\n") == "proxy"
-                    assert ("127.0.0.1", origin) in first_calls, "sniff replaced the restored domain"
+                    assert ("foo.direct.test", origin) in first_calls, "sniff replaced the restored domain"
+                    assert not any(c["name"] == "foo.direct.test." for r in resolvers["cn"] for c in r.calls)
                     answer = dns_test.query(fake_dns, "foo.direct.test", "AAAA")
                     assert answer.rcode() == 0 and bool(answer.answer) != only4
                     if not only4:
@@ -535,11 +543,13 @@ def main():
                         answer = dns_test.query(fake_dns, "foo.direct.test", kind)
                         assert answer.rcode() == 0 and not answer.answer
                         answer = dns_test.query(fake_dns, "real.direct.test", kind)
-                        assert answer.rcode() == 0 and answer.answer
+                        assert answer.rcode() == 0 and not answer.answer
                     for kind in ("TXT", "MX"):
                         answer = dns_test.query(fake_dns, "records.direct.test", kind)
                         assert answer.rcode() == 0 and answer.answer
                     assert dns_test.marker(dns_test.query(fake_dns, "real.direct.test")) == "127.0.0.1"
+                    assert dns_test.marker(dns_test.query(fake_dns, "app.exclude.direct.test")) == "127.0.0.1"
+                    assert dns_test.marker(dns_test.query(front, "bar.direct.test")) == "127.0.0.1"
                     assert dns_test.marker(dns_test.query(fake_dns, "controlplane.tailscale.com")) == "127.0.0.1"
                     assert dns_test.query(fake_dns, "private.home.arpa").rcode() == 3
                     assert dns_test.query(fake_dns, "blocked.test").rcode() == 3

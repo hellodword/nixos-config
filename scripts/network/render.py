@@ -151,14 +151,8 @@ def address_family(config):
                     *node.get("pull_filters", []),
                 ]
         rules = config["route"]["rules"]
-        # FakeIP resolves after sniff and DNS hijacking, before policy routing.
-        # Other modes resolve here so proxy protocols receive IPv4 destinations.
-        fakeip = any(server["type"] == "fakeip" for server in config["dns"]["servers"])
-        resolve = [] if fakeip else [
-            {"action": "resolve", "strategy": "ipv4_only"}]
         config["route"]["rules"] = [
             {"ip_version": 6, "action": "reject", "method": "default"},
-            *resolve,
             *rules,
         ]
         for rule in rules:

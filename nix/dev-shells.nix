@@ -79,8 +79,6 @@ let
           tools.distribution
           tools.oranc
           tools.dnsdist
-          tools.dnsproxy
-          tools.dns-collector
         ]
         ++ lib.optionals (!laptop) [
           netcat-openbsd

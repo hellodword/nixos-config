@@ -1,4 +1,5 @@
-# laptop 和移动 sing-box 并发查询直连上游。Shadowrocket 用其中的 DoH 解析直连域名。
+# laptop 的 dnsdist 按列表顺序故障转移，先跨服务商尝试 DoH，再使用 DoT。
+# 移动 sing-box 使用直连上游，Shadowrocket 用其中的 DoH 解析直连域名。
 [[direct]]
 protocol = "https"
 address = "120.53.53.53"
@@ -25,7 +26,7 @@ address = "223.5.5.5"
 port = 853
 serverName = "dns.alidns.com"
 
-# Shadowrocket 经首页节点使用这些上游，默认用 DoH，备用用 DoT。
+# laptop 的代理组也按 DoH、DoH、DoT、DoT 顺序故障转移。Shadowrocket 经首页节点使用这些上游。
 [[proxy]]
 protocol = "https"
 address = "1.1.1.1"

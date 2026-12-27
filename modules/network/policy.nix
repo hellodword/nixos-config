@@ -10,7 +10,7 @@ let
   json = pkgs.formats.json { };
   scripts = ../../scripts/network;
   effective = lib.recursiveUpdate options.site.network.dnsPolicy.default cfg.dnsPolicy;
-  raceGroups = [
+  tunnelGroups = [
     "cn"
     "global"
   ]
@@ -42,7 +42,12 @@ let
         else
           null;
       caStore = effective.caStore or "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      tunnelGroups = raceGroups;
+      inherit tunnelGroups;
+      inherit (cfg.dns) ingressIPv4 ingressIPv6;
+      clientPort = effective.clientPort or 5302;
+      allocPort = effective.allocPort or 5303;
+      controlPort = effective.controlPort or 5309;
+      controlKeyFile = "${runtimeRoot}/dnsdist-control.key";
     }
   );
   base = json.generate "network-transport.json" (
@@ -53,6 +58,9 @@ let
         tailscale = config.services.tailscale.enable;
         dnsPort = effective.frontPort or 5300;
         bootstrapPort = effective.bootstrapPort or 5301;
+        clientPort = effective.clientPort or 5302;
+        allocPort = effective.allocPort or 5303;
+        fakeIP = effective.fakeIP or true;
       })
       (
         lib.optionalAttrs cfg.clash.enable {
@@ -73,8 +81,7 @@ let
   consumers = [
     "site-dns.service"
     "sing-box.service"
-  ]
-  ++ map (name: "site-dns-race-${name}.service") raceGroups;
+  ];
   dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto-policy" ''
     set -eu
     exec ${pkgs.python3}/bin/python3 ${scripts}/boot_veto.py --nft ${pkgs.nftables}/bin/nft downgrade-lock
@@ -87,6 +94,7 @@ let
     dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
     sing_box = lib.getExe pkgs.sing-box;
     provider = cfg.providerFile;
+    clash_secret = if cfg.clash.enable then cfg.clash.secretFile else null;
     selections = "${
       if cfg.runtimeRouteDirectory != null then
         builtins.dirOf cfg.runtimeRouteDirectory
@@ -193,21 +201,8 @@ in
       default = {
         groups = {
           cn.upstreams = (builtins.fromTOML (builtins.readFile ../../data/network/dns-upstreams.toml)).direct;
-          global.upstreams = [
-            {
-              protocol = "tls";
-              address = "8.8.8.8";
-              port = 853;
-              serverName = "dns.google";
-            }
-            {
-              protocol = "https";
-              address = "1.1.1.1";
-              port = 443;
-              serverName = "cloudflare-dns.com";
-              path = "/dns-query";
-            }
-          ];
+          global.upstreams =
+            (builtins.fromTOML (builtins.readFile ../../data/network/dns-upstreams.toml)).proxy;
         };
       };
     };
@@ -258,6 +253,8 @@ in
               "global"
               "direct"
               "private"
+              "reject"
+              "fakeip"
               "tailnet"
               "local"
               "auto"

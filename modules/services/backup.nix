@@ -158,8 +158,6 @@ let
         "NetworkManager.service"
         "systemd-resolved.service"
         "site-dns.service"
-        "site-dns-race-cn.service"
-        "site-dns-race-global.service"
         "sing-box.service"
         "mullvad-daemon.service"
       ];

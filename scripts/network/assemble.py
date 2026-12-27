@@ -3,45 +3,23 @@ import copy
 import domain_policy
 
 
-def fakeip_rules(route, exclusions, ipv4_only):
-    """Use the shared first-match policy to select synthetic or real answers."""
-    real = {"action": "route", "server": "dns-policy"}
-    rules = [
-        {"query_type": ["A", "AAAA", "HTTPS", "SVCB"], "invert": True, **real},
-        {"domain_suffix": ["lan", "local", "localhost", "home.arpa", "ts.net", "tailscale.com", "tailscale.io"], **real},
-    ]
-    if not isinstance(exclusions, dict) or set(exclusions) - {"domain", "domain_suffix"}:
-        raise ValueError("FakeIP exclusions require domain and domain_suffix arrays")
-    if any(not isinstance(values, list) for values in exclusions.values()):
-        raise ValueError("FakeIP exclusions require domain and domain_suffix arrays")
-    names = {key: values for key, values in exclusions.items() if values}
-    if names:
-        rules.append(domain_policy.condition(names, "FakeIP exclusions", {}) | real)
-
-    def public_answers(match):
-        empty = {"query_type": ["HTTPS", "SVCB"] + (["AAAA"] if ipv4_only else [])}
-        if match:
-            empty = {"type": "logical", "mode": "and", "rules": [match, empty]}
-        return [empty | {"action": "predefined", "rcode": "NOERROR"},
-                match | {"action": "route", "server": "dns-fakeip"}]
-
-    for rule in route["rules"]:
-        match = {key: value for key, value in rule.items() if key not in {"action", "outbound"}}
-        if rule.get("action") == "route" and rule.get("outbound") not in {"private", "tailnet"}:
-            rules.extend(public_answers(match))
-        else:
-            rules.append(match | real)
-    if route["final"] not in {"private", "tailnet"}:
-        rules.extend(public_answers({}))
-    return rules
-
-
-def assemble(base, policy, transports=(), model=None, ipv4_only=False, fakeip_exclusions=None):
+def assemble(base, policy, transports=(), model=None, ipv4_only=False):
     base = copy.deepcopy(base)
     defaults = base.pop("_connectionFragments", {})
     model = model or domain_policy.compile_policy(policy | {"connectionFragments": defaults | policy.get("connectionFragments", {})})
-    if base.pop("_fakeIP", False):
-        base["dns"]["rules"] = fakeip_rules(model["route"], fakeip_exclusions or {}, ipv4_only)
+    if ipv4_only:
+        base["_ipv4Only"] = True
+        base["inbounds"] = [inbound for inbound in base["inbounds"] if ":" not in inbound.get("listen", "")]
+    present = {item["tag"] for item in base["inbounds"] + base.get("endpoints", [])}
+    clients = [tag for tag in ("transparent", "mixed", "mixed-v6") if tag in present]
+    rules = []
+    fakeip = base.pop("_fakeIP", False)
+    if fakeip:
+        rules.append({"inbound": ["alloc-in"], "query_type": ["A", "AAAA"],
+                      "action": "route", "server": "dns-fakeip"})
+    if clients:
+        rules.append({"inbound": clients, "action": "route", "server": "dns-client"})
+    base["dns"].update(rules=rules, final="dns-policy")
     tunnels = []
     for transport in transports:
         inbound = {"type": "direct", "tag": transport["tag"], "listen": "127.0.0.1",
@@ -52,11 +30,11 @@ def assemble(base, policy, transports=(), model=None, ipv4_only=False, fakeip_ex
         base["inbounds"].append(inbound)
         tunnels.append({"inbound": [transport["tag"]], "action": "route", "outbound": transport["outbound"]})
     route = model["connection_route"]
-    base["route"]["rules"] = tunnels + base["route"]["rules"] + route["rules"]
+    # Keep the allocator hijack first, ahead of transport and sniff rules.
+    index = 1 if fakeip else 0
+    base["route"]["rules"][index:index] = tunnels
+    base["route"]["rules"].extend(route["rules"])
     base["route"]["rule_set"] = route["rule_set"]
     base["route"]["final"] = route["final"]
     base["_purposeGroups"] = policy.get("purposeGroups", [])
-    if ipv4_only:
-        base["_ipv4Only"] = True
-        base["inbounds"] = [inbound for inbound in base["inbounds"] if ":" not in inbound.get("listen", "")]
     return base

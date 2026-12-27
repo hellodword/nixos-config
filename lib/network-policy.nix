@@ -4,6 +4,8 @@
   fakeIP ? lockdown,
   dnsPort ? 5300,
   bootstrapPort ? 5301,
+  clientPort ? 5302,
+  allocPort ? 5303,
   mixedPort ? 10800,
   directNetworks ? [ ],
   tailscale ? false,
@@ -33,6 +35,13 @@ in
         server_port = bootstrapPort;
         detour = "local";
       }
+      {
+        type = "tcp";
+        tag = "dns-client";
+        server = "127.0.0.1";
+        server_port = clientPort;
+        detour = "local";
+      }
     ]
     ++ lib.optional fakeIP {
       type = "fakeip";
@@ -58,7 +67,13 @@ in
       listen = "::1";
       listen_port = mixedPort;
     }
-  ];
+  ]
+  ++ lib.optional fakeIP {
+    type = "direct";
+    tag = "alloc-in";
+    listen = "127.0.0.1";
+    listen_port = allocPort;
+  };
   endpoints = lib.optional lockdown {
     type = "wireguard";
     tag = "transparent";
@@ -137,7 +152,11 @@ in
     rule_set = [ ];
     final = "proxy";
     rules =
-      lib.optional lockdown {
+      lib.optional fakeIP {
+        inbound = [ "alloc-in" ];
+        action = "hijack-dns";
+      }
+      ++ lib.optional lockdown {
         inbound = [ "transparent" ];
         network = "icmp";
         action = "reject";
@@ -172,12 +191,7 @@ in
           protocol = "dns";
           action = "hijack-dns";
         }
-      ]
-      ++ lib.optional fakeIP {
-        action = "resolve";
-        server = "dns-policy";
-        strategy = "prefer_ipv4";
-      };
+      ];
   };
   _fakeIP = fakeIP;
   _connectionFragments = {

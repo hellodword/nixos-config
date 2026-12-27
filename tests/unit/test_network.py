@@ -1,4 +1,5 @@
 """Network input ownership, physical egress and configuration transitions."""
+import base64
 import copy
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
 import errno
@@ -13,12 +14,13 @@ import socket
 import subprocess
 import tempfile
 import threading
+import tomllib
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 from tests.fixtures import vm_network_fixture as fixture
-from tests.support import load_script
+from tests.support import ROOT, load_script
 from tests.upgrade import Checks, checks
 from tests.vm.network_common import NetworkHarness, audit_observations, continuous_records
 from tests.vm.notifications import NetworkNotifications
@@ -970,6 +972,7 @@ class NetworkConfiguration(unittest.TestCase):
 
             with mock.patch.object(runtime, "command", side_effect=run), \
                  mock.patch.object(runtime.underlay, "STATE", observed), \
+                 mock.patch.object(runtime, "wait_dns", side_effect=lambda _: operations.append(("ready", runtime.DNS))), \
                  mock.patch.object(runtime.ipv6, "tunnel_state", side_effect=lambda: tunnel):
                 runtime.reconcile_runtime(root)
                 self.assertEqual(json.loads(intent.read_text()), {"connected": True})
@@ -986,6 +989,10 @@ class NetworkConfiguration(unittest.TestCase):
                 provider.write_text("{}")
                 runtime.reconcile_runtime(root)
                 self.assertEqual(state, "active")
+                self.assertLess(operations.index(("systemctl", "start", runtime.DNS)),
+                                operations.index(("ready", runtime.DNS)))
+                self.assertLess(operations.index(("ready", runtime.DNS)),
+                                operations.index(("systemctl", "start", runtime.PROXY)))
                 operations.clear()
                 runtime.reconcile_runtime(root)
                 self.assertNotIn(("systemctl", "start", runtime.PROXY), operations)
@@ -1247,7 +1254,7 @@ class NetworkConfiguration(unittest.TestCase):
         )
         self.assertIsNone(ipv6_mod.parse_tunnel_json("unavailable"))
 
-    def test_dnsdist_annotate_emits_valid_json(self):
+    def test_dnsdist_separates_listeners_and_deduplicates_by_egress(self):
         dns_policy = load_script("network/dns_policy.py")
         config = {
             "groups": {
@@ -1264,13 +1271,117 @@ class NetworkConfiguration(unittest.TestCase):
         model = compiler.compile_policy(config, include_connections=False)
         plan = dns_policy.plan_resolvers(config)
         rendered = dns_policy.render_dnsdist(config, model, plan)
-        self.assertIn('message:setExtra(\'{"response_source":"\' .. source .. \'"}\')', rendered)
+        self.assertEqual(set(plan["listeners"]), {("127.0.0.1", 5300), ("127.0.0.1", 5301),
+                                                   ("127.0.0.1", 5302), ("::1", 5300), ("::1", 5302)})
+        self.assertNotIn("fakeip-alloc", rendered)
+        self.assertNotIn("controlSocket", rendered)
+        self.assertEqual([leg["options"]["order"] for leg in plan["groups"][0]["legs"]], [1, 2])
         self.assertEqual(plan["aliases"], {"cn": "cn", "global": "cn"})
 
         tunneled_plan = dns_policy.plan_resolvers(config | {"tunnelGroups": ["global"]})
         self.assertEqual(tunneled_plan["aliases"], {"cn": "cn", "global": "global"})
         self.assertEqual({t["outbound"] for t in tunneled_plan["transports"]}, {"proxy"})
         self.assertEqual(len(tunneled_plan["transports"]), 2)
+
+        config.update(fakeIP=True, controlPort=5309, controlKeyFile="/run/test/control.key",
+                      ingressIPv4="169.254.53.53", ingressIPv6="fd53:53:53::53")
+        listeners = dns_policy.plan_resolvers(config)["listeners"]
+        self.assertIn(("169.254.53.53", 53), listeners)
+        self.assertIn(("fd53:53:53::53", 53), listeners)
+        plan = dns_policy.plan_resolvers(config, ipv4_only=True)
+        self.assertEqual(set(plan["listeners"]), {("127.0.0.1", 5300), ("127.0.0.1", 5301),
+                                                  ("127.0.0.1", 5302), ("169.254.53.53", 53)})
+        rendered = dns_policy.render_dnsdist(config, model, plan, ipv4_only=True)
+        self.assertIn("127.0.0.1:5303", rendered)
+        self.assertIn("127.0.0.1:5309", rendered)
+        self.assertNotIn("fd53:53:53::53", rendered)
+        for key in ("bootstrapPort", "clientPort", "allocPort", "controlPort"):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                dns_policy.plan_resolvers(config | {key: 5300})
+        for invalid in ({"domain": "invalid"}, {"domain_suffix": ["BAD"]}, {"rule_set": ["internal"]}):
+            with self.assertRaises(ValueError):
+                dns_policy.fakeip_exclusions(invalid)
+
+    def test_dnsdist_one_resolver_required_after_family_filter(self):
+        one = {"protocol": "tls", "address": "192.0.2.1", "port": 853, "serverName": "resolver.test"}
+        six = one | {"address": "2001:db8::1"}
+        config = {"groups": {"global": {"upstreams": [six, one]}, "cn": {"upstreams": [one]}}}
+        plan = runtime.compiler.plan_resolvers(config, ipv4_only=True)
+        self.assertEqual(len(plan["groups"]), 1)
+        self.assertEqual(plan["groups"][0]["legs"][0]["options"]["order"], 1)
+        config["groups"]["global"]["upstreams"] = [six]
+        self.assertEqual(len(runtime.compiler.plan_resolvers(config)["groups"]), 2)
+        with self.assertRaisesRegex(ValueError, "global"):
+            runtime.compiler.plan_resolvers(config, ipv4_only=True)
+
+    def test_excluded_dns_endpoints_preserve_tls_identity(self):
+        exclude = load_script("network/exclude.py")
+        catalog = tomllib.loads((ROOT / "data/network/dns-upstreams.toml").read_text())
+        known = catalog["direct"] + catalog["proxy"]
+        for server in known:
+            url = f"{server['protocol']}://{server['address']}"
+            self.assertEqual(exclude.parse_server(url, known), server)
+        self.assertEqual(exclude.parse_server("https://resolver.test:10443/custom", known),
+                         {"protocol": "https", "serverName": "resolver.test", "port": 10443, "path": "/custom"})
+        self.assertEqual(exclude.parse_server("tls://[2001:db8::1]:8853", known)["serverName"], "2001:db8::1")
+        for value, protocol, port in (("192.0.2.1", "udp", 53), ("udp://192.0.2.1:5053", "udp", 5053),
+                                      ("tcp://[2001:db8::2]", "tcp", 53)):
+            parsed = exclude.parse_server(value, known)
+            self.assertEqual((parsed["protocol"], parsed["port"]), (protocol, port))
+        for value in ("", "http://resolver.test", "tls://host:0", "tcp://invalid", "tls://user@host"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                exclude.parse_server(value, known)
+
+    def test_boot_credentials_stay_private_stable_and_use_external_override(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(runtime.os, "fchown") as fchown, \
+             mock.patch.object(runtime.os, "chown") as chown:
+            root = Path(directory)
+            key = root / "dnsdist-control.key"
+            secret = root / "clash-secret"
+            source = root / "external"
+            runtime.ensure_credentials(root, 555, None)
+            self.assertFalse(secret.exists())
+            initial = key.read_text().strip()
+            self.assertEqual(len(base64.b64decode(initial, validate=True)), 32)
+            runtime.ensure_credentials(root, 555, source)
+            generated = secret.read_text().strip()
+            self.assertEqual(len(base64.urlsafe_b64decode(generated + "=")), 32)
+            source.write_text("  \n")
+            runtime.ensure_credentials(root, 555, source)
+            self.assertEqual(secret.read_text().strip(), generated)
+            source.write_text("synthetic-token\n")
+            runtime.ensure_credentials(root, 555, source)
+            self.assertEqual(key.read_text().strip(), initial)
+            self.assertEqual(secret.read_text(), source.read_text())
+            self.assertEqual(key.stat().st_mode & 0o777, 0o640)
+            self.assertEqual(secret.stat().st_mode & 0o777, 0o640)
+            self.assertTrue(fchown.called)
+            self.assertTrue(all(call.args[1:] == (0, 555) for call in fchown.call_args_list))
+            chown.assert_any_call(key, 0, 555)
+
+    def test_ipv4_only_preserves_targeted_resolution_and_client_split(self):
+        base = {"_fakeIP": True, "dns": {"servers": []}, "outbounds": [], "route": {
+                    "rules": [{"inbound": ["alloc-in"], "action": "hijack-dns"}]},
+                "endpoints": [{"tag": "transparent"}],
+                "inbounds": [{"tag": "alloc-in"}, {"tag": "mixed"}, {"tag": "mixed-v6", "listen": "::1"}]}
+        policy = {"connectionFragments": {"resolve.json": {"rules": [
+            {"action": "resolve", "server": "dns-policy", "port": 853}]}}}
+        config = renderer.address_family(runtime.assembler.assemble(base, policy, ipv4_only=True))
+        self.assertEqual(config["dns"]["final"], "dns-policy")
+        self.assertEqual(config["dns"]["rules"], [
+            {"inbound": ["alloc-in"], "action": "route", "server": "dns-fakeip", "query_type": ["A", "AAAA"]},
+            {"inbound": ["transparent", "mixed"], "action": "route", "server": "dns-client"},
+        ])
+        self.assertEqual(config["route"]["rules"], [
+            {"ip_version": 6, "action": "reject", "method": "default"},
+            {"inbound": ["alloc-in"], "action": "hijack-dns"},
+            {"action": "resolve", "server": "dns-policy", "port": 853, "strategy": "ipv4_only"},
+        ])
+        base["_fakeIP"] = False
+        base["route"]["rules"] = []
+        config = renderer.address_family(runtime.assembler.assemble(base, {}, ipv4_only=True))
+        self.assertFalse(any(rule["action"] == "resolve" for rule in config["route"]["rules"]))
+        self.assertEqual([rule["server"] for rule in config["dns"]["rules"]], ["dns-client"])
 
     def test_remote_rule_set_checker_validates_compilation_and_reports_broken_sources(self):
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1860,6 +1971,8 @@ class ProxyActivation(unittest.TestCase):
             self.assertEqual(program, "systemctl")
             if action == "show":
                 unit = args[-1]
+                if "ExecMainStatus" in args[0]:
+                    actions.append(("probe", unit))
                 info = unit_states[unit] | {"Result": "success", "ExecMainStatus": "0"}
                 keys = args[0].removeprefix("--property=").split(",")
                 output = "\n".join(info[k] if "--value" in args else f"{k}={info[k]}" for k in keys)
@@ -1878,7 +1991,7 @@ class ProxyActivation(unittest.TestCase):
 
         def crash_proxy_during_readiness(_delay):
             nonlocal fail_proxy_ready
-            if fail_proxy_ready:
+            if fail_proxy_ready and actions[-1] == ("probe", runtime.PROXY):
                 fail_proxy_ready = False
                 unit_states[runtime.PROXY]["ActiveState"] = "failed"
 
@@ -1901,6 +2014,7 @@ class ProxyActivation(unittest.TestCase):
             self.assertEqual((self.root / "current").resolve(), self.stage)
             self.assertEqual(unit_states[dns_unit]["ActiveState"], "active")
             self.assertIn(("start", dns_unit), actions)
+            self.assertLess(actions.index(("probe", dns_unit)), actions.index(("probe", runtime.PROXY)))
 
 
 if __name__ == "__main__":

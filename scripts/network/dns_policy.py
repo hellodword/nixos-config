@@ -1,4 +1,4 @@
-"""Compile DNS classification, encrypted races and optional transport requests."""
+"""Compile ordered DNS decisions, sequential resolver pools and transport requests."""
 import copy
 import ipaddress
 import json
@@ -24,19 +24,35 @@ def lua(value):
     return "{" + ",".join(f"[{lua(k)}]={lua(v)}" for k, v in value.items()) + "}"
 
 
+def endpoint(address, port):
+    return f"[{address}]:{port}" if ":" in address else f"{address}:{port}"
+
+
+def server_options(group, tag, order, upstream, address, ca_store):
+    options = {
+        "name": tag, "address": address, "pool": [group, tag], "order": order,
+        "tcpConnectTimeout": 2, "tcpSendTimeout": 2, "tcpRecvTimeout": 2,
+        "healthCheckMode": "lazy", "checkInterval": 3, "checkTimeout": 2000,
+        "maxCheckFailures": 1, "rise": 1, "lazyHealthCheckSampleSize": 8,
+        "lazyHealthCheckMinSampleCount": 1, "lazyHealthCheckThreshold": 25,
+        "lazyHealthCheckFailedInterval": 3, "lazyHealthCheckUseExponentialBackOff": False,
+        "lazyHealthCheckMode": "TimeoutOrServFail",
+    }
+    if upstream["protocol"] in {"https", "tls"}:
+        options.update(tls="openssl", subjectName=upstream["serverName"],
+                       validateCertificates=True, caStore=ca_store)
+        if upstream["protocol"] == "https":
+            options["dohPath"] = upstream.get("path", "/dns-query")
+    elif upstream["protocol"] == "tcp":
+        options["tcpOnly"] = True
+    return options
+
+
 def plan_resolvers(config, ipv4_only=False):
-    """Assign listeners and one race/cache for each resolver and egress combination."""
+    """One ordered pool and one cache per resolver and egress combination."""
     if not {"cn", "global"} <= config.get("groups", {}).keys():
         raise ValueError("DNS policy requires both cn and global resolver groups")
-    front = config.get("frontPort", 5300)
-    bootstrap = config.get("bootstrapPort", 5301)
-    listeners = [("127.0.0.1", front), ("127.0.0.1", bootstrap)]
-    if not ipv4_only:
-        listeners.append(("::1", front))
-    if front == bootstrap or any(type(port) is not int or not 1024 <= port <= 65535 for port in (front, bootstrap)):
-        raise ValueError("DNS listeners must use distinct unprivileged ports")
-    tunnels, occupied = [], {front, bootstrap}
-    groups = []
+    occupied = set()
 
     def reserve(port):
         if type(port) is not int or not 1024 <= port <= 65535 or port in occupied:
@@ -44,158 +60,241 @@ def plan_resolvers(config, ipv4_only=False):
         occupied.add(port)
         return port
 
-    def tunnel(tag, address, port, outbound, transport="tcp"):
-        ipaddress.ip_address(address)
-        listen = reserve(config.get("tunnelPortBase", 5600) + len(tunnels))
-        tunnels.append({"tag": tag, "listen_port": listen, "address": address,
-                        "port": port, "outbound": outbound})
-        if transport:
-            tunnels[-1]["network"] = transport
-        return f"127.0.0.1:{listen}"
+    front = reserve(config.get("frontPort", 5300))
+    bootstrap = reserve(config.get("bootstrapPort", 5301))
+    client = reserve(config.get("clientPort", 5302))
+    alloc = None
+    if config.get("fakeIP", config.get("allocPort") is not None):
+        alloc = reserve(config.get("allocPort", 5303))
+    if config.get("controlPort") and config.get("controlKeyFile"):
+        reserve(config["controlPort"])
+    listeners = [("127.0.0.1", port) for port in (front, bootstrap, client)]
+    if not ipv4_only:
+        listeners.extend([("::1", front), ("::1", client)])
+    if config.get("ingressIPv4"):
+        listeners.append((str(ipaddress.IPv4Address(config["ingressIPv4"])), 53))
+        if not ipv4_only and config.get("ingressIPv6"):
+            listeners.append((str(ipaddress.IPv6Address(config["ingressIPv6"])), 53))
 
-    tunnel_groups = set(config.get("tunnelGroups", []))
-
-    def group_signature(group_name, group_settings):
-        tunneled = group_name in tunnel_groups
-        outbound = group_settings.get("outbound", "direct" if group_name == "cn" else "proxy") if tunneled else None
-        return json.dumps([tunneled, outbound, group_settings], sort_keys=True)
-
-    # Only one race process and cache per resolver/egress combination.
+    tunnels, groups = [], []
     aliases, unique = {}, {}
-    for group, settings in config["groups"].items():
-        signature = group_signature(group, settings)
-        canonical = next((name for name, value in unique.items() if group_signature(name, value) == signature), group)
-        aliases[group] = canonical
-        if canonical == group:
-            unique[group] = settings
+    tunnel_groups = set(config.get("tunnelGroups", []))
+    ca_store = config.get("caStore", "/etc/ssl/certs/ca-certificates.crt")
     leg_index = 0
-    for index, (group, settings) in enumerate(unique.items()):
-        race = reserve(config.get("racePortBase", 5500) + index)
-        upstreams, legs = [], []
-        for upstream in settings["upstreams"]:
-            if ipv4_only and ipaddress.ip_address(upstream["address"]).version == 6:
-                continue
-            protocol = upstream["protocol"]
-            if type(upstream["port"]) is not int or not 1 <= upstream["port"] <= 65535:
+    # Prefer the stable built-in pool names when a purpose uses the same exit.
+    for group in dict.fromkeys(["cn", "global", *config["groups"]]):
+        settings = config["groups"][group]
+        outbound = None
+        if group in tunnel_groups:
+            outbound = settings.get("outbound", "direct" if group == "cn" else "proxy")
+        upstreams = [upstream for upstream in settings["upstreams"]
+                     if not ipv4_only or ipaddress.ip_address(upstream["address"]).version == 4]
+        if not upstreams:
+            raise ValueError(f"{group}: no DNS upstream for the selected address family")
+        ecs4 = str(ipaddress.IPv4Network(settings.get("ecs4", "0.0.0.0/0")))
+        ecs6 = str(ipaddress.IPv6Network(settings.get("ecs6", "::/0")))
+        signature = json.dumps([outbound, upstreams, ecs4, ecs6], sort_keys=True)
+        aliases[group] = unique.setdefault(signature, group)
+        if aliases[group] != group:
+            continue
+        legs = []
+        for order, upstream in enumerate(upstreams, start=1):
+            ip = str(ipaddress.ip_address(upstream["address"]))
+            port = upstream["port"]
+            if type(port) is not int or not 1 <= port <= 65535:
                 raise ValueError("invalid encrypted DNS upstream port")
-            if protocol not in {"tls", "https"}:
+            if upstream["protocol"] not in {"tls", "https"} or not upstream.get("serverName"):
                 raise ValueError("public DNS must use authenticated DoT or DoH")
-            leg = reserve(config.get("legPortBase", 5400) + leg_index)
-            listeners.append(("127.0.0.1", leg))
             tag = f"dns-{group}-{leg_index}"
             leg_index += 1
-            ipaddress.ip_address(upstream["address"])
-            address = (f"[{upstream['address']}]" if ":" in upstream["address"] else upstream["address"]) + f":{upstream['port']}"
-            if group in config.get("tunnelGroups", []):
-                address = tunnel(tag, upstream["address"], upstream["port"],
-                                 settings.get("outbound", "direct" if group == "cn" else "proxy"))
-            options = {
-                "name": tag, "address": address, "pool": tag, "tls": "openssl",
-                "subjectName": upstream["serverName"], "validateCertificates": True,
-                "caStore": config.get("caStore", "/etc/ssl/certs/ca-certificates.crt"),
-                "healthCheckMode": "up", "tcpConnectTimeout": 2,
-                "tcpSendTimeout": 2, "tcpRecvTimeout": 2,
-                "useClientSubnet": True,
-            }
-            if protocol == "https":
-                options["dohPath"] = upstream.get("path", "/dns-query")
-            ecs4 = str(ipaddress.ip_network(settings.get("ecs4", "0.0.0.0/0"), strict=True))
-            ecs6 = str(ipaddress.ip_network(settings.get("ecs6", "::/0"), strict=True))
-            if ipaddress.ip_network(ecs4).version != 4 or ipaddress.ip_network(ecs6).version != 6:
-                raise ValueError("ECS prefixes must have the declared address family")
-            legs.append({"port": leg, "options": options, "ecs4": ecs4, "ecs6": ecs6,
-                         "tag": tag, "upstream": upstream})
-            upstreams.append(f"tcp://127.0.0.1:{leg}")
-        if len(upstreams) < (1 if ipv4_only else 2):
-            raise ValueError("each DNS group needs an IPv4 upstream" if ipv4_only else "a race group requires at least two independent branches")
-        race_config = {
-            "listen-addrs": ["127.0.0.1"], "listen-ports": [race],
-            "upstream": upstreams, "upstream-mode": "parallel", "timeout": "4s",
-            "cache": False, "edns": False, "hosts-file-enabled": False,
-            "pending-requests-enabled": True, "use-private-rdns": False, "verbose": True,
-        }
-        groups.append({"name": group, "port": race, "legs": legs, "config": race_config})
-    return {"front": front, "bootstrap": bootstrap, "listeners": listeners,
-            "aliases": aliases, "groups": groups, "transports": tunnels}
+            address = endpoint(ip, port)
+            if outbound is not None:
+                listen = reserve(config.get("tunnelPortBase", 5600) + len(tunnels))
+                tunnels.append({"tag": tag, "listen_port": listen, "address": ip,
+                                "port": port, "outbound": outbound, "network": "tcp"})
+                address = endpoint("127.0.0.1", listen)
+            options = server_options(group, tag, order, upstream, address, ca_store)
+            options["useClientSubnet"] = True
+            legs.append({"options": options, "upstream": upstream})
+        groups.append({"name": group, "legs": legs, "ecs4": ecs4, "ecs6": ecs6})
+    return {"front": front, "bootstrap": bootstrap, "client": client, "alloc": alloc,
+            "listeners": listeners, "aliases": aliases, "groups": groups, "transports": tunnels}
+
+
+# A restart goes directly to dr.pool. Each server therefore needs a pool of
+# its own, with the same cache as the group used by the original request.
+POOL_RULES = """
+setServerPolicy(firstAvailable)
+setServFailWhenNoServer(true)
+getPool("_exhausted")
+local caches, failoverCounts = {}, {}
+local ecsOptions = {}
+local function makePool(group, tags)
+  local pc = newPacketCache(10000, {maxTTL=86400, minTTL=0, maxNegativeTTL=60, temporaryFailureTTL=0, dontAge=false})
+  caches[group] = pc
+  failoverCounts[group] = 0
+  getPool(group):setCache(pc)
+  for _, tag in ipairs(tags) do getPool(tag):setCache(pc) end
+end
+
+local function orderedServers(group)
+  local servers = {}
+  for _, srv in pairs(getPoolServers(group)) do table.insert(servers, srv) end
+  table.sort(servers, function(a, b) return a.order < b.order end)
+  return servers
+end
+
+local function maybeRetry(dr)
+  local group = dr:getTag("base_pool")
+  if dr:getTag("retried") == "" then
+    local backupTag
+    for _, srv in ipairs(orderedServers(group)) do
+      if srv:isUp() then
+        local second = backupTag ~= nil
+        backupTag = srv:getName()
+        if second then break end
+      end
+    end
+    if backupTag then
+      dr:setTag("retried", "1")
+      failoverCounts[group] = failoverCounts[group] + 1
+      dr.pool = backupTag
+      dr:restart()
+      return DNSResponseAction.None
+    end
+  end
+  -- A timeout has no answer packet to edit. Dispatch to an empty pool
+  -- to synthesize SERVFAIL without sending another upstream request.
+  dr.pool = "_exhausted"
+  dr:restart()
+  return DNSResponseAction.None
+end
+
+local valid = OrRule({ERCodeRule(DNSRCode.NOERROR), ERCodeRule(DNSRCode.NXDOMAIN)})
+addResponseAction(AndRule({TagRule("base_pool"), NotRule(valid)}), LuaResponseAction(maybeRetry))
+addTimeoutResponseAction(TagRule("base_pool"), LuaResponseAction(maybeRetry))
+
+local function routeReal(rule, group, ecs4, ecs6)
+  if ecs4 then
+    addAction(rule, SetECSOverrideAction(true))
+    addAction(rule, SetECSAction(ecs4, ecs6))
+  end
+  addAction(rule, LuaAction(function(dq)
+    -- The restart snapshot precedes dnsdist's own ECS rewrite. Include
+    -- non-default prefixes in it so the backup uses the same cache key.
+    if ecs4 and (ecsOptions[ecs4] or ecsOptions[ecs6]) then
+      local option = ecsOptions[dq.remoteaddr:isIPv4() and ecs4 or ecs6]
+      if option then dq:setEDNSOption(8, option) end
+    end
+    dq:setRestartable()
+    dq:setTag("base_pool", group)
+    return DNSAction.None
+  end))
+  addAction(rule, PoolAction(group))
+end
+"""
+
+
+def render_pool(group, servers):
+    tags = [server["name"] for server in servers]
+    return [*(f"newServer({lua(server)})" for server in servers),
+            f"makePool({lua(group)}, {lua(tags)})"]
+
+
+CONTROL_FUNCTIONS = r"""
+function dumpDnsStatus()
+  local lines = {}
+  for _, group in ipairs(groupNames) do
+    for _, srv in ipairs(orderedServers(group)) do
+      local name = srv:getName()
+      local info = upstreams[name]
+      table.insert(lines, table.concat({"SRV", group, name, srv.order, info.protocol,
+        info.address, srv:isUp() and "UP" or "DOWN", srv:getQueries(), srv:getDrops()}, "|"))
+    end
+    local stats = caches[group]:getStats()
+    table.insert(lines, table.concat({"POOL", group, stats.entries, stats.hits,
+      stats.misses, failoverCounts[group]}, "|"))
+  end
+  return table.concat(lines, "\n")
+end
+
+function flushAllCaches()
+  local count = 0
+  for _, pc in pairs(caches) do
+    local before = pc:getStats().entries
+    pc:expungeByName(newDNSName("."), DNSQType.ANY, true)
+    count = count + before - pc:getStats().entries
+  end
+  return tostring(count)
+end
+"""
+
+
+def render_control(config, groups):
+    info = {}
+    for group in groups:
+        for leg in group["legs"]:
+            upstream = leg["upstream"]
+            info[leg["options"]["name"]] = {"protocol": upstream["protocol"],
+                                            "address": endpoint(upstream["address"], upstream["port"])}
+    # The isolated --check-config unit has no access to runtime credentials.
+    return [
+        "if not inConfigCheck() then",
+        f"  local keyFile = assert(io.open({lua(config['controlKeyFile'])}, 'r'))",
+        "  setKey(assert(keyFile:read('*l')))",
+        "  keyFile:close()",
+        f"  controlSocket('127.0.0.1:{config['controlPort']}')",
+        "end",
+        f"local groupNames = {lua([group['name'] for group in groups])}",
+        f"local upstreams = {lua(info)}",
+        CONTROL_FUNCTIONS,
+    ]
+
+
+def fakeip_exclusions(exclusions):
+    if (not isinstance(exclusions, dict) or set(exclusions) - {"domain", "domain_suffix"}
+            or any(not isinstance(values, list) for values in exclusions.values())):
+        raise ValueError("FakeIP exclusions require domain and domain_suffix arrays")
+    names = {key: values for key, values in exclusions.items() if values}
+    names["domain_suffix"] = ["lan", "local", "localhost", "home.arpa", "ts.net",
+                              "tailscale.com", "tailscale.io", *names.get("domain_suffix", [])]
+    return domain_policy.condition(names, "FakeIP exclusions", {})
 
 
 def render_dnsdist(config, model, plan, ipv4_only=False):
-    """Render ordered decisions against the planned resolver pools."""
-    front, bootstrap = plan["front"], plan["bootstrap"]
-    aliases = plan["aliases"]
-    groups = {group["name"] for group in plan["groups"]}
+    """Apply each domain decision before selecting a listener-specific answer."""
     lines = [
         "-- Generated from ordered sing-box route fragments.",
-        f"setLocal('127.0.0.1:{front}')",
-        f"addLocal('127.0.0.1:{bootstrap}')",
-        "setACL({'127.0.0.0/8', '::1/128'})",
+        "setACL({'0.0.0.0/0', '::/0'})",
+        # Restarted queries bypass the action chain, including SetECSAction.
+        "setECSSourcePrefixV4(0)", "setECSSourcePrefixV6(0)",
         "setSecurityPollSuffix('')", "setRingBuffersSize(0)",
-        "setUDPTimeout(6)", "setServFailWhenNoServer(true)",
-        "setVerbose(false)",
-    ]
-    if not ipv4_only:
-        lines.append(f"addLocal('[::1]:{front}')")
-    socket_path = config.get("logSocket", "/run/site-dns-events/dnstap.sock")
-    lines.extend([
-        f"local tap = newFrameStreamUnixLogger({lua(socket_path)}, {{bufferHint=1024,flushTimeout=1,queueNotifyThreshold=1,reopenInterval=1}})",
+        "setUDPTimeout(6)", "setVerbose(false)", POOL_RULES,
         "local function exactNames(values)",
-        " local names = newDNSNameSet()",
-        " for _, name in ipairs(values) do names:add(newDNSName(name)) end",
-        " return QNameSetRule(names)",
+        "  local names = newDNSNameSet()",
+        "  for _, name in ipairs(values) do names:add(newDNSName(name)) end",
+        "  return QNameSetRule(names)",
         "end",
-        "local function annotate(source)",
-        " return function(dq, message)",
-        "  local metadata = dq:getTag('policy')",
-        "  if not metadata or metadata == '' or metadata == '{}' then",
-        "   message:setExtra('{\"response_source\":\"' .. source .. '\"}')",
-        "  else",
-        "   message:setExtra(metadata:sub(1,-2) .. ',\"response_source\":\"' .. source .. '\"}')",
-        "  end",
-        " end",
-        "end",
-    ])
-    def record(selector, metadata, identity="dnsdist-client"):
-        metadata = {"generation": model["dns_generation"], **metadata}
-        lines.extend([
-            f"addAction({selector}, SetTagAction('policy', {lua(json.dumps(metadata, separators=(',', ':')))}))",
-            f"addAction({selector}, DnstapLogAction({lua(identity)}, tap, annotate('query')))",
-        ])
-
-    for hook, source in (("addResponseAction", "upstream"), ("addCacheHitResponseAction", "cache"), ("addSelfAnsweredResponseAction", "self")):
-        lines.append(f"{hook}(TagRule('race-leg','1'), DnstapLogResponseAction('dnsdist-leg', tap, annotate({lua(source)})))")
-        lines.append(f"{hook}(NotRule(TagRule('race-leg','1')), DnstapLogResponseAction('dnsdist-client', tap, annotate({lua(source)})))")
-    if ipv4_only:
-        record("QTypeRule(DNSQType.AAAA)", {"rule": "listener/ipv4-only", "group": "local"})
-        lines.append("addAction(QTypeRule(DNSQType.AAAA), RCodeAction(DNSRCode.NOERROR))")
-    for group in plan["groups"]:
-        name = group["name"]
-        for leg in group["legs"]:
-            port, tag = leg["port"], leg["tag"]
-            lines.extend([
-                f"addLocal('127.0.0.1:{port}')", f"newServer({lua(leg['options'])})",
-                f"addAction(DSTPortRule({port}), SetTagAction('race-leg', '1'))",
-                f"addAction(DSTPortRule({port}), SetECSOverrideAction(true))",
-                f"addAction(DSTPortRule({port}), SetECSAction({lua(leg['ecs4'])}, {lua(leg['ecs6'])}))",
-            ])
-            record(f"DSTPortRule({port})", {"group": name, "leg": tag, "upstream": leg["upstream"]}, "dnsdist-leg")
-            lines.append(f"addAction(DSTPortRule({port}), PoolAction({lua(tag)}))")
-        lines.append("newServer(" + lua({"name": "race-" + name, "address": f"127.0.0.1:{group['port']}",
-                     "pool": name, "healthCheckMode": "up", "tcpRecvTimeout": 6}) + ")")
-        lines.append(f"getPool({lua(name)}):setCache(newPacketCache(10000, "
-                     "{maxTTL=86400,minTTL=0,maxNegativeTTL=60,temporaryFailureTTL=0,dontAge=false}))")
-    lines.extend([
-        "local bad = AndRule({TagRule('race-leg','1'), NotRule(OrRule({ERCodeRule(DNSRCode.NOERROR),ERCodeRule(DNSRCode.NXDOMAIN)}))})",
-        "addResponseAction(bad, DropResponseAction())",
-        "addSelfAnsweredResponseAction(bad, DropResponseAction())",
-    ])
-    record("EDNSOptionRule(8)", {"rule": "listener/client-ecs", "group": "refused"})
-    lines.append("addAction(EDNSOptionRule(8), RCodeAction(DNSRCode.REFUSED))")
+    ]
+    for i, (address, port) in enumerate(plan["listeners"]):
+        bind = "setLocal" if i == 0 else "addLocal"
+        lines.append(f"{bind}({lua(endpoint(address, port))})")
+    groups = {group["name"]: group for group in plan["groups"]}
+    for prefix in sorted({group[key] for group in groups.values() for key in ("ecs4", "ecs6")}):
+        subnet = ipaddress.ip_network(prefix)
+        if subnet.prefixlen:
+            # RFC 7871 family, source prefix length, scope and significant octets.
+            address = subnet.network_address.packed[:(subnet.prefixlen + 7) // 8]
+            data = [0, 1 if subnet.version == 4 else 2, subnet.prefixlen, 0, *address]
+            lines.append(f"ecsOptions[{lua(prefix)}] = string.char({','.join(map(str, data))})")
+    for group in groups.values():
+        lines.extend(render_pool(group["name"], [leg["options"] for leg in group["legs"]]))
+    if config.get("controlPort") and config.get("controlKeyFile"):
+        lines.extend(render_control(config, plan["groups"]))
     tailnet = config.get("tailnetUpstream")
     if tailnet:
-        tag = "dns-tailnet"
-        address = ((f"[{tailnet['address']}]" if ":" in tailnet["address"] else tailnet["address"])
-                   + f":{tailnet.get('port', 53)}")
-        lines.append("newServer(" + lua({"name": tag, "address": address,
+        address = endpoint(tailnet["address"], tailnet.get("port", 53))
+        lines.append("newServer(" + lua({"name": "dns-tailnet", "address": address,
                      "pool": "tailnet", "healthCheckMode": "up"}) + ")")
 
     def combine(operator, items):
@@ -230,34 +329,51 @@ def render_dnsdist(config, model, plan, ipv4_only=False):
         lines.extend([f"rs{index} = {value}", "end"])
         set_selectors[tag] = f"rs{index}"
 
-    def references(rule):
-        return sorted(set(rule.get("rule_set", [])) | {tag for child in rule.get("rules", []) for tag in references(child)})
+    lines.extend([
+        "addAction(EDNSOptionRule(8), RCodeAction(DNSRCode.REFUSED))",
+        "addAction(SuffixMatchNodeRule({'18.198.in-addr.arpa', '19.198.in-addr.arpa', "
+        "'0.0.0.0.2.0.0.0.1.0.0.2.ip6.arpa'}), RCodeAction(DNSRCode.NXDOMAIN))",
+    ])
+    empty = ["HTTPS", "SVCB"] + (["AAAA"] if ipv4_only else [])
+    lines.append("local empty = " + combine("OrRule", [f"QTypeRule(DNSQType.{kind})" for kind in empty]))
+    if plan["alloc"]:
+        exclude = selector(fakeip_exclusions(config.get("fakeip_exclusions", {})))
+        types = ["A"] if ipv4_only else ["A", "AAAA"]
+        address_query = combine("OrRule", [f"QTypeRule(DNSQType.{kind})" for kind in types])
+        lines.extend([
+            "newServer(" + lua({"name": "fakeip-alloc", "address": endpoint("127.0.0.1", plan["alloc"]),
+                                "pool": "fakeip", "healthCheckMode": "up"}) + ")",
+            # dnsdist 2.1.3 exposes the selected pool on DNSResponse.
+            "local function PoolRule(name) return LuaRule(function(dr) return dr.pool == name end) end",
+            'addResponseAction(PoolRule("fakeip"), LimitTTLResponseAction(1, 5))',
+            f"local client = OrRule({{DSTPortRule({plan['client']}), DSTPortRule(53)}})",
+            f"local allocate = AndRule({{client, {address_query}, NotRule({exclude})}})",
+        ])
 
-    def decision(match, rule, location):
-        outbound = rule.get("outbound", "reject")
-        group = {"direct": "cn", "proxy": "global", "private": "private", "tailnet": "tailnet", "reject": "reject"}.get(outbound, outbound)
-        group = aliases.get(group, group)
-        metadata = {"rule": location, "group": group, "outbound": outbound,
-                    "rule_sets": {tag: model["summary"]["rule_sets"][tag] for tag in references(rule)}}
-        if group == "tailnet":
-            if not tailnet:
-                raise ValueError(f"{location}: tailnet requires a DNS upstream binding")
-            metadata["upstream"] = tailnet
-        lines.append("do")
-        value = match() if callable(match) else match
-        lines.append(f"local selected = {value}")
-        if group in groups:
-            # Node bootstrap shares domain protection, but uses CN transport.
-            bootstrap_match = f"AndRule({{selected,DSTPortRule({bootstrap})}})"
-            record(bootstrap_match, {**metadata, "group": "cn", "listener": "bootstrap"})
-            lines.append(f"addAction({bootstrap_match}, PoolAction('cn'))")
-        record("selected", metadata)
-        action = "RCodeAction(DNSRCode.NXDOMAIN)" if group in {"private", "reject"} else f"PoolAction({lua(group)})"
-        lines.extend([f"addAction(selected, {action})", "end"])
+    def real(match, name):
+        group = groups[plan["aliases"][name]]
+        lines.append(f"routeReal({match}, {lua(group['name'])}, {lua(group['ecs4'])}, {lua(group['ecs6'])})")
+
+    def decision(match, outbound, location):
+        lines.extend(["do", f"local selected = {match}"])
+        if outbound in {"private", "reject"}:
+            lines.append("addAction(selected, RCodeAction(DNSRCode.NXDOMAIN))")
+        else:
+            lines.append("addAction(AndRule({empty, selected}), RCodeAction(DNSRCode.NOERROR))")
+            if outbound == "tailnet":
+                if not tailnet:
+                    raise ValueError(f"{location}: tailnet requires a DNS upstream binding")
+                lines.append("addAction(selected, PoolAction('tailnet'))")
+            else:
+                real(f"AndRule({{DSTPortRule({plan['bootstrap']}), selected}})", "cn")
+                if plan["alloc"]:
+                    lines.append("addAction(AndRule({selected, allocate}), PoolAction('fakeip'))")
+                real("selected", {"direct": "cn", "proxy": "global"}.get(outbound, outbound))
+        lines.append("end")
 
     for rule, provenance in zip(model["route"]["rules"], model["summary"]["rules"]):
-        decision(lambda rule=rule: selector(rule), rule, provenance["rule"])
-    decision("AllRule()", {"outbound": model["route"]["final"]}, model["summary"]["final_source"])
+        decision(selector(rule), rule.get("outbound", "reject"), provenance["rule"])
+    decision("AllRule()", model["route"]["final"], model["summary"]["final_source"])
     return "\n".join(lines) + "\n"
 
 
@@ -267,7 +383,6 @@ def compile_policy(config, destination, model=None, ipv4_only=False):
     dnsdist = render_dnsdist(config, model, plan, ipv4_only)
     destination.mkdir(parents=True, exist_ok=True)
     files = {"dns-groups.json": plan["aliases"], "summary.json": model["summary"]}
-    files.update({f"race-{group['name']}.json": group["config"] for group in plan["groups"]})
     for name, value in files.items():
         indent = None if name == "dns-groups.json" else 2
         (destination / name).write_text(json.dumps(value, indent=indent) + "\n")

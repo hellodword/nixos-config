@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Validate and apply local domain overrides without changing network protection."""
 import argparse
+import base64
 from contextlib import contextmanager
 import grp
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import stat
@@ -25,13 +27,12 @@ import underlay
 import policy_state
 import boot_veto
 
-SERVICE_FILES = {
-    "sing-box.service": ["network.json", "provider.json"],
-    "site-dns.service": ["dnsdist.conf"],
-    "site-dns-race-cn.service": ["race-cn.json"],
-    "site-dns-race-global.service": ["race-global.json"],
-}
+DNS = "site-dns.service"
 PROXY = "sing-box.service"
+SERVICE_FILES = {
+    DNS: ["dnsdist.conf"],
+    PROXY: ["network.json", "provider.json"],
+}
 CONNECT = "site-network-connect.service"
 VALIDATION_ATTEMPTS = 3
 PRIVATE_FILES = {
@@ -41,11 +42,6 @@ PRIVATE_FILES = {
     "wireguard_key": "gateway.key",
     "wireguard_peer": "client.pub",
 }
-
-
-def service_files(policy):
-    return SERVICE_FILES | {f"site-dns-race-{name}.service": [f"race-{name}.json"]
-                            for name in policy.get("purposeGroups", [])}
 
 
 def enabled_units(manifest):
@@ -83,32 +79,23 @@ def read_inputs(args):
     base = None
     if args.base:
         base = json.loads(args.base.read_text())
+        policy["fakeIP"] = base.get("_fakeIP", False)
         policy["connectionFragments"] = base.get("_connectionFragments", {}) | policy.get("connectionFragments", {})
     return policy, base, provider_data
 
 
 def prepare_dns(args, stage, policy, model):
-    listeners = {}
-    listeners["site-dns.service"], transports = compiler.compile_policy(policy, stage, model, args.ipv4_only)
+    exclude = getattr(args, "fakeip_exclude", None)
+    if exclude and exclude.exists():
+        policy["fakeip_exclusions"] = domain_policy.read_json(exclude, policy.get("jsoncTool", "hujsonfmt"))
+    listeners, transports = compiler.compile_policy(policy, stage, model, args.ipv4_only)
     command(args.dnsdist, "--check-config", "-C", str(stage / "dnsdist.conf"))
-    for group in ("cn", "global", *policy.get("purposeGroups", [])):
-        race_file = stage / f"race-{group}.json"
-        if not race_file.exists():
-            continue
-        race = json.loads(race_file.read_text())
-        listeners[f"site-dns-race-{group}.service"] = [
-            (address, port) for address in race["listen-addrs"] for port in race["listen-ports"]]
-    return listeners, transports
+    return {DNS: listeners}, transports
 
 
 def prepare_proxy(args, stage, policy, base, provider_data, model, transports):
     listeners = {}
-    exclusions = (
-        domain_policy.read_json(args.fakeip_exclude, policy.get("jsoncTool", "hujsonfmt"))
-        if args.fakeip_exclude and args.fakeip_exclude.exists()
-        else {}
-    )
-    network = assembler.assemble(base, policy, transports, model, args.ipv4_only, exclusions)
+    network = assembler.assemble(base, policy, transports, model, args.ipv4_only)
     (stage / "network.json").write_text(json.dumps(network) + "\n")
     listeners["sing-box.service"] = [(inbound["listen"], inbound["listen_port"])
                                      for inbound in network["inbounds"] if inbound.get("network") != "udp"]
@@ -134,24 +121,50 @@ def prepare_proxy(args, stage, policy, base, provider_data, model, transports):
 def prepare(args, stage):
     """Generate and validate a candidate without changing active services."""
     policy, base, provider_data = read_inputs(args)
-    files = service_files(policy)
     model = domain_policy.compile_policy(policy, args.fragments, args.connections,
         include_connections=bool(args.sing_box))
-    listeners, transports, services = {}, [], []
+    listeners, transports = {}, []
     if args.dnsdist:
         listeners, transports = prepare_dns(args, stage, policy, model)
-        services.extend(unit for unit in files if unit != "sing-box.service")
     if args.sing_box:
         listeners.update(prepare_proxy(args, stage, policy, base, provider_data, model, transports))
-        services.append("sing-box.service")
     (stage / "summary.json").write_text(json.dumps(model["summary"], indent=2) + "\n")
     manifest = {}
-    for unit in services:
+    for unit in listeners:
         manifest[unit] = {filename: hashlib.sha256((stage / filename).read_bytes()).hexdigest()
-                          if (stage / filename).exists() else None for filename in files[unit]}
+                          if (stage / filename).exists() else None for filename in SERVICE_FILES[unit]}
     (stage / "activation.json").write_text(json.dumps(manifest) + "\n")
     (stage / "listeners.json").write_text(json.dumps(listeners) + "\n")
     (stage / "ipv6-mode.json").write_text(json.dumps({"ipv4_only": args.ipv4_only}) + "\n")
+
+
+def ensure_credentials(root, gid, clash_secret):
+    """Publish per-boot secrets outside the candidate and its validation sandbox."""
+    def provision(name, generate, supplied=""):
+        path = root / name
+        if path.is_symlink():
+            raise ValueError("refusing a symlink credential")
+        current = path.read_text().strip() if path.exists() else ""
+        value = supplied or current or generate()
+        if current == value:
+            os.chown(path, 0, gid)
+            path.chmod(0o640)
+            return
+        fd, temporary = tempfile.mkstemp(dir=root, prefix=".credential-")
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(value + "\n")
+                os.fchown(fd, 0, gid)
+                os.fchmod(fd, 0o640)
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+
+    provision("dnsdist-control.key", lambda: base64.b64encode(secrets.token_bytes(32)).decode("ascii"))
+    if clash_secret is not None:
+        source = Path(clash_secret)
+        supplied = source.read_text().strip() if source.is_file() else ""
+        provision("clash-secret", lambda: secrets.token_urlsafe(32), supplied)
 
 
 def publish(root, generation):
@@ -179,6 +192,8 @@ def ready(generation, units, run, *, restarts=None):
     listeners = json.loads((generation / "listeners.json").read_text())
     enabled = enabled_units(json.loads((generation / "activation.json").read_text()))
     units = [unit for unit in units if unit in enabled]
+    if not units:
+        return
     deadline = time.monotonic() + 30
     stable_since, previous = None, None
     pending = []
@@ -258,7 +273,12 @@ def disconnect_runtime(root, *, veto_mode="lock"):
     command("mullvad", "disconnect")
 
 
-def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False,
+def wait_dns(generation, *, started=False):
+    baseline = 0 if started else unit_snapshot(DNS)[2]
+    ready(generation, [DNS], command, restarts={DNS: baseline})
+
+
+def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False, dns_ready=False,
                       update_veto=True, tailscale=None, tailscale_interface=None, dns_port=None):
     """Converge the tunnel and its credential binding while holding the policy lock."""
     intent = root / "intent.json"
@@ -281,6 +301,9 @@ def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, 
         command("mullvad", "lockdown-mode", "set", "on")
         command("systemctl", "restart" if restart_tunnel else "start", CONNECT)
     if wanted and replace:
+        if not bootstrap and not dns_ready:
+            command("systemctl", "start", DNS)
+            wait_dns(root / "current")
         # LoadCredential must use the binding chosen for this start.
         policy_state.save(bound, observed)
         try:
@@ -343,9 +366,12 @@ def activate(args, stage, consumers):
         publish(root, stage)
         if start:
             command("systemctl", "start", *start)
+        if DNS in after_enabled:
+            wait_dns(stage, started=DNS in start)
         proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change,
-                                            update_veto=False)
-        ready(stage, start + ([PROXY] if proxy else []), command, restarts=restarts)
+                                            update_veto=False, dns_ready=True)
+        if proxy:
+            ready(stage, [PROXY], command, restarts=restarts)
         if not family_change:
             if proxy:
                 boot_veto.reconcile_if_managed(
@@ -377,9 +403,12 @@ def activate(args, stage, consumers):
             with recovery_step(error):
                 command("systemctl", "start", *restore)
         with recovery_step(error):
+            if DNS in restore or (DNS in before_enabled and DNS not in changed):
+                wait_dns(previous, started=DNS in restore)
             proxy, restarts = reconcile_runtime(root, restart_proxy=proxy_changed, reconnect=family_change,
-                                                update_veto=False)
-            ready(previous, restore + ([PROXY] if proxy else []), command, restarts=restarts)
+                                                update_veto=False, dns_ready=True)
+            if proxy:
+                ready(previous, [PROXY], command, restarts=restarts)
             if family_change or not proxy:
                 boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
             else:
@@ -562,7 +591,7 @@ def main():
         return 0
     lock_path = args.root / ".lock"
     phase = args.action
-    consumers = service_files(json.loads(args.policy.read_text()))
+    consumers = SERVICE_FILES
     def show_ipv6_status():
         manifest = policy_state.read(args.root / "current/activation.json")
         enabled = enabled_units(manifest) if manifest is not None else consumers
@@ -620,6 +649,7 @@ def main():
                         continue
                     phase = "policy activation"
                     if args.action == "bootstrap":
+                        ensure_credentials(args.root, grp.getgrnam(args.group).gr_gid, args.clash_secret)
                         current = args.root / "current"
                         previous = current.resolve(strict=True) if current.is_symlink() else None
                         publish(args.root, stage)
@@ -630,6 +660,9 @@ def main():
                             tailscale_interface=getattr(args, "tailscale_interface", None),
                         )
                         try:
+                            # Both services are ordered after this oneshot. Waiting for
+                            # their jobs here would deadlock the boot transaction.
+                            command("systemctl", "--no-block", "start", DNS)
                             reconcile_runtime(args.root, bootstrap=True)
                         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                             if previous is None:

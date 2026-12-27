@@ -1,64 +1,179 @@
 #!/usr/bin/env python3
-"""Black-box tests of the shipped dnsdist/dnsproxy processes and compiler."""
+"""Black-box tests of dnsdist classification, cache ownership and sequential retry."""
 import argparse
 import contextlib
 import json
 from pathlib import Path
 import tempfile
-import time
 import threading
+import time
 import tomllib
-from concurrent.futures import ThreadPoolExecutor
 
 import dns.message
+import dns.rcode
 
 from tests.upgrade import checks
 from tests.fixtures.dns_fixture import Resolver, certificate, encrypted_server, plain_server
 from tests.fixtures.network_fixture import PortReservations, TCP, UDP
-from tests.fixtures.dns_stack import processes, query, marker, read_events
-from tests.support import ROOT
+from tests.fixtures.dns_stack import console, control, marker, processes, query, running, status
+from tests.support import ROOT, load_script
+
+exclude = load_script("network/exclude.py")
+
+
+class Upstream(Resolver):
+    offline = False
+
+    def response(self, wire):
+        if self.offline:
+            raise OSError("fixture backend unavailable")
+        return super().response(wire)
+
+
+def calls(resolver, name):
+    return [call for call in resolver.calls if call["name"] == name.lower() + "."]
+
+
+def test_retry(front, resolvers):
+    def branches(name):
+        return [len(calls(resolver, name)) for resolver in resolvers]
+
+    for tcp in (False, True):
+        for prefix in ("healthy", "nx", "nodata", "sf", "refused", "formerr", "badvers", "allfail", "timeout"):
+            name = f"{prefix}.{tcp}.cn.test".lower()
+            gate = (threading.Event(), threading.Event())
+            if prefix == "timeout":
+                resolvers[0].gates[name + "."] = gate
+            try:
+                reply = query(front, name, tcp=tcp)
+            finally:
+                gate[1].set()
+            expected = [1, 0, 0, 0]
+            if prefix == "nx":
+                assert reply.rcode() == dns.rcode.NXDOMAIN
+            elif prefix == "nodata":
+                assert reply.rcode() == dns.rcode.NOERROR and not reply.answer
+            elif prefix == "allfail":
+                expected[1] = 1
+                assert reply.rcode() == dns.rcode.SERVFAIL
+            else:
+                if prefix != "healthy":
+                    expected[1] = 1
+                answer = "192.0.2.11" if prefix == "healthy" else "192.0.2.12"
+                assert marker(reply) == answer, (name, reply)
+                assert marker(query(front, name, tcp=tcp)) == answer
+            checks.expect(branches(name) == expected, "cache", (name, branches(name)))
+            for resolver in resolvers:
+                for call in calls(resolver, name):
+                    assert call["ecs"] == ["ECS 0.0.0.0/0 scope/0"], (name, call)
+    name = "both-timeout.cn.test"
+    gate = (threading.Event(), threading.Event())
+    for resolver in resolvers[:2]:
+        resolver.gates[name + "."] = gate
+    try:
+        assert query(front, name, timeout=10).rcode() == dns.rcode.SERVFAIL
+        assert branches(name) == [1, 1, 0, 0]
+    finally:
+        gate[1].set()
+
+
+def test_local(config, all_resolvers, allocator):
+    front, client, bootstrap = (config[k] for k in ("frontPort", "clientPort", "bootstrapPort"))
+    for port in (front, bootstrap, client):
+        for name in ("private.home.arpa", "1.0.0.10.in-addr.arpa", "blocked.test", "sub.blocked.test"):
+            for kind in ("A", "AAAA", "HTTPS", "SVCB", "TXT", "PTR"):
+                assert query(port, name, kind).rcode() == dns.rcode.NXDOMAIN
+            assert not any(calls(r, name) for r in all_resolvers), name
+        for zone in ("18.198.in-addr.arpa", "19.198.in-addr.arpa", "0.0.0.0.2.0.0.0.1.0.0.2.ip6.arpa"):
+            name = "1.0." + zone
+            assert query(port, name, "PTR").rcode() == dns.rcode.NXDOMAIN
+            assert not any(calls(r, name) for r in all_resolvers), name
+        for kind in ("HTTPS", "SVCB"):
+            for name in ("empty.cn.test", "empty.test", "empty.ts.net"):
+                reply = query(port, name, kind)
+                assert reply.rcode() == dns.rcode.NOERROR and not reply.answer
+                assert not any(calls(r, name) for r in all_resolvers), name
+        assert marker(query(port, "machine.ts.net")) == "192.0.2.33"
+        assert query(port, "ecs.cn.test", ecs=True).rcode() == dns.rcode.REFUSED
+        assert not any(calls(r, "ecs.cn.test") for r in all_resolvers)
+
+    for kind, real, fake in (("A", "192.0.2.22", "198.18.0.5"), ("AAAA", "2001:db8::22", "2001:2::5")):
+        name = f"client-{kind}.test"
+        for tcp in (True, False):
+            for _ in range(2):
+                reply = query(client, name, kind, tcp=tcp)
+                assert marker(reply) == fake and 1 <= reply.answer[0].ttl <= 5
+        assert len(calls(allocator, name)) == 4
+        assert not any(calls(r, name) for r in all_resolvers if r is not allocator)
+        reply = query(front, name, kind)
+        assert marker(reply) == real and reply.answer[0].ttl > 5
+    assert marker(query(client, "v6-source.test", address="::1")) == allocator.ipv4
+    assert marker(query(front, "dual.cn.test", "AAAA", address="::1")) == "2001:db8::11"
+    for name in ("real.test", "child.real.cn.test", "tailscale.com", "control.tailscale.io", "host.lan", "localhost"):
+        expected = "192.0.2.11" if name.endswith("cn.test") else "192.0.2.22"
+        assert marker(query(client, name)) == expected, name
+        assert not calls(allocator, name)
+    for kind in ("TXT", "MX", "SRV"):
+        reply = query(client, "records.cn.test", kind)
+        assert reply.rcode() == 0 and bool(reply.answer) == (kind != "SRV")
+    assert not calls(allocator, "records.cn.test")
+    assert marker(query(front, "isolation.test")) == "192.0.2.22"
+    assert marker(query(bootstrap, "isolation.test")) == "192.0.2.11"
+
+
+def test_excluded(args, root, known, cert, upstreams):
+    # Resolve the DoT endpoint via a numeric bootstrap, preserving its TLS name.
+    bootstrap = Resolver("bootstrap", 1)
+    bootstrap.ipv4 = "127.0.0.1"
+    with plain_server(bootstrap) as bootstrap_port, PortReservations() as ports:
+        port = ports.reserve(TCP, UDP)
+        policy = {"knownUpstreams": known, "tailnet": True,
+                  "bootstrap": [f"127.0.0.1:{bootstrap_port}"]}
+        upstream = f"tls://resolver.test:{upstreams[2]['port']}"
+        config = exclude.resolver_config(policy, "127.0.0.1", [upstream], str(cert), port)
+        assert calls(bootstrap, "resolver.test")
+        (root / "dnsdist.conf").write_text(config)
+        with running(args.dnsdist, root, [port], ports):
+            assert marker(query(port, "excluded.test")) == "192.0.2.13"
+        policy["bootstrap"] = [f"tcp://127.0.0.1:{bootstrap_port}"]
+        assert exclude.bootstrap_address(policy, "another.test", str(cert)) == "127.0.0.1"
+        assert calls(bootstrap, "another.test")
 
 
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dnsdist", required=True)
-    parser.add_argument("--dnsproxy", required=True)
-    parser.add_argument("--dnscollector", required=True)
-    parser.add_argument("--collector-template", required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="dns-contract-") as directory, contextlib.ExitStack() as stack:
         root = Path(directory)
         key, cert = certificate(root)
-        rejected = {}
-
-        def sent(wire, _peer):
-            reply = dns.message.from_wire(wire)
-            name = reply.question[0].name.to_text().rstrip(".").lower()
-            if name in rejected and reply.rcode() != 0:
-                rejected[name].set()
-
+        catalog = tomllib.loads((ROOT / "data/network/dns-upstreams.toml").read_text())
         resolvers, groups = {}, {}
-        for group in ("cn", "global"):
+        for group, source in (("cn", "direct"), ("global", "proxy")):
             groups[group] = {"upstreams": []}
             resolvers[group] = []
-            upstreams = (tomllib.loads((ROOT / "data/network/dns-upstreams.toml").read_text())["direct"]
-                         if group == "cn" else [{"protocol": protocol} for protocol in ("tls", "https")])
-            for branch, upstream in enumerate(upstreams):
+            assert [u["protocol"] for u in catalog[source]] == ["https", "https", "tls", "tls"]
+            for branch, upstream in enumerate(catalog[source]):
                 protocol = upstream["protocol"]
-                resolver = Resolver(group, branch)
-                port = stack.enter_context(encrypted_server(resolver, protocol, key, cert,
-                                                            on_sent=sent if group == "cn" and branch == 0 else None))
-                groups[group]["upstreams"].append({"protocol": protocol, "address": "127.0.0.1", "port": port, "serverName": "resolver.test"})
+                resolver = Upstream(group, branch)
+                resolver.ipv4 = f"192.0.2.{(11 if group == 'cn' else 22) + branch}"
+                port = stack.enter_context(encrypted_server(resolver, protocol, key, cert))
+                groups[group]["upstreams"].append({"protocol": protocol, "address": "127.0.0.1",
+                                                    "port": port, "serverName": "resolver.test"})
                 resolvers[group].append(resolver)
         tailnet = Resolver("tailnet", 0)
         tailnet.ipv4 = "192.0.2.33"
         tailnet_port = stack.enter_context(plain_server(tailnet))
+        allocator = Resolver("allocator", 1)
+        allocator.ipv4, allocator.ipv6 = "198.18.0.5", "2001:2::5"
         ports = stack.enter_context(PortReservations())
-        # Reserve adjacent internal ranges separately from ephemeral fixture ports.
         config = {"groups": groups, "caStore": str(cert),
                   "tailnetUpstream": {"address": "127.0.0.1", "port": tailnet_port},
                   "frontPort": ports.reserve(TCP, UDP, ipv6=True), "bootstrapPort": ports.reserve(TCP, UDP),
-                  "legPortBase": 15400, "racePortBase": 15500, "tunnelPortBase": 15600,
+                  **control(root, ports),
+                  "clientPort": ports.reserve(TCP, UDP, ipv6=True),
+                  "fakeIP": True, "allocPort": stack.enter_context(plain_server(allocator)),
+                  "fakeip_exclusions": {"domain": ["real.test"], "domain_suffix": ["real.cn.test"]},
                   "routeFragments": {
                       "00-defaults.json": {"final": "proxy"},
                       "10-tailnet.json": {"rules": [{"domain_suffix": "ts.net", "outbound": "tailnet"}]},
@@ -75,134 +190,76 @@ def main():
                           {"domain_suffix": "example.test", "outbound": "proxy"},
                           {"domain_suffix": "blocked.test", "action": "reject"},
                       ]},
+                      "50-sets.json": {
+                          "rules": [{"rule_set": "domestic", "outbound": "direct"}],
+                          "rule_set": [{"type": "inline", "tag": "domestic", "rules": [
+                              {"domain_suffix": ".subdomain.test"}, {"domain": "in-set.test"}]}],
+                      },
                       "80-cn.json": {"rules": [{"domain_suffix": "cn.test", "outbound": "direct"}]},
                   }}
         port = config["frontPort"]
-
-        def ordered_query(name, tcp, invalid=False, winner=0):
-            gates = [(threading.Event(), threading.Event()) for _ in resolvers["cn"]]
-            for resolver, gate in zip(resolvers["cn"], gates):
-                resolver.gates[name.lower() + "."] = gate
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                result = executor.submit(query, port, name, tcp=tcp, timeout=20)
-                try:
-                    for arrived, _ in gates:
-                        assert arrived.wait(8), f"upstream received {name}"
-                    if invalid:
-                        rejected[name.lower()] = threading.Event()
-                        gates[0][1].set()
-                        assert rejected[name.lower()].wait(8), f"missing invalid reply: {name}"
-                        assert not result.done(), f"discarded response waits for the other upstream: {name}"
-                        gates[-1][1].set()
-                    else:
-                        gates[winner][1].set()
-                    return result.result(timeout=8)
-                finally:
-                    for _, release in gates:
-                        release.set()
-
-        with processes(args, config, root / "first", reservations=ports):
-            for winner in range(len(resolvers["cn"])):
-                name = f"winner-{winner}.cn.test"
-                for branch, resolver in enumerate(resolvers["cn"]):
-                    resolver.ipv4_by_name[name] = f"192.0.2.{50 + branch}"
-                assert marker(ordered_query(name, tcp=False, winner=winner)) == f"192.0.2.{50 + winner}", f"branch {winner} wins while the other branches are pending"
+        first = root / "first"
+        with processes(args, config, first, reservations=ports):
+            test_retry(port, resolvers["cn"])
+            test_local(config, resolvers["cn"] + resolvers["global"] + [tailnet, allocator], allocator)
+            assert {call["type"] for call in calls(resolvers["cn"][0], "records.cn.test")} == {15, 16, 33}
             cases = {"foo-123.test": 11, "FOO-234.TEST.": 11, "foo-abc.test": 22,
                      "www.foo-123.test": 22, "foox123.test": 22, "ordered-123.test": 22,
                      "override.example.test": 11, "www.example.test": 22,
                      "a.nested.example.test": 11, "a.deep.nested.example.test": 22,
                      "api.other.test": 11, "apixother.test": 22}
-            cases["regex-over-exact.test"] = 22
+            cases.update({"regex-over-exact.test": 22, "subdomain.test": 22,
+                          "a.subdomain.test": 11, "in-set.test": 11})
             for tcp in (False, True):
                 for domain, expected in cases.items():
                     assert marker(query(port, domain, tcp=tcp)) == f"192.0.2.{expected}", domain
-                for kind in ("A", "AAAA", "HTTPS", "MX", "TXT"):
-                    reply = query(port, "types.cn.test", kind, tcp=tcp)
-                    assert reply.rcode() == 0 and bool(reply.answer), f"{kind} routing"
-                for rcode in ("sf", "refused", "formerr", "badvers"):
-                    reply = ordered_query(f"{rcode}.{tcp}.cn.test", tcp, invalid=True)
-                    assert marker(reply) == "192.0.2.11", f"fast {rcode} must not win"
-                assert ordered_query(f"nx.{tcp}.cn.test", tcp).rcode() == 3, "NXDOMAIN qualifies"
-                reply = ordered_query(f"nodata.{tcp}.cn.test", tcp)
-                assert reply.rcode() == 0 and not reply.answer, "NODATA qualifies"
-                assert query(port, f"allfail-{tcp}.cn.test", tcp=tcp).rcode() == 2, "all fail -> SERVFAIL"
-            assert marker(query(port, "dual.cn.test", "AAAA", address="::1")) == "2001:db8::11", "IPv6 listener"
-            for domain in ("private.home.arpa", "1.0.0.10.in-addr.arpa", "blocked.test"):
-                assert query(port, domain).rcode() == 3, "private or blocked name"
-                assert not any(c["name"] == domain + "." for group in resolvers.values()
-                              for r in group for c in r.calls), "private name leaked"
-            assert marker(query(port, "machine.ts.net")) == "192.0.2.33", "Tailnet binding"
-            assert query(port, "ecs.cn.test", ecs=True).rcode() == 5, "client ECS refused"
-            barrier = threading.Barrier(len(resolvers["cn"]), timeout=4)
-            for resolver in resolvers["cn"]:
-                resolver.barriers["fanout.cn.test."] = barrier
-            assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "fanout answer"
-            arrivals = [[c for c in r.calls if c["name"] == "fanout.cn.test."] for r in resolvers["cn"]]
-            assert all(arrivals) and not barrier.broken, "all upstream branches start before any responds"
-            for resolver in resolvers["cn"]:
-                del resolver.barriers["fanout.cn.test."]
-            assert marker(query(port, "fanout.cn.test")) == "192.0.2.11", "repeat fanout answer"
-            assert marker(query(port, "isolation.test")) == "192.0.2.22", "global cache view"
-            assert marker(query(config["bootstrapPort"], "isolation.test")) == "192.0.2.11", "CN cache isolated"
             large_reply = query(port, "large.cn.test", "TXT", tcp=True)
-            assert large_reply.answer[0][0].strings == (b"x" * 200,) * 200, "large TCP response"
-            record_reply = query(port, "records.cn.test", "HTTPS")
-            records_cached = query(port, "records.cn.test", "HTTPS")
-            for reply in (record_reply, records_cached):
-                assert reply.rcode() == 0 and reply.answer, "HTTPS record response"
-            for _ in range(100):
-                events = read_events(root / "first/events.jsonl")
-                if sum(e["name"] == "records.cn.test" and e["identity"] == "dnsdist-client" and bool(e["message"].flags & 0x8000) for e in events) == 2:
-                    break
-                time.sleep(0.1)
-            responses = [e for e in events if e["message"].flags & 0x8000]
-            for name, source, group in (("records.cn.test", "upstream", "cn"), ("records.cn.test", "cache", "cn"),
-                                        ("private.home.arpa", "self", "private"), ("machine.ts.net", "upstream", "tailnet"),
-                                        ("ecs.cn.test", "self", "refused"), ("large.cn.test", "upstream", "cn")):
-                selected = [e for e in responses if e["name"] == name and e["identity"] == "dnsdist-client" and e["policy"].get("response_source") == source]
-                if not checks.expect(bool(selected), "client_log", (name, source)):
-                    continue
-                policy = selected[0]["policy"]
-                checks.expect(policy.get("group") == group and bool(policy.get("generation") and policy.get("rule")),
-                              "client_log", (name, source))
-                if name == "records.cn.test":
-                    expected = record_reply if source == "upstream" else records_cached
-                    for field in ("answer", "authority", "additional"):
-                        checks.expect([rr.to_text() for rr in getattr(selected[0]["message"], field)]
-                                      == [rr.to_text() for rr in getattr(expected, field)], "client_log", field)
-                elif name == "large.cn.test":
-                    checks.expect(selected[0]["message"].answer == large_reply.answer, "client_log", name)
-            # The stack has completed later queries and published its response
-            # records; inspect the specific names rather than unrelated totals.
-            for domain in ("private.home.arpa", "1.0.0.10.in-addr.arpa", "blocked.test"):
-                assert not any(c["name"] == domain + "." for group in resolvers.values()
-                              for r in group for c in r.calls), "private name leaked"
-            for resolver in resolvers["cn"]:
-                calls = [c for c in resolver.calls if c["name"] == "fanout.cn.test."]
-                assert all(c["ecs"] == ["ECS 0.0.0.0/0 scope/0"] for c in calls), "fixed ECS /0"
-                checks.expect(len(calls) == 1, "cache", resolver.branch)
-            legs = [e for e in responses if e["identity"] == "dnsdist-leg"]
-            checks.expect(rejected.keys() <= {e["name"] for e in legs if e["message"].rcode() != 0},
-                          "upstream_log", "discarded replies")
-            failed = [e for e in legs if e["name"] == "sf.false.cn.test"]
-            checks.expect({e["message"].rcode() for e in failed} == {0, 2}
-                          and {e["policy"].get("upstream", {}).get("protocol") for e in failed} == {"tls", "https"},
-                          "upstream_log", "SERVFAIL race")
-            query_events = [e for e in events if e["name"] == "records.cn.test" and e["identity"] == "dnsdist-client" and not (e["message"].flags & 0x8000)]
-            checks.expect(len(query_events) == 2, "client_log", "cache hit and miss")
+            assert large_reply.answer[0][0].strings == (b"x" * 200,) * 200
+            servers, pools = status(args, first)
+            assert len(servers) == 8 and set(pools) == {"cn", "global"}
+            for i, upstream in enumerate(groups["cn"]["upstreams"]):
+                assert servers["cn", i + 1][:4] == (
+                    f"dns-cn-{i}", upstream["protocol"], f"127.0.0.1:{upstream['port']}", "UP")
+            entries, hits, misses, retries = pools["cn"]
+            assert entries > 0 and hits > 0 and misses > 0 and retries == 13, pools
+            assert int(console(args, first, "flushAllCaches()")) == sum(stats[0] for stats in pools.values())
+            assert all(stats[0] == 0 for stats in status(args, first)[1].values())
+            assert marker(query(port, "healthy.false.cn.test")) == "192.0.2.11"
+            assert len(calls(resolvers["cn"][0], "healthy.false.cn.test")) == 2
 
-        # Changing policy and ECS restarts dnsdist, dropping all prior packet caches.
+            primary = resolvers["global"][0]
+            primary.offline = True
+            deadline = time.monotonic() + 15
+            for index in range(4):
+                assert query(port, f"failure-{index}.test").rcode() == dns.rcode.NOERROR
+            while status(args, first)[0]["global", 1][3] != "DOWN":
+                assert time.monotonic() < deadline, "lazy health check did not mark dead DoH DOWN"
+                time.sleep(0.2)
+            assert marker(query(port, "post-failure.test")) == "192.0.2.23"
+            primary.offline = False
+
         config["routeFragments"]["05-local.json"] = {"rules": [{"domain": "isolation.test", "outbound": "direct"}]}
         groups["cn"]["ecs4"] = "198.51.100.0/24"
+        groups["global"]["ecs4"] = "203.0.113.0/24"
         groups["cn"]["upstreams"][0]["serverName"] = "wrong.test"
-        with processes(args, config, root / "changed"):
-            before = len(resolvers["cn"][0].calls)
-            assert marker(query(port, "isolation.test")) == "192.0.2.11", "policy change clears cache"
-            assert marker(query(port, "tls.cn.test")) == "192.0.2.11", "valid TLS branch survives"
-            assert query(port, "large.cn.test", "TXT", tcp=True).answer == large_reply.answer, "large DoH response"
-            assert len(resolvers["cn"][0].calls) == before, "wrong TLS identity cannot resolve"
-            assert resolvers["cn"][1].calls[-1]["ecs"] == ["ECS 198.51.100.0/24 scope/0"], "new fixed ECS"
-        print(json.dumps({"success": True, "scope": "real dnsdist+dnsproxy, loopback DoT/HTTP2 DoH, policy/cache/faults"}))
+        with processes(args, config, root / "changed", ipv4_only=True):
+            for listener in (port, config["bootstrapPort"], config["clientPort"]):
+                reply = query(listener, "v4-only.test", "AAAA")
+                assert reply.rcode() == 0 and not reply.answer
+                assert query(listener, "blocked.test", "AAAA").rcode() == dns.rcode.NXDOMAIN
+            assert not calls(allocator, "v4-only.test")
+            assert marker(query(port, "isolation.test")) == "192.0.2.12"
+            assert marker(query(port, "tls.cn.test")) == "192.0.2.12"
+            assert not calls(resolvers["cn"][0], "tls.cn.test")
+            assert calls(resolvers["cn"][1], "tls.cn.test")[0]["ecs"] == ["ECS 198.51.100.0/24 scope/0"]
+            for _ in range(2):
+                assert marker(query(port, "sf.prefix.test")) == "192.0.2.23"
+            for resolver in resolvers["global"][:2]:
+                requests = calls(resolver, "sf.prefix.test")
+                assert len(requests) == 1 and requests[0]["ecs"] == ["ECS 203.0.113.0/24 scope/0"]
+            assert query(port, "large.cn.test", "TXT", tcp=True).answer == large_reply.answer
+        test_excluded(args, root, catalog["direct"] + catalog["proxy"], cert, groups["cn"]["upstreams"])
+        print(json.dumps({"success": True, "scope": "dnsdist, DoT/DoH, sequential failover, cache, FakeIP and exclusions"}))
 
 
 if __name__ == "__main__":

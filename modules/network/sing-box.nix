@@ -31,7 +31,7 @@ in
       secretFile = lib.mkOption {
         type = lib.types.str;
         default = "/usr/local/etc/sing-box/clash-secret";
-        description = "Runtime file containing the Clash API bearer token.";
+        description = "Optional Clash API token file. A missing or empty file selects a per-boot token.";
       };
     };
     providerFile = lib.mkOption {
@@ -60,7 +60,6 @@ in
     systemd.services.sing-box = {
       restartTriggers = [ config.security.pki.caBundle ];
       description = "Shared TCP/UDP splitting and explicit DNS transport tunnels";
-      wants = [ "site-dns.service" ];
       after = [
         "network.target"
         "site-dns.service"
@@ -71,6 +70,7 @@ in
       ];
       partOf = [ "site-network-policy.service" ];
       requires = [
+        "site-dns.service"
         "site-network-policy.service"
         "site-network-routing.service"
         "mullvad-daemon.service"
@@ -81,8 +81,7 @@ in
       ];
       unitConfig.RequiresMountsFor = [
         (builtins.dirOf cfg.providerFile)
-      ]
-      ++ lib.optional cfg.clash.enable (builtins.dirOf cfg.clash.secretFile);
+      ];
       serviceConfig = import ../../lib/service-hardening.nix // {
         DynamicUser = false;
         MemoryDenyWriteExecute = true;
@@ -96,7 +95,7 @@ in
           "wireguard-peer:/run/site-network/client.pub"
           "underlay:/run/site-network-policy/active-underlay.json"
         ]
-        ++ lib.optional cfg.clash.enable "clash-secret:${cfg.clash.secretFile}";
+        ++ lib.optional cfg.clash.enable "clash-secret:/run/site-network-policy/clash-secret";
         RuntimeDirectory = "sing-box";
         RuntimeDirectoryMode = "0700";
         StateDirectory = "sing-box";

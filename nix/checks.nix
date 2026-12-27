@@ -50,9 +50,6 @@ let
         ${mode.finish steps}
       ''
     );
-  collector = (pkgs.formats.json { }).generate "dns-collector.json" (
-    import ../lib/dns-collector.nix { }
-  );
   policy = pkgs.writeText "network-test-policy.json" (
     builtins.toJSON (import ../tests/fixtures/network-policy.nix { inherit (pkgs) lib; })
   );
@@ -428,9 +425,6 @@ rec {
           diagnostic = "Network policy CLI diagnostic differs";
           restart = "Policy reload restarted an unchanged proxy";
           cache = "DNS cache lookup repeated upstream queries";
-          client_log = "Client dnstap response or rule metadata differs";
-          upstream_log = "Upstream dnstap response or protocol differs";
-          purpose_log = "DNS purpose trace does not identify the observed exit";
         };
       }
       "network-protocol-tests"
@@ -456,8 +450,6 @@ rec {
         pkgs.sing-box
         (import ./route-regex.nix { inherit pkgs; })
         pkgs.dnsdist
-        pkgs.dnsproxy
-        pkgs.dns-collector
         pkgs.wireguard-tools
         pkgs.openssl
         (pkgs.writeShellScriptBin "network-test-nft" ''
@@ -469,8 +461,8 @@ rec {
         report=$out
         if [[ -d $out ]]; then report=$out/protocols; fi
         python3 -m tests.unit.test_network -v
-        python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} > "$report"
-        python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist --dnsproxy ${pkgs.dnsproxy}/bin/dnsproxy --dnscollector ${pkgs.dns-collector}/bin/go-dnscollector --collector-template ${collector} >> "$report"
+        python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist > "$report"
+        python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist >> "$report"
       '';
   desktop = import ../tests/desktop.nix {
     inherit pkgs userName;

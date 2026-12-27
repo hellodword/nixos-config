@@ -2,6 +2,7 @@
 import argparse
 import contextlib
 import fcntl
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -9,10 +10,16 @@ import pwd
 import secrets
 import signal
 import socket
+import ssl
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+from urllib.parse import urlsplit
+
+import boot_veto
+import dns_policy
 
 from run_excluded import excluded
 
@@ -35,20 +42,146 @@ def settings(policy):
     return json.loads(path.read_text()) if path.exists() else policy["upstreams"]
 
 
+def parse_server(value, known):
+    defaults = {"https": 443, "tls": 853, "tcp": 53, "udp": 53}
+    scheme, separator, location = value.partition("://")
+    if not separator:
+        scheme, location = "udp", value
+    try:
+        ip = ipaddress.ip_address(location)
+    except ValueError:
+        pass
+    else:
+        if ip.version == 6:
+            location = f"[{ip}]"
+    url = urlsplit(f"{scheme}://{location}")
+    host = url.hostname
+    if (scheme not in defaults or not host or url.username is not None or url.fragment
+            or url.port == 0 or (scheme != "https" and (url.path or url.query))):
+        raise ValueError("expected a DNS IP address or an https, tls, udp or tcp upstream")
+    port = url.port or defaults[scheme]
+    server = {"protocol": scheme, "port": port, "serverName": host}
+    if scheme == "https":
+        server["path"] = (url.path or "/dns-query") + ("?" + url.query if url.query else "")
+    try:
+        server["address"] = str(ipaddress.ip_address(host))
+    except ValueError:
+        if scheme not in {"https", "tls"}:
+            raise ValueError("plain DNS requires a numeric IP address") from None
+    else:
+        for entry in known:
+            if (entry["address"], entry["port"], entry["protocol"]) == (server["address"], port, scheme):
+                server["serverName"] = entry["serverName"]
+                break
+    return server
+
+
+def bootstrap_query(policy, server, query, ca_store):
+    address, port = server["address"], server["port"]
+    protocol = server["protocol"]
+    if protocol == "udp":
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as udp:
+            udp.settimeout(1)
+            udp.connect((address, port))
+            udp.send(query)
+            try:
+                wire = udp.recv(4096)
+            except TimeoutError:
+                pass
+            else:
+                if len(wire) >= 12 and not wire[2] & 2:
+                    return wire
+        # Retry a truncated or unanswered datagram over TCP.
+    if protocol == "https":
+        name = server["serverName"]
+        host = dns_policy.endpoint(name, port)
+        address = f"[{address}]" if ":" in address else address
+        return subprocess.run([
+            policy["curl"], "-q", "--fail", "--silent", "--max-time", "2", "--noproxy", "*",
+            "--cacert", ca_store, "--resolve", f"{host}:{address}",
+            "--header", "Content-Type: application/dns-message", "--header", "Accept: application/dns-message",
+            "--data-binary", "@-", f"https://{host}{server['path']}",
+        ], input=query, capture_output=True, check=True, timeout=3).stdout
+    with contextlib.ExitStack() as stack:
+        conn = stack.enter_context(socket.create_connection((address, port), timeout=2))
+        if protocol == "tls":
+            context = ssl.create_default_context(cafile=ca_store)
+            conn = stack.enter_context(context.wrap_socket(conn, server_hostname=server["serverName"]))
+        conn.sendall(struct.pack("!H", len(query)) + query)
+        size = int.from_bytes(boot_veto._recv_exact(conn, 2), "big")
+        return boot_veto._recv_exact(conn, size)
+
+
+def bootstrap_address(policy, host, ca_store):
+    if not policy["bootstrap"]:
+        return socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)[0][4][0]
+    for value in policy["bootstrap"]:
+        server = parse_server(value, policy["knownUpstreams"])
+        if "address" not in server:
+            raise ValueError("DNS bootstrap must use a numeric IP address")
+        txid, query = boot_veto.build_dns_query(host)
+        try:
+            wire = bootstrap_query(policy, server, query, ca_store)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if (not boot_veto.validate_dns_reply(wire, txid) or wire[4:6] != query[4:6]
+                or wire[12:len(query)].lower() != query[12:].lower()):
+            continue
+        offset = len(query)
+        for _ in range(int.from_bytes(wire[6:8], "big")):
+            offset = boot_veto._skip_dns_name(wire, offset)
+            kind, category, _, size = struct.unpack_from("!HHIH", wire, offset)
+            offset += 10
+            if (kind, category, size) == (1, 1, 4):
+                return socket.inet_ntoa(wire[offset:offset + size])
+            offset += size
+    raise ValueError("no DNS bootstrap server returned an address")
+
+
+def resolver_config(policy, address, upstreams, ca_store, port=53):
+    if not upstreams:
+        raise ValueError("at least one DNS upstream is required")
+    servers = []
+    resolved = {}
+    for index, value in enumerate(upstreams):
+        server = parse_server(value, policy["knownUpstreams"])
+        if "address" not in server:
+            host = server["serverName"]
+            if host not in resolved:
+                resolved[host] = bootstrap_address(policy, host, ca_store)
+            server["address"] = resolved[host]
+        target = dns_policy.endpoint(server["address"], server["port"])
+        servers.append(dns_policy.server_options("direct", f"dns-direct-{index}", index + 1,
+                                                server, target, ca_store))
+    lines = [
+        f"setLocal({dns_policy.lua(dns_policy.endpoint(address, port))})",
+        "setACL({'0.0.0.0/0'})", "setSecurityPollSuffix('')", "setRingBuffersSize(0)",
+        "setUDPTimeout(2)", dns_policy.POOL_RULES,
+        *dns_policy.render_pool("direct", servers),
+        "addAction(EDNSOptionRule(8), RCodeAction(DNSRCode.REFUSED))",
+    ]
+    if policy["tailnet"]:
+        lines.extend([
+            'newServer({address="100.100.100.100:53", name="dns-tailnet", pool="tailnet", healthCheckMode="up"})',
+            'addAction(SuffixMatchNodeRule({"ts.net"}), PoolAction("tailnet"))',
+        ])
+    lines.append('routeReal(AllRule(), "direct")')
+    return "\n".join(lines) + "\n"
+
+
 def resolver_command(policy, directory, address, upstreams):
     account = pwd.getpwnam(policy["user"])
-    config = directory / "resolver.json"
-    write_json(config, {
-        "listen-addrs": [address], "listen-ports": [53],
-        "upstream": upstreams + (["[/ts.net/]100.100.100.100"] if policy["tailnet"] else []),
-        "bootstrap": policy["bootstrap"], "upstream-mode": "parallel",
-        "cache": True, "cache-size": 1048576,
-    }, 0o640)
+    config = directory / "dnsdist.conf"
+    system_ca = "/etc/ssl/certs/ca-certificates.crt"
+    ca_store = system_ca if Path(system_ca).is_file() else policy["caStore"]
+    config.write_text(resolver_config(policy, address, upstreams, ca_store))
     os.chown(config, 0, account.pw_gid)
+    config.chmod(0o640)
     return [policy["setpriv"], f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
             "--clear-groups", "--pdeathsig=TERM", "--inh-caps=-all,+net_bind_service",
             "--ambient-caps=-all,+net_bind_service", "--bounding-set=-all,+net_bind_service",
-            policy["dnsproxy"], "--config-path", str(config)]
+            policy["dnsdist"], "--supervised", "--disable-syslog", "-C", str(config)]
 
 
 def ready(process, address):
