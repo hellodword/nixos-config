@@ -110,9 +110,135 @@ rec {
           shift
         done
       '';
+      execRecorder = pkgs.writeShellScriptBin "bwrap" ''
+        if [[ -n ''${BWRAP_TEST_ARGS_OUT:-} ]]; then
+          printf '%s\0' "$PPID" "$@" > "$BWRAP_TEST_ARGS_OUT"
+        fi
+        declare -A env_map=()
+        declare -A ro_binds=()
+        info_fd=""
+        while (( $# )); do
+          case $1 in
+            --) shift; break ;;
+            --info-fd) info_fd=$2; shift 2 ;;
+            --setenv) env_map["$2"]=$3; shift 3 ;;
+            --ro-bind) ro_binds["$3"]=$2; shift 3 ;;
+            --ro-bind-data) eval "exec ''${2}<&-"; shift 3 ;;
+            --bind|--dev-bind|--symlink) shift 3 ;;
+            --cap-drop|--tmpfs|--proc|--dev|--dir|--perms|--remount-ro|--chdir) shift 2 ;;
+            *) shift ;;
+          esac
+        done
+        if [[ -n $info_fd ]]; then
+          printf '{"child-pid": %d}\n' "$$" >&"$info_fd"
+          eval "exec ''${info_fd}>&-"
+        fi
+        rt=''${env_map[XDG_RUNTIME_DIR]:-}
+        if [[ -n ''${BWRAP_TEST_USE_BOUND_SOCKETS:-} && -n $rt ]]; then
+          if [[ -n ''${ro_binds["$rt/wayland-0"]:-} ]]; then
+            env_map[BWRAP_SANDBOX_WAYLAND_DISPLAY]=''${env_map[WAYLAND_DISPLAY]:-}
+            env_map[WAYLAND_DISPLAY]=''${ro_binds["$rt/wayland-0"]}
+          fi
+          if [[ -n ''${ro_binds["$rt/bus"]:-} ]]; then
+            env_map[BWRAP_SANDBOX_DBUS_ADDRESS]=''${env_map[DBUS_SESSION_BUS_ADDRESS]:-}
+            env_map[DBUS_SESSION_BUS_ADDRESS]="unix:path=''${ro_binds["$rt/bus"]}"
+          fi
+        fi
+        if [[ -n ''${BWRAP_TEST_SEALS_OUT:-} && ''${1:-} == *-bwrap-secret-env ]]; then
+          ${pkgs.python3}/bin/python3 -c '
+        import fcntl, json, sys
+        from pathlib import Path
+        fd = int(sys.argv[1])
+        seals = fcntl.fcntl(fd, fcntl.F_GET_SEALS)
+        Path(sys.argv[2]).write_text(json.dumps({"fd": fd, "seals": seals}))
+        ' "$2" "$BWRAP_TEST_SEALS_OUT"
+        fi
+        env_args=()
+        for k in "''${!env_map[@]}"; do
+          env_args+=("$k=''${env_map[$k]}")
+        done
+        exec ${pkgs.coreutils}/bin/env -i TINI_SUBREAPER=1 "''${env_args[@]}" "$@"
+      '';
       recordedPkgs = pkgs // {
         bubblewrap = recorder;
       };
+      execMockPkgs = pkgs // {
+        bubblewrap = execRecorder;
+      };
+      bwrapLib = import ./bwrap.nix { inherit pkgs; };
+      recordedBwrapLib = import ./bwrap.nix { pkgs = recordedPkgs; };
+      execMockBwrapLib = import ./bwrap.nix { pkgs = execMockPkgs; };
+      roFullRejects =
+        builtins.all
+          (
+            badOpts:
+            !(builtins.tryEval (
+              (bwrapLib (
+                {
+                  package = fixture;
+                  mode = "ro-full";
+                }
+                // badOpts
+              )).drvPath
+            )).success
+          )
+          [
+            { gpuDevices = true; }
+            { waylandSocket = true; }
+            { xwayland = true; }
+            { dbus = { }; }
+          ];
+      invalidConfigRejects =
+        builtins.all
+          (
+            badOpts:
+            !(builtins.tryEval (
+              (bwrapLib (
+                {
+                  package = fixture;
+                  mode = "scoped";
+                }
+                // badOpts
+              )).drvPath
+            )).success
+          )
+          [
+            {
+              dbus = {
+                unknownKey = true;
+              };
+            }
+            {
+              passEnvironment = [ "BW_SESSION" ];
+              secretEnvironment = [ "BW_SESSION" ];
+            }
+            {
+              extraEnvironment.BW_SESSION = "leak";
+              secretEnvironment = [ "BW_SESSION" ];
+            }
+            { appId = ""; }
+          ];
+      waylandTestHelper =
+        let
+          protocolXml = "${pkgs.wayland-protocols}/share/wayland-protocols/staging/security-context/security-context-v1.xml";
+        in
+        pkgs.runCommandCC "wayland-secctx-test-helper"
+          {
+            nativeBuildInputs = [ pkgs.buildPackages.wayland-scanner ];
+            buildInputs = [ pkgs.wayland ];
+          }
+          ''
+            wayland-scanner client-header ${protocolXml} security-context-v1-client-protocol.h
+            wayland-scanner server-header ${protocolXml} security-context-v1-server-protocol.h
+            wayland-scanner private-code ${protocolXml} security-context-v1-protocol.c
+            "$CC" -std=c11 -O2 -Wall -Wextra -Werror -I. \
+              ${../tests/fixtures/wayland_secctx_compositor.c} \
+              security-context-v1-protocol.c \
+              -lwayland-server -lwayland-client -o "$out"
+          '';
+      sandboxDbusSessionConf = pkgs.runCommandLocal "sandbox-test-dbus-session.conf" { } ''
+        sed '/\/etc\/dbus-1/d' ${pkgs.dbus}/share/dbus-1/session.conf > "$out"
+      '';
       devTools = import ./dev-tools.nix {
         inherit inputs;
         pkgs = recordedPkgs;
@@ -333,9 +459,89 @@ rec {
           toolWithTerminfo = pkgs.lib.getExe (toolFixture {
             extraEnvironment.TERMINFO_DIRS = "$CACHE/terminfo";
           });
+          inherit waylandTestHelper sandboxDbusSessionConf;
+          inherit (bwrapLib)
+            bwrapSecretEnv
+            bwrapDbusLaunch
+            bwrapXwaylandInit
+            waylandSecctxLaunch
+            immodulesCache
+            ;
+          mesa = pkgs.mesa;
+          tzdata = pkgs.tzdata;
+          xdgDbusProxy = "${pkgs.xdg-dbus-proxy}/bin/xdg-dbus-proxy";
+          xwaylandSatellite = "${pkgs.xwayland-satellite}/bin/xwayland-satellite";
+          fcitx5Gtk = pkgs.fcitx5-gtk;
+          dbusDaemon = "${pkgs.dbus}/bin/dbus-daemon";
+          gdbus = "${pkgs.glib}/bin/gdbus";
+          desktopPrimitives = {
+            gpu = pkgs.lib.getExe (recordedBwrapLib {
+              package = fixture;
+              mode = "scoped";
+              gpuDevices = true;
+            });
+            wayland = pkgs.lib.getExe (execMockBwrapLib {
+              package = fixture;
+              mode = "scoped";
+              waylandSocket = true;
+              audioSocket = true;
+              appId = "org.example.Probe";
+              instanceId = "inst-42";
+            });
+            dbus = pkgs.lib.getExe (execMockBwrapLib {
+              package = fixture;
+              mode = "scoped";
+              dbus = {
+                talk = [
+                  "org.fcitx.Fcitx5"
+                  "org.freedesktop.Notifications"
+                ];
+                own = [ "org.example.Probe" ];
+                portal = true;
+              };
+            });
+            secretEnv = pkgs.lib.getExe (execMockBwrapLib {
+              package = fixture;
+              mode = "hermetic";
+              secretEnvironment = [
+                "BW_SESSION"
+                "MULTI_LINE_SECRET"
+              ];
+            });
+            xwayland = pkgs.lib.getExe (recordedBwrapLib {
+              package = fixture;
+              mode = "scoped";
+              xwayland = true;
+              appId = "org.example.X11App";
+              rwBinds = [ "$TMPDIR" ];
+            });
+            xwaylandRwWork = pkgs.lib.getExe (recordedBwrapLib {
+              package = fixture;
+              mode = "rw-work";
+              xwayland = true;
+            });
+            desktopPackage = recordedBwrapLib.wrapDesktop {
+              package = fixture;
+              binaries = [ "sandbox-probe" ];
+              optionalBinaries = [
+                "optional"
+                "missing"
+              ];
+              libexecBinaries = [ "kdeconnectd" ];
+              optionalLibexecBinaries = [ "missing" ];
+              waylandSocket = true;
+              gpuDevices = true;
+              extraArgs = [ "two words" ];
+              binaryOverrides.kdeconnectd = {
+                waylandSocket = false;
+                extraArgs = [ "--daemon" ];
+              };
+            };
+          };
         }
       );
     in
+    assert roFullRejects && invalidConfigRejects;
     import ../tests/upgrade.nix
       {
         inherit pkgs;

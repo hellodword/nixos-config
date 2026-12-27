@@ -14,6 +14,7 @@ import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -550,6 +551,8 @@ source "$launcher" "$@"
             self.home / ".local/state/opencode",
             self.home / ".config/mozilla/firefox",
             self.home / ".cache/mozilla/firefox",
+            self.home / ".config/mozilla/firefox-direct",
+            self.home / ".cache/mozilla/firefox-direct",
             self.home / ".config/google-chrome",
             self.home / ".config/google-chrome-direct",
             self.home / ".cache/google-chrome-direct",
@@ -1100,6 +1103,654 @@ source "$@"
             self.assertTrue(exec_lines, f"Missing Exec= in {entry}")
             targets = {Path(shlex.split(line)[0]).resolve(strict=True) for line in exec_lines}
             self.assertEqual(targets, {executables[name] for name in entry_binaries}, (entry, exec_lines))
+
+    def _read_recorded_args(self, path):
+        raw = Path(path).read_bytes().decode()
+        parent, *argv = raw.removesuffix("\0").split("\0")
+        return int(parent), Arguments(argv)
+
+    def test_gpu_devices_and_driver_mounts(self):
+        wrapper = config["desktopPrimitives"]["gpu"]
+        script_text = Path(wrapper).read_text()
+        for snippet in (
+            "--dev-bind /dev/dri /dev/dri",
+            "/sys/dev/char /sys/devices",
+            "/run/opengl-driver /run/opengl-driver-32",
+        ):
+            self.assertIn(snippet, script_text)
+
+        pid, parent, argv = self.record(wrapper)
+        self.assertEqual(pid, parent)
+        args = Arguments(argv[:-2])
+        args.index("--ro-bind", config["mesa"], config["mesa"])
+        for path, flag in (
+            ("/dev/dri", "--dev-bind"),
+            ("/sys/dev/char", "--ro-bind"),
+            ("/sys/devices", "--ro-bind"),
+        ):
+            self.assertEqual((flag, path, path) in args.options, Path(path).is_dir(), path)
+        for path in ("/run/opengl-driver", "/run/opengl-driver-32"):
+            self.assertEqual(("--ro-bind", path, path) in args.options, Path(path).exists(), path)
+
+    def test_wayland_security_context_lifecycle_and_fail_closed(self):
+        wrapper = config["desktopPrimitives"]["wayland"]
+        helper = config["waylandTestHelper"]
+
+        # 1. Headless environment (WAYLAND_DISPLAY unset or socket absent): skips gracefully.
+        for headless_env in (
+            {k: v for k, v in self.env.items() if k != "WAYLAND_DISPLAY"},
+            self.env | {"WAYLAND_DISPLAY": "wayland-nonexistent"},
+        ):
+            args_file = self.home / "wl-headless-args"
+            out = invoke(
+                [wrapper, "-c", 'printf "%s" "${WAYLAND_DISPLAY:-unset}"'],
+                cwd=self.repo,
+                env=headless_env | {"BWRAP_TEST_ARGS_OUT": str(args_file)},
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(out, "unset")
+            _, headless_args = self._read_recorded_args(args_file)
+            self.assertNotIn("WAYLAND_DISPLAY", headless_args.env)
+            self.assertFalse(
+                any(op[0] == "--ro-bind" and op[2].endswith("/wayland-0") for op in headless_args.options)
+            )
+            args_file.unlink()
+
+        # 2. Fail-closed when compositor does not advertise wp_security_context_manager_v1.
+        no_secctx_sock = self.runtime / "wayland-nosecctx"
+        no_secctx_report = self.home / "wl-nosecctx.json"
+        with subprocess.Popen(
+            [helper, "--server", "--no-secctx", "--socket", str(no_secctx_sock), "--report", str(no_secctx_report)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as comp_bad:
+            try:
+                self.assertEqual(comp_bad.stdout.readline().strip(), "READY")
+                bad_args_file = self.home / "wl-bad-args"
+                failed = subprocess.run(
+                    [wrapper, "-c", "exit 0"],
+                    cwd=self.repo,
+                    env=self.env | {"WAYLAND_DISPLAY": "wayland-nosecctx", "BWRAP_TEST_ARGS_OUT": str(bad_args_file)},
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertNotEqual(failed.returncode, 0)
+                self.assertIn("wp_security_context_manager_v1", failed.stderr)
+                self.assertFalse(bad_args_file.exists())
+                self.assertEqual(list(self.runtime.glob("bwrap-runtime.*")), [])
+            finally:
+                comp_bad.terminate()
+                comp_bad.wait(timeout=5)
+        self.assertEqual(json.loads(no_secctx_report.read_text()), {"created": False})
+
+        # 3. End-to-end wp_security_context_v1 commit, roundtrip, client connect, and close_fd POLLHUP on exit.
+        host_wl = self.runtime / "wayland-host"
+        report_file = self.home / "wl-secctx-report.json"
+        with subprocess.Popen(
+            [
+                helper,
+                "--server",
+                "--exit-on-close",
+                "--socket",
+                str(host_wl),
+                "--report",
+                str(report_file),
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as comp:
+            try:
+                self.assertEqual(comp.stdout.readline().strip(), "READY")
+                args_file = self.home / "wl-live-args"
+                payload = (
+                    f'fds=$(ls /proc/self/fd | tr "\\n" ","); '
+                    f'probe=$({shlex.quote(helper)} --client-probe); '
+                    f'printf "%s\\n%s\\n%s\\n" "$BWRAP_SANDBOX_WAYLAND_DISPLAY" "$fds" "$probe"; '
+                    f'read -r _'
+                )
+                with subprocess.Popen(
+                    [wrapper, "-c", payload],
+                    cwd=self.repo,
+                    env=self.env
+                    | {
+                        "WAYLAND_DISPLAY": "wayland-host",
+                        "BWRAP_TEST_ARGS_OUT": str(args_file),
+                        "BWRAP_TEST_USE_BOUND_SOCKETS": "1",
+                    },
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as sandbox_proc:
+                    try:
+                        self.assertTrue(select.select([sandbox_proc.stdout], [], [], 10)[0])
+                        sandbox_wl_disp = sandbox_proc.stdout.readline().strip()
+                        open_fds_line = sandbox_proc.stdout.readline().strip()
+                        probe_json = json.loads(sandbox_proc.stdout.readline())
+
+                        self.assertEqual(sandbox_wl_disp, "wayland-0")
+                        self.assertTrue(probe_json["saw_shm"])
+                        # Nested security-context global must NOT be exposed to the sandboxed client.
+                        self.assertFalse(probe_json["saw_secctx"])
+                        # close_fd must remain open (no POLLHUP) while the sandbox is still running.
+                        self.assertIsNone(comp.poll(), "compositor saw premature close_fd POLLHUP")
+                        # Only stdio + opendir fd may exist inside payload (no leaked close_pipe[1]).
+                        payload_fds = [int(x) for x in open_fds_line.strip(",").split(",") if x]
+                        self.assertLessEqual(len(payload_fds), 4, payload_fds)
+
+                        parent_pid, args = self._read_recorded_args(args_file)
+                        self.assertEqual(parent_pid, sandbox_proc.pid)
+                        self.assertEqual(args.env["WAYLAND_DISPLAY"], "wayland-0")
+                        self.assertEqual(args.env["XDG_RUNTIME_DIR"], str(self.runtime))
+                        wl_binds = [
+                            op for op in args.options if op[0] == "--ro-bind" and op[2] == str(self.runtime / "wayland-0")
+                        ]
+                        self.assertEqual(len(wl_binds), 1)
+                        self.assertNotEqual(wl_binds[0][1], str(host_wl))
+                        self.assertNotIn(("--ro-bind", str(host_wl), str(host_wl)), args.options)
+                        self.assertLess(args.index("--tmpfs", self.runtime), args.index(*wl_binds[0]))
+                        self.assertLess(args.index(*wl_binds[0]), args.index("--remount-ro", self.runtime))
+                        # Audio sockets in the same masked runtime dir still mount properly.
+                        args.index("--ro-bind", self.runtime / "pipewire-0", self.runtime / "pipewire-0")
+
+                        sandbox_proc.stdin.write("done\n")
+                        sandbox_proc.stdin.flush()
+                        self.assertEqual(sandbox_proc.wait(timeout=10), 0)
+                    finally:
+                        if sandbox_proc.poll() is None:
+                            sandbox_proc.kill()
+                        sandbox_proc.stdin.close()
+
+                self.assertEqual(comp.wait(timeout=5), 0)
+                self.assertEqual(list(self.runtime.glob("bwrap-runtime.*")), [])
+            finally:
+                if comp.poll() is None:
+                    comp.terminate()
+                    comp.wait(timeout=5)
+
+        report = json.loads(report_file.read_text())
+        self.assertEqual(
+            report,
+            {
+                "created": True,
+                "sandbox_engine": "org.nixos-config.bwrap",
+                "app_id": "org.example.Probe",
+                "instance_id": "inst-42",
+                "committed": True,
+                "close_open_at_commit": True,
+                "close_open_during_client": True,
+                "close_hup_observed": True,
+                "accepted_clients": 1,
+            },
+        )
+
+    def test_dbus_proxy_filtering_and_fd_lifecycle(self):
+        wrapper = config["desktopPrimitives"]["dbus"]
+
+        # 1. Unset or dead session bus socket skips D-Bus proxy cleanly.
+        stale_sock = self.runtime / "stale-bus"
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.bind(str(stale_sock))
+        s.close()
+        for inactive_env in (
+            {k: v for k, v in self.env.items() if k != "DBUS_SESSION_BUS_ADDRESS"},
+            self.env | {"DBUS_SESSION_BUS_ADDRESS": f"unix:path={stale_sock},guid=00112233445566778899aabbccddeeff"},
+        ):
+            args_file = self.home / "dbus-inactive-args"
+            out = invoke(
+                [wrapper, "-c", 'printf "%s" "${DBUS_SESSION_BUS_ADDRESS:-unset}"'],
+                cwd=self.repo,
+                env=inactive_env | {"BWRAP_TEST_ARGS_OUT": str(args_file)},
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(out, "unset")
+            _, inactive_args = self._read_recorded_args(args_file)
+            self.assertNotIn("DBUS_SESSION_BUS_ADDRESS", inactive_args.env)
+            args_file.unlink()
+
+        # 2. Live dbus-daemon + xdg-dbus-proxy filtering and --fd teardown.
+        host_bus = self.runtime / "bus"
+        dbus_addr = f"unix:path={host_bus},guid=0123456789abcdef0123456789abcdef"
+        with subprocess.Popen(
+            [
+                config["dbusDaemon"],
+                "--config-file",
+                config["sandboxDbusSessionConf"],
+                "--address",
+                f"unix:path={host_bus}",
+                "--nofork",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        ) as daemon:
+            try:
+                deadline = time.monotonic() + 10
+                while not host_bus.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(host_bus.exists())
+
+                args_file = self.home / "dbus-live-args"
+                payload = 'printf "%s\\n%s\\n" "$BWRAP_SANDBOX_DBUS_ADDRESS" "$DBUS_SESSION_BUS_ADDRESS"; read -r _'
+                with subprocess.Popen(
+                    [wrapper, "-c", payload],
+                    cwd=self.repo,
+                    env=self.env
+                    | {
+                        "DBUS_SESSION_BUS_ADDRESS": dbus_addr,
+                        "BWRAP_TEST_ARGS_OUT": str(args_file),
+                        "BWRAP_TEST_USE_BOUND_SOCKETS": "1",
+                    },
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                ) as sandbox_proc:
+                    try:
+                        self.assertTrue(select.select([sandbox_proc.stdout], [], [], 10)[0])
+                        sandbox_bus_env = sandbox_proc.stdout.readline().strip()
+                        bound_bus_addr = sandbox_proc.stdout.readline().strip()
+                        self.assertEqual(sandbox_bus_env, f"unix:path={self.runtime / 'bus'}")
+                        proxy_sock_path = bound_bus_addr.removeprefix("unix:path=")
+                        self.assertNotEqual(proxy_sock_path, str(host_bus))
+                        self.assertTrue(Path(proxy_sock_path).is_socket())
+
+                        _, args = self._read_recorded_args(args_file)
+                        bus_bind = ("--ro-bind", proxy_sock_path, str(self.runtime / "bus"))
+                        self.assertIn(bus_bind, args.options)
+                        self.assertLess(args.index("--tmpfs", self.runtime), args.index(*bus_bind))
+                        self.assertLess(args.index(*bus_bind), args.index("--remount-ro", self.runtime))
+
+                        # Locate the live xdg-dbus-proxy child of sandbox_proc and check exact CLI args.
+                        proxy_pid = None
+                        proxy_cmdline = []
+                        for proc_entry in Path("/proc").iterdir():
+                            if not proc_entry.name.isdigit():
+                                continue
+                            try:
+                                cmdline = (proc_entry / "cmdline").read_bytes().decode().removesuffix("\0").split("\0")
+                            except OSError:
+                                continue
+                            if cmdline[:1] == [config["xdgDbusProxy"]] and proxy_sock_path in cmdline:
+                                proxy_pid = int(proc_entry.name)
+                                proxy_cmdline = cmdline
+                                break
+                        self.assertIsNotNone(proxy_pid, "xdg-dbus-proxy process not found")
+                        self.assertTrue(proxy_cmdline[1].startswith("--fd="), proxy_cmdline)
+                        self.assertEqual(proxy_cmdline[2:5], [dbus_addr, proxy_sock_path, "--filter"])
+                        for expected_rule in (
+                            "--talk=org.fcitx.Fcitx5",
+                            "--talk=org.freedesktop.Notifications",
+                            "--own=org.example.Probe",
+                            "--call=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/desktop",
+                            "--call=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/desktop/request/*",
+                            "--call=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/desktop/session/*",
+                            "--call=org.freedesktop.portal.Documents=*@/org/freedesktop/portal/documents",
+                            "--call=org.freedesktop.portal.Documents=*@/org/freedesktop/portal/documents/*",
+                            "--broadcast=org.freedesktop.portal.Desktop=org.freedesktop.portal.Settings.*@/org/freedesktop/portal/desktop",
+                            "--broadcast=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/desktop/request/*",
+                            "--broadcast=org.freedesktop.portal.Desktop=*@/org/freedesktop/portal/desktop/session/*",
+                        ):
+                            self.assertIn(expected_rule, proxy_cmdline)
+                        self.assertNotIn("--talk=org.freedesktop.secrets", proxy_cmdline)
+
+                        # Exercise live D-Bus policy enforcement through the proxy socket.
+                        proxy_client_env = self.env | {"DBUS_SESSION_BUS_ADDRESS": bound_bus_addr}
+                        gdbus = config["gdbus"]
+                        own_ok = subprocess.run(
+                            [
+                                gdbus, "call", "--session", "--dest", "org.freedesktop.DBus",
+                                "--object-path", "/org/freedesktop/DBus",
+                                "--method", "org.freedesktop.DBus.RequestName",
+                                "org.example.Probe", "0",
+                            ],
+                            env=proxy_client_env, capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertEqual(own_ok.returncode, 0, own_ok.stderr)
+
+                        # TALK-only name cannot be owned (AccessDenied); invisible name is hidden (ServiceUnknown).
+                        talk_own_denied = subprocess.run(
+                            [
+                                gdbus, "call", "--session", "--dest", "org.freedesktop.DBus",
+                                "--object-path", "/org/freedesktop/DBus",
+                                "--method", "org.freedesktop.DBus.RequestName",
+                                "org.fcitx.Fcitx5", "0",
+                            ],
+                            env=proxy_client_env, capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertNotEqual(talk_own_denied.returncode, 0)
+                        self.assertIn("AccessDenied", talk_own_denied.stderr)
+
+                        invisible_denied = subprocess.run(
+                            [
+                                gdbus, "call", "--session", "--dest", "org.freedesktop.DBus",
+                                "--object-path", "/org/freedesktop/DBus",
+                                "--method", "org.freedesktop.DBus.RequestName",
+                                "org.example.Forbidden", "0",
+                            ],
+                            env=proxy_client_env, capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertNotEqual(invisible_denied.returncode, 0)
+                        self.assertIn("ServiceUnknown", invisible_denied.stderr)
+
+                        portal_allowed = subprocess.run(
+                            [
+                                gdbus, "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+                                "--object-path", "/org/freedesktop/portal/desktop/request/1_2/token",
+                                "--method", "org.freedesktop.DBus.Peer.Ping",
+                            ],
+                            env=proxy_client_env, capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertNotIn("AccessDenied", portal_allowed.stderr)
+
+                        portal_blocked = subprocess.run(
+                            [
+                                gdbus, "call", "--session", "--dest", "org.freedesktop.portal.Desktop",
+                                "--object-path", "/org/freedesktop/portal/desktop/admin",
+                                "--method", "org.freedesktop.DBus.Peer.Ping",
+                            ],
+                            env=proxy_client_env, capture_output=True, text=True, timeout=5,
+                        )
+                        self.assertIn("AccessDenied", portal_blocked.stderr)
+
+                        sandbox_proc.stdin.write("done\n")
+                        sandbox_proc.stdin.flush()
+                        self.assertEqual(sandbox_proc.wait(timeout=10), 0)
+                    finally:
+                        if sandbox_proc.poll() is None:
+                            sandbox_proc.kill()
+                        sandbox_proc.stdin.close()
+
+                # xdg-dbus-proxy must already be terminated and reaped when the wrapper returns.
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(proxy_pid, 0)
+                self.assertEqual(list(self.runtime.glob("bwrap-runtime.*")), [])
+            finally:
+                daemon.terminate()
+                daemon.wait(timeout=5)
+
+    def test_sealed_memfd_secret_environment_injection(self):
+        wrapper = config["desktopPrimitives"]["secretEnv"]
+        secret_bw = "bw-ultra-secret-session-token-999"
+        secret_multi = "first line\nsecond=line with spaces"
+
+        # 1. Active secret variables: sealed memfd, absent from bwrap cmdline, FD closed before exec.
+        args_file = self.home / "secret-args"
+        seals_file = self.home / "secret-seals.json"
+        probe_script = (
+            'python3 -c \'import json, os; '
+            'fds = sorted(int(x) for x in os.listdir("/proc/self/fd")); '
+            'print(json.dumps({"bw": os.environ.get("BW_SESSION"), '
+            '"multi": os.environ.get("MULTI_LINE_SECRET"), "fds": fds}))\''
+        )
+        out = invoke(
+            [wrapper, "-c", f"PATH={shlex.quote(os.environ['PATH'])} {probe_script}"],
+            cwd=self.repo,
+            env=self.env
+            | {
+                "BW_SESSION": secret_bw,
+                "MULTI_LINE_SECRET": secret_multi,
+                "BWRAP_TEST_ARGS_OUT": str(args_file),
+                "BWRAP_TEST_SEALS_OUT": str(seals_file),
+            },
+            text=True,
+            timeout=10,
+        )
+        raw_bwrap_bytes = args_file.read_bytes()
+        self.assertNotIn(secret_bw.encode(), raw_bwrap_bytes)
+        self.assertNotIn(b"first line", raw_bwrap_bytes)
+        _, args = self._read_recorded_args(args_file)
+        self.assertNotIn("BW_SESSION", args.env)
+        self.assertNotIn("MULTI_LINE_SECRET", args.env)
+        self.assertEqual(args.command[0], config["bwrapSecretEnv"])
+        self.assertEqual(args.command[2], "--")
+
+        seals_info = json.loads(seals_file.read_text())
+        expected_seals = (
+            fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SEAL
+        )
+        self.assertEqual(seals_info["seals"] & expected_seals, expected_seals)
+
+        payload_state = json.loads(out)
+        self.assertEqual(payload_state["bw"], secret_bw)
+        self.assertEqual(payload_state["multi"], secret_multi)
+        # Only stdin(0), stdout(1), stderr(2), plus os.listdir's own dirfd(3) may exist.
+        self.assertNotIn(seals_info["fd"], [fd for fd in payload_state["fds"] if fd > 3])
+        self.assertLessEqual(len(payload_state["fds"]), 4, payload_state["fds"])
+
+        # 2. Unsealed memfd is rejected fail-closed by bwrap-secret-env.
+        unsealed_fd = os.memfd_create("unsealed-test", os.MFD_ALLOW_SEALING)
+        try:
+            os.write(unsealed_fd, b"BW_SESSION=forged\0")
+            os.lseek(unsealed_fd, 0, os.SEEK_SET)
+            rejected = subprocess.run(
+                [config["bwrapSecretEnv"], str(unsealed_fd), "--", "true"],
+                pass_fds=(unsealed_fd,),
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertIn("lacks required seals", rejected.stderr)
+        finally:
+            os.close(unsealed_fd)
+
+        # 3. When secret variables are unset on host, no trampoline is injected.
+        clean_env = {k: v for k, v in self.env.items() if k not in {"BW_SESSION", "MULTI_LINE_SECRET"}}
+        unset_args_file = self.home / "secret-unset-args"
+        invoke(
+            [wrapper, "-c", 'test -z "${BW_SESSION+x}"'],
+            cwd=self.repo,
+            env=clean_env | {"BWRAP_TEST_ARGS_OUT": str(unset_args_file)},
+            timeout=10,
+        )
+        _, unset_args = self._read_recorded_args(unset_args_file)
+        self.assertEqual(unset_args.command[0], config["tini"])
+
+    def test_private_xwayland_satellite_wrapper_and_init(self):
+        # 1. Verify bwrap wrapper contracts when xwayland = true (auto-enables waylandSocket, keeps /tmp private).
+        for key in ("xwayland", "xwaylandRwWork"):
+            wrapper = config["desktopPrimitives"][key]
+            _, _, argv = self.record(wrapper, cwd=self.repo)
+            args = Arguments(argv[:-2])
+            for flag in ("--bind", "--ro-bind"):
+                self.assertNotIn((flag, "/tmp", "/tmp"), args.options)
+            tmp_idx = args.index("--tmpfs", "/tmp")
+            self.assertEqual(args.options[tmp_idx - 1], ("--perms", "01777"))
+            for store_dep in (
+                config["xwaylandSatellite"],
+                config["fcitx5Gtk"],
+                config["immodulesCache"],
+                config["bwrapXwaylandInit"],
+            ):
+                store_root = str(Path(*Path(store_dep).parts[:4]))
+                args.index("--ro-bind", store_root, store_root)
+            self.assertEqual(
+                args.command[:9],
+                [
+                    config["tini"],
+                    "-g",
+                    "--",
+                    config["bwrapXwaylandInit"],
+                    "--satellite",
+                    config["xwaylandSatellite"],
+                    "--immodules-cache",
+                    config["immodulesCache"],
+                    "--",
+                ],
+            )
+        self.assertIn('"fcitx"', Path(config["immodulesCache"]).read_text())
+
+        # Also verify TMPDIR=/tmp under scoped rwBinds=["$TMPDIR"] never mounts host /tmp when xwayland=true.
+        old_tmp = self.env["TMPDIR"]
+        self.env["TMPDIR"] = "/tmp"
+        try:
+            _, _, argv = self.record(config["desktopPrimitives"]["xwayland"], cwd=self.repo)
+            xwl_tmp_args = Arguments(argv[:-2])
+            for flag in ("--bind", "--ro-bind"):
+                self.assertNotIn((flag, "/tmp", "/tmp"), xwl_tmp_args.options)
+        finally:
+            self.env["TMPDIR"] = old_tmp
+
+        # 2. Live bwrap-xwayland-init test: .X11-unix 01777, 16-byte MIT-MAGIC-COOKIE-1 .Xauthority,
+        # NOTIFY_SOCKET READY=1 wait, fixed DISPLAY/XAUTHORITY/GTK_IM_MODULE, and clean teardown.
+        xwl_tmp = self.home / "private-tmp"
+        xwl_tmp.mkdir(mode=0o700)
+        wl_dummy = self.runtime / "wayland-0"
+        wl_sock = self.enterContext(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        wl_sock.bind(str(wl_dummy))
+
+        sat_record = self.home / "satellite-record.json"
+        mock_sat = self.home / "mock-xwayland-satellite"
+        mock_sat.write_text(
+            f"#!{sys.executable}\n"
+            "import json, os, signal, socket, sys, time\n"
+            "from pathlib import Path\n"
+            f"record_path = Path({str(sat_record)!r})\n"
+            f"x11_sock_path = Path({str(xwl_tmp / '.X11-unix/X0')!r})\n"
+            "x11_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+            "if x11_sock_path.exists(): x11_sock_path.unlink()\n"
+            "x11_sock.bind(str(x11_sock_path))\n"
+            "x11_sock.listen(4)\n"
+            "time.sleep(0.05)\n"
+            "ready_ts = time.monotonic()\n"
+            "record_path.write_text(json.dumps({\n"
+            "    'pid': os.getpid(),\n"
+            "    'argv': sys.argv[1:],\n"
+            "    'xdg_runtime_dir': os.environ.get('XDG_RUNTIME_DIR'),\n"
+            "    'wayland_display': os.environ.get('WAYLAND_DISPLAY'),\n"
+            "    'wl_exists': (Path(os.environ['XDG_RUNTIME_DIR']) / os.environ['WAYLAND_DISPLAY']).exists(),\n"
+            "    'ready_ts': ready_ts,\n"
+            "}))\n"
+            "notify = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)\n"
+            "notify.sendto(b'READY=1\\n', os.environ['NOTIFY_SOCKET'])\n"
+            "notify.close()\n"
+            "signal.signal(signal.SIGTERM, lambda s, f: sys.exit(0))\n"
+            "while True: time.sleep(0.2)\n"
+        )
+        mock_sat.chmod(0o700)
+
+        cookies = []
+        for _ in range(2):
+            app_out = invoke(
+                [
+                    config["bwrapXwaylandInit"],
+                    "--satellite",
+                    str(mock_sat),
+                    "--immodules-cache",
+                    config["immodulesCache"],
+                    "--tmp-dir",
+                    str(xwl_tmp),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import json, os, time; print(json.dumps({"
+                    "'start_ts': time.monotonic(),"
+                    "'DISPLAY': os.environ.get('DISPLAY'),"
+                    "'XAUTHORITY': os.environ.get('XAUTHORITY'),"
+                    "'GTK_IM_MODULE': os.environ.get('GTK_IM_MODULE'),"
+                    "'GTK_IM_MODULE_FILE': os.environ.get('GTK_IM_MODULE_FILE'),"
+                    "'NIXOS_OZONE_WL': os.environ.get('NIXOS_OZONE_WL'),"
+                    "'WAYLAND_DISPLAY': os.environ.get('WAYLAND_DISPLAY'),"
+                    "'NOTIFY_SOCKET': os.environ.get('NOTIFY_SOCKET'),"
+                    "}))",
+                ],
+                cwd=self.repo,
+                env=self.env | {"WAYLAND_DISPLAY": "wayland-0", "NIXOS_OZONE_WL": "1"},
+                text=True,
+                timeout=10,
+            )
+            app_info = json.loads(app_out)
+            sat_info = json.loads(sat_record.read_text())
+
+            # Satellite was invoked with exact flags and torn down before bwrap-xwayland-init returned.
+            self.assertEqual(
+                sat_info["argv"],
+                [":0", "-nolisten", "local", "-nolisten", "tcp", "-auth", str(xwl_tmp / ".Xauthority")],
+            )
+            self.assertTrue(sat_info["wl_exists"])
+            self.assertNotEqual(sat_info["xdg_runtime_dir"], str(self.runtime))
+            self.assertGreaterEqual(app_info["start_ts"], sat_info["ready_ts"])
+            with self.assertRaises(ProcessLookupError):
+                os.kill(sat_info["pid"], 0)
+            self.assertEqual(list(xwl_tmp.glob(".xwls-*")), [])
+
+            # Verify .X11-unix mode 01777 and .Xauthority binary MIT-MAGIC-COOKIE-1 record.
+            self.assertEqual((xwl_tmp / ".X11-unix").stat().st_mode & 0o7777, 0o1777)
+            xauth_file = xwl_tmp / ".Xauthority"
+            self.assertEqual(xauth_file.stat().st_mode & 0o777, 0o600)
+            raw_xauth = xauth_file.read_bytes()
+            self.assertEqual(len(raw_xauth), 45)
+            (family,) = struct.unpack(">H", raw_xauth[:2])
+            self.assertEqual(family, 0xFFFF)
+            pos = 2
+            fields = []
+            for _ in range(4):
+                (flen,) = struct.unpack(">H", raw_xauth[pos : pos + 2])
+                pos += 2
+                fields.append(raw_xauth[pos : pos + flen])
+                pos += flen
+            self.assertEqual(pos, len(raw_xauth))
+            addr_b, num_b, name_b, cookie_b = fields
+            self.assertEqual((addr_b, num_b, name_b, len(cookie_b)), (b"", b"0", b"MIT-MAGIC-COOKIE-1", 16))
+            cookies.append(cookie_b)
+
+            # Verify fixed application environment.
+            self.assertEqual(app_info["DISPLAY"], f"unix:{xwl_tmp / '.X11-unix/X0'}")
+            self.assertEqual(app_info["XAUTHORITY"], str(xauth_file))
+            self.assertEqual(app_info["GTK_IM_MODULE"], "fcitx")
+            self.assertEqual(app_info["GTK_IM_MODULE_FILE"], config["immodulesCache"])
+            self.assertIsNone(app_info["NIXOS_OZONE_WL"])
+            self.assertIsNone(app_info["WAYLAND_DISPLAY"])
+            self.assertIsNone(app_info["NOTIFY_SOCKET"])
+
+        self.assertNotEqual(cookies[0], cookies[1])
+
+    def test_bwrap_desktop_package_wrapper(self):
+        original = Path(config["fixture"])
+        output = Path(config["desktopPrimitives"]["desktopPackage"])
+        descriptors = {
+            "share/applications/probe.desktop": [
+                f'Exec="{output}/bin/sandbox-probe" --open %U',
+                f"TryExec={output}/bin/optional",
+                "Exec=/other/bin/sandbox-probe %F",
+            ],
+            "etc/xdg/autostart/probe.desktop": [
+                f"Exec={output}/libexec/kdeconnectd --autostart",
+                f"TryExec={output}/libexec/kdeconnectd",
+            ],
+            "share/dbus-1/services/probe.service": [f'Exec="{output}/libexec/kdeconnectd" --dbus'],
+        }
+        for rel_path, expected in descriptors.items():
+            self.assertFalse((output / rel_path).is_symlink())
+            for line in expected:
+                self.assertIn(line, (output / rel_path).read_text().splitlines())
+            self.assertNotIn(str(output), (original / rel_path).read_text())
+        self.assertFalse((output / "bin/missing").exists())
+        self.assertFalse((output / "libexec/missing").exists())
+
+        _, _, probe_argv = self.record(output / "bin/sandbox-probe", "arg1")
+        probe_args = Arguments(probe_argv[:-2])
+        self.assertEqual(
+            probe_args.command,
+            [config["tini"], "-g", "--", f"{original}/bin/sandbox-probe", "two words", "arg1"],
+        )
+        self.assertEqual(probe_args.env["TZDIR"], f"{config['tzdata']}/share/zoneinfo")
+        probe_args.index("--ro-bind", config["mesa"], config["mesa"])
+        self.assertIn("wayland-secctx-launch", (output / "bin/sandbox-probe").read_text())
+
+        # Per-binary override disabled waylandSocket and changed extraArgs on libexec/kdeconnectd.
+        self.assertNotIn("wayland-secctx-launch", (output / "libexec/kdeconnectd").read_text())
+        _, _, daemon_argv = self.record(output / "libexec/kdeconnectd", "run")
+        daemon_args = Arguments(daemon_argv[:-2])
+        self.assertEqual(
+            daemon_args.command,
+            [config["tini"], "-g", "--", f"{original}/libexec/kdeconnectd", "--daemon", "run"],
+        )
 
     def test_live_namespaces(self):
         probe = subprocess.run(["unshare", "--user", "true"], env=os.environ | {"LC_ALL": "C"},

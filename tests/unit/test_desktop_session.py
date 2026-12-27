@@ -151,6 +151,76 @@ class BwrapExecTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 7, result.stderr)
 
+    def test_supervisor_hold_fd_cleanup_dir_and_secret_env(self):
+        if not self.compiler:
+            self.skipTest("gcc unavailable")
+        with tempfile.TemporaryDirectory(prefix="bwrap-exec-ext-") as tmp:
+            tmp_path = Path(tmp)
+            trampoline = tmp_path / "bwrap-secret-env"
+            subprocess.run(
+                [
+                    self.compiler,
+                    "-std=c11",
+                    "-O2",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    str(ROOT / "scripts/devtools/bwrap-secret-env.c"),
+                    "-o",
+                    str(trampoline),
+                ],
+                check=True,
+            )
+            cleanup_dir = tmp_path / "cleanup"
+            cleanup_dir.mkdir(mode=0o700)
+            (cleanup_dir / "wayland-0").write_text("sock")
+
+            r_fd, w_fd = os.pipe()
+            self.addCleanup(lambda: os.close(r_fd))
+
+            fake_bwrap = tmp_path / "fake-bwrap"
+            fake_bwrap.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "info_fd = int(sys.argv[sys.argv.index('--info-fd') + 1])\n"
+                "os.write(info_fd, f'{{\"child-pid\": {os.getpid()}}}\\n'.encode())\n"
+                "os.close(info_fd)\n"
+                "sep = sys.argv.index('--')\n"
+                "cmd = sys.argv[sep + 1:]\n"
+                "os.execv(cmd[0], cmd)\n"
+            )
+            fake_bwrap.chmod(0o700)
+
+            env = os.environ | {"BW_SESSION": "unit-secret-val"}
+            result = subprocess.run(
+                [
+                    str(self.binary),
+                    "--cleanup-dir",
+                    str(cleanup_dir),
+                    "--hold-fd",
+                    str(w_fd),
+                    "--secret-trampoline",
+                    str(trampoline),
+                    "--secret-env",
+                    "BW_SESSION",
+                    str(fake_bwrap),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    f"import json, os; print(json.dumps({{'bw': os.environ.get('BW_SESSION'), 'has_hold_fd': {w_fd} in [int(x) for x in os.listdir('/proc/self/fd')]}}))",
+                ],
+                pass_fds=(w_fd,),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            os.close(w_fd)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout), {"bw": "unit-secret-val", "has_hold_fd": False})
+            self.assertFalse(cleanup_dir.exists())
+            self.assertEqual(os.read(r_fd, 1), b"")
+
 
 class SandboxPolicyAndSupervisionTests(unittest.TestCase):
     def _run_sandbox_recording(self, policy_overrides, *, cwd, in_repo=False):

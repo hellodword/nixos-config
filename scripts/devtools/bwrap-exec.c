@@ -1,4 +1,5 @@
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <err.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -9,15 +10,26 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/pidfd.h>
 #include <sys/prctl.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static const int signals[] = {SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGWINCH, SIGCHLD};
 #define SIGNAL_COUNT (sizeof(signals) / sizeof(signals[0]))
+#define REQUIRED_SEALS (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
+
+struct supervisor_resources {
+    const char *cleanup_dir;
+    int *hold_fds;
+    size_t hold_fd_count;
+    pid_t *reap_pids;
+    size_t reap_pid_count;
+};
 
 static void set_handlers(void (*handler)(int))
 {
@@ -36,7 +48,185 @@ static void die_with_parent(pid_t parent)
         _exit(128 + SIGKILL);
 }
 
-static void exec_bwrap(int argc, char **argv, int info_fd, const sigset_t *original_mask)
+static void append_int(int **items, size_t *count, int value)
+{
+    for (size_t i = 0; i < *count; i++)
+        if ((*items)[i] == value)
+            return;
+    int *grown = realloc(*items, (*count + 1) * sizeof(**items));
+    if (!grown)
+        err(1, "realloc");
+    grown[*count] = value;
+    *items = grown;
+    (*count)++;
+}
+
+static void append_pid(pid_t **items, size_t *count, pid_t value)
+{
+    for (size_t i = 0; i < *count; i++)
+        if ((*items)[i] == value)
+            return;
+    pid_t *grown = realloc(*items, (*count + 1) * sizeof(**items));
+    if (!grown)
+        err(1, "realloc");
+    grown[*count] = value;
+    *items = grown;
+    (*count)++;
+}
+
+static int parse_fd_number(const char *raw)
+{
+    char *end = NULL;
+    errno = 0;
+    long fd = strtol(raw, &end, 10);
+    if (errno || !end || *end != '\0' || fd < 3 || fd > INT_MAX)
+        errx(2, "invalid fd number: %s", raw);
+    int flags = fcntl((int)fd, F_GETFD);
+    if (flags < 0)
+        err(1, "fcntl(F_GETFD, %ld)", fd);
+    if (fcntl((int)fd, F_SETFD, flags | FD_CLOEXEC) < 0)
+        err(1, "fcntl(F_SETFD, %ld)", fd);
+    return (int)fd;
+}
+
+static void parse_env_int_list(const char *var, bool is_fd, int **fds, size_t *fd_count,
+                               pid_t **pids, size_t *pid_count)
+{
+    const char *raw = getenv(var);
+    if (!raw || !*raw) {
+        unsetenv(var);
+        return;
+    }
+    char *copy = strdup(raw);
+    if (!copy)
+        err(1, "strdup");
+    unsetenv(var);
+    char *save = NULL;
+    for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+        if (!*tok)
+            continue;
+        if (is_fd) {
+            append_int(fds, fd_count, parse_fd_number(tok));
+        } else {
+            char *end = NULL;
+            errno = 0;
+            long pid = strtol(tok, &end, 10);
+            if (errno || !end || *end != '\0' || pid <= 1 || pid > INT_MAX)
+                errx(2, "invalid pid in %s: %s", var, tok);
+            append_pid(pids, pid_count, (pid_t)pid);
+        }
+    }
+    free(copy);
+}
+
+static void cleanup_flat_dir(const char *path)
+{
+    if (!path || !*path)
+        return;
+    DIR *dir = opendir(path);
+    if (!dir)
+        return;
+    int dfd = dirfd(dir);
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+            continue;
+        (void)unlinkat(dfd, ent->d_name, 0);
+    }
+    closedir(dir);
+    (void)rmdir(path);
+}
+
+static long long monotonic_ms(void)
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return 0;
+    return (long long)ts.tv_sec * 1000LL + ts.tv_nsec / 1000000LL;
+}
+
+static void release_resources(struct supervisor_resources *res)
+{
+    for (size_t i = 0; i < res->hold_fd_count; i++) {
+        if (res->hold_fds[i] >= 0) {
+            close(res->hold_fds[i]);
+            res->hold_fds[i] = -1;
+        }
+    }
+    if (res->reap_pid_count > 0) {
+        long long deadline = monotonic_ms() + 2000;
+        for (size_t i = 0; i < res->reap_pid_count; i++) {
+            pid_t target = res->reap_pids[i];
+            if (target <= 1)
+                continue;
+            for (;;) {
+                int st;
+                pid_t r = waitpid(target, &st, WNOHANG);
+                if (r == target || (r < 0 && errno == ECHILD))
+                    break;
+                if (r < 0 && errno != EINTR)
+                    break;
+                if (monotonic_ms() >= deadline) {
+                    (void)kill(target, SIGKILL);
+                    while (waitpid(target, &st, 0) < 0 && errno == EINTR) {
+                    }
+                    break;
+                }
+                struct timespec nap = {.tv_sec = 0, .tv_nsec = 5 * 1000 * 1000};
+                nanosleep(&nap, NULL);
+            }
+        }
+    }
+    cleanup_flat_dir(res->cleanup_dir);
+}
+
+static void write_all(int fd, const void *buf, size_t len)
+{
+    const char *p = buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t n = write(fd, p + done, len - done);
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            err(1, "write(secret memfd)");
+        }
+        done += (size_t)n;
+    }
+}
+
+static int build_secret_memfd(const char *const *keys, size_t key_count)
+{
+    if (key_count == 0)
+        return -1;
+    int mfd = -1;
+    for (size_t i = 0; i < key_count; i++) {
+        const char *key = keys[i];
+        const char *val = getenv(key);
+        if (!val)
+            continue;
+        if (mfd < 0) {
+            mfd = memfd_create("bwrap-secret-env", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+            if (mfd < 0)
+                err(1, "memfd_create");
+        }
+        write_all(mfd, key, strlen(key));
+        write_all(mfd, "=", 1);
+        write_all(mfd, val, strlen(val) + 1);
+        if (unsetenv(key) < 0)
+            err(1, "unsetenv(%s)", key);
+    }
+    if (mfd >= 0) {
+        if (lseek(mfd, 0, SEEK_SET) < 0)
+            err(1, "lseek(secret memfd)");
+        if (fcntl(mfd, F_ADD_SEALS, REQUIRED_SEALS) < 0)
+            err(1, "fcntl(F_ADD_SEALS)");
+    }
+    return mfd;
+}
+
+static void exec_bwrap(int bwrap_argc, char **bwrap_argv, int info_fd, int secret_mfd,
+                       const char *secret_trampoline, const sigset_t *original_mask)
 {
     if (setpgid(0, 0) < 0)
         err(1, "setpgid");
@@ -46,16 +236,51 @@ static void exec_bwrap(int argc, char **argv, int info_fd, const sigset_t *origi
     set_handlers(SIG_DFL);
     if (fcntl(info_fd, F_SETFD, 0) < 0)
         err(1, "fcntl(info_fd)");
+    if (secret_mfd >= 0 && fcntl(secret_mfd, F_SETFD, 0) < 0)
+        err(1, "fcntl(secret_mfd)");
 
-    char fd[32];
+    char fd[32], secret_fd[32];
     snprintf(fd, sizeof(fd), "%d", info_fd);
-    char **args = calloc((size_t)argc + 2, sizeof(*args));
+    if (secret_mfd >= 0)
+        snprintf(secret_fd, sizeof(secret_fd), "%d", secret_mfd);
+
+    size_t extra = 2 + (secret_mfd >= 0 ? 3 : 0);
+    char **args = calloc((size_t)bwrap_argc + extra + 1, sizeof(*args));
     if (!args)
         err(1, "calloc");
-    args[0] = argv[1];
-    args[1] = "--info-fd";
-    args[2] = fd;
-    memcpy(args + 3, argv + 2, ((size_t)argc - 1) * sizeof(*args));
+
+    size_t dst = 0;
+    args[dst++] = bwrap_argv[0];
+    args[dst++] = "--info-fd";
+    args[dst++] = fd;
+
+    bool injected = secret_mfd < 0;
+    bool skip_setenv = false;
+    int skip_count = 0;
+    for (int i = 1; i < bwrap_argc; i++) {
+        args[dst++] = bwrap_argv[i];
+        if (skip_count > 0) {
+            skip_count--;
+            continue;
+        }
+        if (!injected) {
+            if (strcmp(bwrap_argv[i], "--setenv") == 0) {
+                skip_setenv = true;
+                skip_count = 2;
+                continue;
+            }
+            (void)skip_setenv;
+            if (strcmp(bwrap_argv[i], "--") == 0) {
+                args[dst++] = (char *)secret_trampoline;
+                args[dst++] = secret_fd;
+                args[dst++] = "--";
+                injected = true;
+            }
+        }
+    }
+    if (!injected)
+        errx(2, "missing -- command separator for secret environment injection");
+    args[dst] = NULL;
 
     if (sigprocmask(SIG_SETMASK, original_mask, NULL) < 0)
         err(1, "sigprocmask");
@@ -225,8 +450,68 @@ static void forward(int child_fd, pid_t child, int sig, bool as_pid_1)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2)
-        errx(2, "usage: bwrap-exec BWRAP [OPTION...] -- COMMAND [ARG...]");
+    struct supervisor_resources res = {0};
+    char *env_cleanup = NULL;
+    const char *raw_cleanup = getenv("BWRAP_EXEC_CLEANUP_DIR");
+    if (raw_cleanup && *raw_cleanup) {
+        env_cleanup = strdup(raw_cleanup);
+        if (!env_cleanup)
+            err(1, "strdup");
+        res.cleanup_dir = env_cleanup;
+    }
+    unsetenv("BWRAP_EXEC_CLEANUP_DIR");
+    parse_env_int_list("BWRAP_EXEC_HOLD_FDS", true, &res.hold_fds, &res.hold_fd_count,
+                       &res.reap_pids, &res.reap_pid_count);
+    parse_env_int_list("BWRAP_EXEC_REAP_PIDS", false, &res.hold_fds, &res.hold_fd_count,
+                       &res.reap_pids, &res.reap_pid_count);
+
+    const char *secret_trampoline = NULL;
+    const char **secret_keys = NULL;
+    size_t secret_key_count = 0;
+
+    int opt_idx = 1;
+    while (opt_idx < argc && strncmp(argv[opt_idx], "--", 2) == 0) {
+        const char *opt = argv[opt_idx];
+        if (strcmp(opt, "--cleanup-dir") == 0 && opt_idx + 1 < argc) {
+            res.cleanup_dir = argv[opt_idx + 1];
+            opt_idx += 2;
+        } else if (strcmp(opt, "--hold-fd") == 0 && opt_idx + 1 < argc) {
+            append_int(&res.hold_fds, &res.hold_fd_count, parse_fd_number(argv[opt_idx + 1]));
+            opt_idx += 2;
+        } else if (strcmp(opt, "--reap-pid") == 0 && opt_idx + 1 < argc) {
+            char *end = NULL;
+            errno = 0;
+            long pid = strtol(argv[opt_idx + 1], &end, 10);
+            if (errno || !end || *end != '\0' || pid <= 1 || pid > INT_MAX)
+                errx(2, "invalid --reap-pid: %s", argv[opt_idx + 1]);
+            append_pid(&res.reap_pids, &res.reap_pid_count, (pid_t)pid);
+            opt_idx += 2;
+        } else if (strcmp(opt, "--secret-trampoline") == 0 && opt_idx + 1 < argc) {
+            secret_trampoline = argv[opt_idx + 1];
+            opt_idx += 2;
+        } else if (strcmp(opt, "--secret-env") == 0 && opt_idx + 1 < argc) {
+            const char **grown = realloc(secret_keys, (secret_key_count + 1) * sizeof(*secret_keys));
+            if (!grown)
+                err(1, "realloc");
+            grown[secret_key_count++] = argv[opt_idx + 1];
+            secret_keys = grown;
+            opt_idx += 2;
+        } else {
+            errx(2, "unknown bwrap-exec option: %s", opt);
+        }
+    }
+
+    int bwrap_argc = argc - opt_idx;
+    char **bwrap_argv = argv + opt_idx;
+    if (bwrap_argc < 1) {
+        release_resources(&res);
+        errx(2, "usage: bwrap-exec [SUPERVISOR_OPTION...] BWRAP [OPTION...] -- COMMAND [ARG...]");
+    }
+    if (secret_key_count > 0 && !secret_trampoline) {
+        release_resources(&res);
+        errx(2, "--secret-env requires --secret-trampoline");
+    }
+
     sigset_t mask, original_mask, pending;
     sigemptyset(&mask);
     sigemptyset(&pending);
@@ -237,19 +522,23 @@ int main(int argc, char **argv)
     set_handlers(SIG_DFL);
 
     // The wrapper puts --die-with-parent first when it requests this contract.
-    bool linked = argc > 2 && strcmp(argv[2], "--die-with-parent") == 0;
+    bool linked = bwrap_argc > 1 && strcmp(bwrap_argv[1], "--die-with-parent") == 0;
     bool as_pid_1 = false;
-    for (int i = 2; i < argc && strcmp(argv[i], "--") != 0; i++) {
+    for (int i = 1; i < bwrap_argc && strcmp(bwrap_argv[i], "--") != 0; i++) {
         // The generated wrapper passes arbitrary environment values before --.
-        if (strcmp(argv[i], "--setenv") == 0) {
+        if (strcmp(bwrap_argv[i], "--setenv") == 0) {
             i += 2;
-        } else if (strcmp(argv[i], "--as-pid-1") == 0) {
+        } else if (strcmp(bwrap_argv[i], "--as-pid-1") == 0) {
             as_pid_1 = true;
             break;
         }
     }
     if (linked)
         die_with_parent(getppid());
+
+    int secret_mfd = build_secret_memfd(secret_keys, secret_key_count);
+    free(secret_keys);
+
     int info_pipe[2];
     if (pipe2(info_pipe, O_CLOEXEC) < 0)
         err(1, "pipe2");
@@ -264,9 +553,11 @@ int main(int argc, char **argv)
     if (bwrap == 0) {
         if (linked)
             die_with_parent(supervisor);
-        exec_bwrap(argc, argv, info_pipe[1], &original_mask);
+        exec_bwrap(bwrap_argc, bwrap_argv, info_pipe[1], secret_mfd, secret_trampoline, &original_mask);
     }
     close(info_pipe[1]);
+    if (secret_mfd >= 0)
+        close(secret_mfd);
 
     struct pollfd fds[] = {{info_pipe[0], POLLIN, 0}, {signal_fd, POLLIN, 0}};
     char info[4096];
@@ -297,6 +588,7 @@ int main(int argc, char **argv)
                     parsed = true;
                     used = 0;
                 } else if (used == sizeof(info) - 1) {
+                    release_resources(&res);
                     errx(1, "missing child-pid in bwrap info");
                 }
             }
@@ -327,6 +619,10 @@ int main(int argc, char **argv)
         if (reaped < 0)
             err(1, "waitpid");
         if (reaped == bwrap) {
+            release_resources(&res);
+            free(env_cleanup);
+            free(res.hold_fds);
+            free(res.reap_pids);
             if (WIFEXITED(status))
                 return WEXITSTATUS(status);
             if (WIFSIGNALED(status))
