@@ -266,7 +266,10 @@ in
             def probe(last):
                 code, reply = client.execute(f"tailscale ping {options} {peer4} 2>&1")
                 assert code in (0, 1), code
-                if code == 1 and reply.strip() in ("no matching peer", "unknown peer"):
+                if not last and code == 1 and (
+                    reply.strip() in ("no matching peer", "unknown peer")
+                    or reply.strip().startswith("unexpected state: ")
+                ):
                     return False
                 lines = reply.splitlines()
                 assert lines, reply
