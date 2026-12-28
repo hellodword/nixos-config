@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Fetch and validate a certificate bundle before publishing its atomic pair."""
 import argparse
+import fcntl
 import hashlib
 import json
 import os
@@ -69,21 +70,22 @@ def refresh(request_file, state, ca_file):
     bundle = json.loads(raw)
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     current = state / "current"
-    checkend = "604800" if current.is_symlink() and intact_bundle(current) else "0"
-    with tempfile.TemporaryDirectory(prefix=".candidate-", dir=state) as temp:
+    with (state / ".lock").open("a") as lock, tempfile.TemporaryDirectory(prefix=".candidate-", dir=state) as temp:
         candidate = Path(temp)
         cert, key = candidate / "tls.crt", candidate / "tls.key"
         cert.write_text(bundle["certificate"])
         key.write_text(bundle["key"])
         cert.chmod(0o600)
         key.chmod(0o600)
-        check("x509", "-in", str(cert), "-checkend", checkend, "-noout")
         for name in settings.get("names", [settings["serverName"]]):
             check("verify", "-CAfile", str(ca_file), "-untrusted", str(cert), "-verify_hostname", name, str(cert))
         if check("x509", "-in", str(cert), "-pubkey", "-noout") != check("pkey", "-in", str(key), "-pubout"):
             raise ValueError("certificate and private key do not match")
         identity = hashlib.sha256(cert.read_bytes() + key.read_bytes()).hexdigest()
         destination = state / identity
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        checkend = "604800" if current.is_symlink() and intact_bundle(current) else "0"
+        check("x509", "-in", str(cert), "-checkend", checkend, "-noout")
         destination_intact = not destination.is_symlink() and intact_bundle(destination)
         old_target = current.readlink() if current.is_symlink() else None
         if old_target == Path(identity) and destination_intact:

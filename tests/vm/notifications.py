@@ -178,8 +178,12 @@ def exercise_notifications(machine, upstream, python, checks):
     machine.wait_for_unit("docker-site-apprise.service")
     machine.wait_for_unit("docker-site-bark.service")
     wait_for_notifications(machine, python, timeout=180)
-
-    event_count = 0
+    machine.wait_until_succeeds(
+        "curl --noproxy '*' --max-time 5 -fsS --resolve api.push.apple.com:443:192.168.1.2 "
+        "--data '{}' https://api.push.apple.com/fixture-health",
+        timeout=30,
+    )
+    event_count = int(upstream.succeed("wc -l < /run/notification-fixture/events.jsonl"))
 
     def send(arguments, channel, statuses):
         nonlocal event_count

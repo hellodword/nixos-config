@@ -26,12 +26,9 @@ health = load_script("backup/health.py")
 
 class RestBackend:
     """Expose a synthetic repository over Restic REST with observable reads and locks."""
-    def __init__(self, repository):
+    def __init__(self, repository, gate=None):
         self.data_reads = 0
         self.vanish_on_lock = None
-        self.reading = threading.Event()
-        self.release = threading.Event()
-        self.release.set()
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -62,9 +59,10 @@ class RestBackend:
                                        for p in path.rglob("*") if p.is_file()]).encode()
                     content_type = "application/vnd.x.restic.rest.v2"
                 else:
-                    if name.startswith("data/") and not fixture.release.is_set():
-                        fixture.reading.set()
-                        fixture.release.wait(30)
+                    if name.startswith("data/") and gate:
+                        reading, release = gate
+                        reading.set()
+                        release.wait(30)
                     body = path.read_bytes()
                 code = 200
                 if self.headers.get("Range"):
@@ -87,14 +85,9 @@ class RestBackend:
         self.url = f"rest:http://127.0.0.1:{self.server.server_port}/"
 
     def close(self):
-        self.release.set()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
-
-    def pause_reads(self):
-        self.reading.clear()
-        self.release.clear()
 
 
 class RepositoryTest(unittest.TestCase):
@@ -112,8 +105,8 @@ class RepositoryTest(unittest.TestCase):
         os.environ.pop("RESTIC_PASSWORD_FILE", None)
         subprocess.run(["restic", "init"], check=True, capture_output=True)
 
-    def remote(self):
-        backend = RestBackend(self.repository)
+    def remote(self, gate=None):
+        backend = RestBackend(self.repository, gate)
         self.addCleanup(backend.close)
         os.environ["RESTIC_REPOSITORY"] = backend.url
         return backend
@@ -416,11 +409,12 @@ class ResticCommandTest(RepositoryTest):
 
         for group in (False, True):
             with self.subTest(signal_process_group=group):
-                backend.pause_reads()
+                reading, release = threading.Event(), threading.Event()
+                self.remote((reading, release))
                 process = subprocess.Popen(self.command("check"), stdout=subprocess.PIPE,
                                            stderr=subprocess.PIPE, start_new_session=True)
                 try:
-                    self.assertTrue(backend.reading.wait(15))
+                    self.assertTrue(reading.wait(15))
                     self.assertTrue(list((repository / "locks").iterdir()))
                     started = time.monotonic()
                     (os.killpg if group else os.kill)(process.pid, signal.SIGTERM)
@@ -431,23 +425,24 @@ class ResticCommandTest(RepositoryTest):
                     self.assertEqual((state / "check-success.json").read_bytes(), good)
                     checks.expect(elapsed < 10, "cancellation", elapsed)
                 finally:
-                    backend.release.set()
+                    release.set()
                     if process.poll() is None:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.communicate()
 
         # A killed owner leaves a real remote lock for the next backup to recover.
-        backend.pause_reads()
+        reading, release = threading.Event(), threading.Event()
+        self.remote((reading, release))
         owner = subprocess.Popen(["restic", "check"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
-            self.assertTrue(backend.reading.wait(15))
+            self.assertTrue(reading.wait(15))
             failed = run("backup", success=False)
             self.assertEqual(failed["resticExitCode"], 11)
             self.assertTrue(list((repository / "locks").iterdir()))
         finally:
             owner.kill()
             owner.wait()
-            backend.release.set()
+            release.set()
         run("backup")
         self.assertEqual(list((repository / "locks").iterdir()), [])
         restored = self.restore()

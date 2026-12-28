@@ -137,6 +137,7 @@ class InventoryProtocol(unittest.TestCase):
                 (cert_dir / f".{name}-next").symlink_to(target)
             (cert_dir / "stale-hash").mkdir()
             (cert_dir / "changed").touch()
+            (cert_dir / ".lock").touch()
             for entry in cert_dir.iterdir():
                 os.utime(entry, (100, 100), follow_symlinks=False)
             (cert_dir / ".candidate-live").mkdir()
@@ -146,7 +147,7 @@ class InventoryProtocol(unittest.TestCase):
             self.assertEqual(
                 {p.name for p in cert_dir.iterdir()},
                 {
-                    "active-hash", "previous-hash", "pending-hash", ".candidate-live", "changed",
+                    "active-hash", "previous-hash", "pending-hash", ".candidate-live", "changed", ".lock",
                     "current", "previous", "pending", ".current-next", ".previous-next", ".pending-next",
                 },
             )

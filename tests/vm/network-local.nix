@@ -518,6 +518,11 @@ in
 
         harness.start_infrastructure()
         target.wait_for_unit("docker-registry.service")
+        target.wait_until_succeeds(
+            "curl --noproxy '*' --max-time 5 -sS -o /dev/null -w '%{http_code}' "
+            "https://cache.test.nix:5000/v2/ | grep -Ex '200|401'",
+            timeout=30,
+        )
         target.wait_for_unit("notification-fixture.service")
         target.wait_for_unit("lan-discovery-recorder.service")
         target.wait_until_succeeds("ss -Hlun 'sport = :1716' | grep -q .", timeout=30)

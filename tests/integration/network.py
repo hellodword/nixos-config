@@ -110,15 +110,17 @@ def remote_ip_rules(executable, root):
         ports.close()
         with serve(server), proxy_process(executable, root, log, mixed):
             assert socks_http(mixed, "127.0.0.1", origin) == "direct"
-            compile_to(published / "ips.srs", "192.0.2.0/24")
+            updated = root / "updated.srs"
+            compile_to(updated, "192.0.2.0/24")
+            offset = (root / "sing-box.log").stat().st_size
+            updated.replace(published / "ips.srs")
             deadline = time.monotonic() + 15
             while socks_http(mixed, "127.0.0.1", origin) != "proxy":
                 assert time.monotonic() < deadline, (root / "sing-box.log").read_text()
                 time.sleep(0.1)
             assert ("127.0.0.1", download_port) in calls
             # A completed refresh confirms the cache write before offline restart.
-            offset = (root / "sing-box.log").stat().st_size
-            while "updated rule-set remote-ips" not in (root / "sing-box.log").read_text()[offset:]:
+            while b"updated rule-set remote-ips" not in (root / "sing-box.log").read_bytes()[offset:]:
                 assert time.monotonic() < deadline, (root / "sing-box.log").read_text()
                 time.sleep(0.1)
         with proxy_process(executable, root, log, mixed):
@@ -397,8 +399,8 @@ def main():
         provider.write_text("// proxy credentials\n" + json.dumps({"outbounds": [node]}))
         renderer.render(template, provider, output, args.sing_box)
         log = stack.enter_context((root / "sing-box.log").open("w"))
-        proxy_ports.close()
         with dns_test.processes(args, policy | dns_test.control(root, dns_ports), root / "dns", reservations=dns_ports):
+            proxy_ports.close()
             with proxy_process(args.sing_box, root, log, mixed):
                 assert "fixture" in api()["all"]
                 api("PUT", {"name": "fixture"})

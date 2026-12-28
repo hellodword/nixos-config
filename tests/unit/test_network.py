@@ -955,8 +955,14 @@ class BootVeto(unittest.TestCase):
         boot_veto.apply(root, "protect", rules_dir=with_ts, runner=nft)
         nft("-f", "-", data=(with_ts / "closed.nft").read_text())
         self.assertEqual(chain_policies()["output"][2], "drop")
-        nft("-f", "-", data=(root / "veto-state.nft").read_text())
+        self.assertEqual((boot_veto.restore(root / "missing", runner=nft), boot_veto.restore(root, runner=nft)), (False, True))
         self.assertEqual(chain_policies()["output"][2], "accept")
+        def check_locked_restore(cmd, **_kw):
+            self.assertEqual(cmd, ["/sbin/nft", "-f", str(root / "veto-state.nft")])
+            with (root / ".veto.lock").open("a") as lk, self.assertRaises(BlockingIOError):
+                fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with mock.patch.object(boot_veto.subprocess, "run", side_effect=check_locked_restore) as run_nft:
+            self.assertEqual((boot_veto.restore(root, nft="/sbin/nft"), run_nft.call_count), (True, 1))
 
         with self.assertRaises(RuntimeError):
             boot_veto.apply(root, "lock", rules_dir=with_ts, runner=mock.Mock(side_effect=RuntimeError("nft failed")))
@@ -986,12 +992,12 @@ class BootVeto(unittest.TestCase):
         units = {u: "active" for u in boot_veto.CRITICAL_UNITS}
         tunnel, probe_ok = "connected", False
 
-        def reconcile(require_protect=False):
+        def reconcile(require_protect=False, probe=None):
             return boot_veto.reconcile(
                 root, rules_dir=rules_dir, underlay_path=underlay_path, require_protect=require_protect,
                 timeout=0.05, poll_interval=0.01, runner=nft,
                 unit_state_fn=lambda u: units[u], tunnel_state_fn=lambda: tunnel,
-                probe_fn=lambda _domain, _dt: probe_ok,
+                probe_fn=probe or (lambda _domain, _dt: probe_ok),
             )
 
         self.assertEqual((reconcile(), boot_veto.current_mode(root)), ("lock", "lock"))
@@ -1001,8 +1007,14 @@ class BootVeto(unittest.TestCase):
         self.assertEqual((reconcile(require_protect=True), boot_veto.current_mode(root)), ("protect", "protect"))
         tunnel = "connecting"
         self.assertEqual(reconcile(), "lock")
-        tunnel, units["site-dns.service"] = "connected", "inactive"
-        self.assertEqual(reconcile(), "lock")
+        tunnel, probed, out = "connected", threading.Event(), []
+        with boot_veto.policy_state.locked(root / ".veto.lock"):
+            t = threading.Thread(target=lambda: out.append(reconcile(probe=lambda *_: (probed.set(), True)[1])))
+            t.start()
+            self.assertTrue(probed.wait(timeout=5))
+            units["site-dns.service"] = "inactive"
+        t.join(timeout=5)
+        self.assertEqual((out, boot_veto.current_mode(root), reconcile()), (["lock"], "lock", "lock"))
         units["site-dns.service"] = "active"
         boot_veto.policy_state.save(root / "intent.json", {"connected": False})
         self.assertEqual(reconcile(), "lock")

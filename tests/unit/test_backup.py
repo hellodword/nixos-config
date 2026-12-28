@@ -441,11 +441,14 @@ class RunnerReliabilityTest(unittest.TestCase):
     def test_cancellation_drains_output_until_restic_exits(self):
         state = Path(self.enterContext(tempfile.TemporaryDirectory()))
         script = (
-            "import signal, sys\n"
-            "signal.signal(signal.SIGTERM, lambda *_: (print('done' * 65536), sys.exit(42)))\n"
+            "import os, signal, sys\n"
+            "signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})\n"
             "signal.alarm(5)\n"
-            "print('ready', flush=True)\n"
-            "signal.pause()\n"
+            "os.write(1, b'ready\\n')\n"
+            "signal.sigwait({signal.SIGTERM})\n"
+            "sys.stdout.buffer.write(b'done' * 65536 + b'\\n')\n"
+            "sys.stdout.flush()\n"
+            "sys.exit(42)\n"
         )
         with subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE) as process:
             self.assertEqual(process.stdout.readline(), b"ready\n")

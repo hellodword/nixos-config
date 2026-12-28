@@ -429,9 +429,14 @@ in
 
     def power_workloads(machine):
         machine.succeed(
-            "systemd-run --unit=vm-workload --property=User=nobody ${hostPkgs.qemu}/bin/qemu-system-x86_64 -machine none -display none -nodefaults -S"
+            "systemd-run --unit=vm-workload --property=Type=exec --property=User=nobody --property=RuntimeDirectory=vm-workload "
+            "${hostPkgs.qemu}/bin/qemu-system-x86_64 -machine none -display none -nodefaults -S -pidfile /run/vm-workload/qemu.pid"
         )
         machine.wait_for_unit("vm-workload.service")
+        machine.wait_until_succeeds(
+            'test "$(cat /run/vm-workload/qemu.pid)" = "$(systemctl show -P MainPID vm-workload.service)"',
+            timeout=30,
+        )
         power_menu["blocked"](machine, user, visible, "Reboot", "QEMU", shortcut=True)
         machine.succeed("systemctl stop vm-workload.service")
         machine.succeed("systemd-run --unit=backup-prerequisite --no-block --property=Type=oneshot sleep 600")
@@ -671,11 +676,10 @@ in
                     machine.send_key("esc", delay=key_delay)
                     return
                 machine.send_key("ctrl-ret", delay=key_delay)
-                launched = "test -f /home/desktop/application-workspace/rofi-command.txt"
-                if checks.expect(observed(lambda: present(machine, launched)), "launcher", command):
-                    checks.expect(machine.succeed("cat /home/desktop/application-workspace/rofi-command.txt") == "launched",
-                                  "launcher", command)
-                elif present(machine, process("rofi")):
+                launched = observed(lambda: machine.execute(
+                    "cat /home/desktop/application-workspace/rofi-command.txt", timeout=10
+                ) == (0, "launched"))
+                if not checks.expect(launched, "launcher", command) and present(machine, process("rofi")):
                     machine.send_key("esc", delay=key_delay)
             finally:
                 user(machine, "systemctl --user stop rofi-command-clipboard.service")

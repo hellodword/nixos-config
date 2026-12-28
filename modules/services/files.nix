@@ -195,6 +195,21 @@ let
     Restart = "on-failure";
     RestartSec = "5s";
   };
+  waitForSockets =
+    paths:
+    "${pkgs.python3}/bin/python3 -c ${builtins.toJSON ''
+      import socket, sys, time
+      deadline = time.monotonic() + 30
+      for path in sys.argv[1:]:
+          while time.monotonic() < deadline:
+              with socket.socket(socket.AF_UNIX) as probe:
+                  probe.setblocking(False)
+                  if probe.connect_ex(path) == 0:
+                      break
+              time.sleep(0.1)
+          else:
+              sys.exit(f"Timed out waiting for {path}")
+    ''} ${paths}";
   ingress =
     {
       name,
@@ -455,6 +470,7 @@ in
           LoadCredential = [ "config.yaml:${state}/accounts/filebrowser.yaml" ];
           Environment = "XDG_CONFIG_HOME=${state}/browser";
           ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.filebrowser-quantum}/bin/filebrowser-quantum -c /run/credentials/site-files-browser.service/config.yaml --no-input";
+          ExecStartPost = waitForSockets "/run/site-files-browser/filebrowser.sock";
         };
       };
       site-files-dav = {
@@ -486,6 +502,7 @@ in
           ];
           LoadCredential = [ "config.yaml:${state}/accounts/dufs.yaml" ];
           ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.dufs}/bin/dufs -c /run/credentials/site-files-dav.service/config.yaml";
+          ExecStartPost = waitForSockets "/run/site-files-dav/dufs.sock";
         };
       };
       site-files-web = {
@@ -521,6 +538,7 @@ in
             "devices:${state}/private/clients/authorized"
           ];
           ExecStart = "${pkgs.tini}/bin/tini -e 143 -- ${pkgs.haproxy}/sbin/haproxy -db -f ${webConfig}";
+          ExecStartPost = waitForSockets "/run/site-files-web/files.sock /run/site-files-web/temporary.sock";
         };
       };
       site-files-client-authority = {

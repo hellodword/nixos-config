@@ -37,6 +37,27 @@ let
       RestartSec = 2;
     };
   };
+  sessionMarker = pkgs.writeShellScript "site-session-marker" ''
+    set -eu
+    exec 9>"$XDG_RUNTIME_DIR/site-session.lock"
+    ${pkgs.util-linux}/bin/flock 9
+    marker="$XDG_RUNTIME_DIR/site-$2-session"
+    if [[ $1 == start ]]; then
+      if [[ $2 == login ]]; then
+        ${pkgs.coreutils}/bin/rm -f "$XDG_RUNTIME_DIR/site-sway-session"
+      fi
+      echo "$INVOCATION_ID" > "$marker"
+      exit 0
+    fi
+    [[ -f $marker && $(<"$marker") == "$INVOCATION_ID" ]] || exit 0
+    ${pkgs.coreutils}/bin/rm "$marker"
+    ${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY || true
+    ${lib.optionalString (config.services.dbus.implementation == "dbus") ''
+      ${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY= || true
+    ''}
+    shift 2
+    ${pkgs.systemd}/bin/systemctl --user --no-block stop "$@"
+  '';
   waylandSessionWrapper = pkgs.writeShellScript "wayland-session" ''
     . /etc/profile
     if [ -f ~/.profile ]; then
@@ -235,16 +256,9 @@ in
         partOf = [ "graphical-session.target" ];
         serviceConfig = {
           Type = "exec";
+          ExecStartPre = "${sessionMarker} start login";
           ExecStart = "${pkgs.util-linux}/bin/waitpid --exited %i";
-          ExecStopPost = [
-            "-${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY"
-          ]
-          ++ lib.optional (
-            config.services.dbus.implementation == "dbus"
-          ) "-${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY="
-          ++ [
-            "${pkgs.systemd}/bin/systemctl --user --no-block stop graphical-session.target site-sway.target"
-          ];
+          ExecStopPost = "${sessionMarker} stop login graphical-session.target site-sway.target";
         };
       };
       desktop-health = {
@@ -274,16 +288,9 @@ in
         after = [ "graphical-session.target" ];
         unitConfig.ConditionEnvironment = "XDG_CURRENT_DESKTOP=sway:X-Sway";
         serviceConfig = {
+          ExecStartPre = "${sessionMarker} start sway";
           ExecStart = "${swayPackage}/bin/swaymsg -m -t subscribe '[\"shutdown\"]'";
-          ExecStopPost = [
-            "-${pkgs.systemd}/bin/systemctl --user unset-environment WAYLAND_DISPLAY SWAYSOCK DISPLAY"
-          ]
-          ++ lib.optional (
-            config.services.dbus.implementation == "dbus"
-          ) "-${pkgs.dbus}/bin/dbus-update-activation-environment WAYLAND_DISPLAY= SWAYSOCK= DISPLAY="
-          ++ [
-            "${pkgs.systemd}/bin/systemctl --user --no-block stop site-sway.target"
-          ];
+          ExecStopPost = "${sessionMarker} stop sway site-sway.target";
         };
       };
       waybar = lib.mkIf cfg.sway.enable (

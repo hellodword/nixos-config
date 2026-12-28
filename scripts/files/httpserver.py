@@ -2,7 +2,7 @@
 
 import argparse
 import base64
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import csv
 import fcntl
 import fnmatch
@@ -489,7 +489,8 @@ def share(source, denied, settings, code, grouped_code, mode):
             # Nginx and Dufs apply the name globs at every level.
             paths = sorted({rel for rel in denied if not blocked_name(Path(rel).name, settings)})
             config = work / "nginx.conf"
-            config.write_text(configuration(settings, paths, source, code, secrets.token_hex(32), grouped_code))
+            session = secrets.token_hex(32)
+            config.write_text(configuration(settings, paths, source, code, session, grouped_code))
             config.chmod(0o600)
             login = work / "login"
             login.mkdir()
@@ -498,8 +499,8 @@ def share(source, denied, settings, code, grouped_code, mode):
             cidfile = work / "container-id"
             container_name = f"site-httpserver-{secrets.token_hex(8)}"
             socket_directory = RUNTIME / "socket"
-            socket = socket_directory / "backend.sock"
-            socket.unlink(missing_ok=True)
+            socket_path = socket_directory / "backend.sock"
+            socket_path.unlink(missing_ok=True)
             if source.is_dir():
                 source_mounts = directory_mounts(source, denied, work)
             else:
@@ -530,13 +531,21 @@ def share(source, denied, settings, code, grouped_code, mode):
             try:
                 with defer_interrupts():
                     process = subprocess.Popen(command, start_new_session=True)
+                request = f"HEAD / HTTP/1.0\r\nHost: localhost\r\nX-Share-Session: {session}\r\n\r\n".encode()
                 deadline = time.monotonic() + 30
-                while not socket.exists():
+                while (remaining := deadline - time.monotonic()) > 0:
                     if process.poll() is not None:
                         raise RuntimeError("The sharing container failed to start")
-                    if time.monotonic() >= deadline:
-                        raise RuntimeError("The sharing socket was not ready within 30 seconds")
+                    with suppress(OSError), socket.socket(socket.AF_UNIX) as probe:
+                        probe.settimeout(min(1, remaining))
+                        probe.connect(str(socket_path))
+                        probe.sendall(request)
+                        with probe.makefile("rb") as response:
+                            if re.match(rb"HTTP/1\.[01] [234]\d\d ", response.readline(256)):
+                                break
                     time.sleep(0.1)
+                else:
+                    raise RuntimeError("The sharing socket was not ready within 30 seconds")
                 describe_share(source, settings, code)
                 print("Press Ctrl+C to stop sharing.", file=sys.stderr)
                 if process.wait() != 0:
@@ -546,7 +555,7 @@ def share(source, denied, settings, code, grouped_code, mode):
                     try:
                         stop_container(process, container_name, cidfile)
                     finally:
-                        socket.unlink(missing_ok=True)
+                        socket_path.unlink(missing_ok=True)
 
 
 def main():

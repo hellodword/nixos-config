@@ -156,8 +156,12 @@ async def serve_forwards(
     helpers: dict[str, tuple[str, asyncio.subprocess.Process]] = {}
     active_tasks: set[asyncio.Task[None]] = set()
     servers: list[asyncio.Server] = []
+    closing = False
 
-    with tempfile.TemporaryDirectory(prefix="docker-port-forward-") as tmp_dir:
+    with (
+        contextlib.ExitStack() as signals,
+        tempfile.TemporaryDirectory(prefix="docker-port-forward-") as tmp_dir,
+    ):
 
         async def exec_target_for(cid: str) -> str:
             if has_socat[cid]:
@@ -188,7 +192,7 @@ async def serve_forwards(
                 )
                 assert proc.stdout is not None and proc.stdin is not None
                 try:
-                    line = await proc.stdout.readline()
+                    line = await asyncio.wait_for(proc.stdout.readline(), timeout=helper_wait_timeout)
                     if line.decode(errors="replace").strip() != "READY":
                         raise RuntimeError(
                             f"failed to start {HELPER_IMAGE} helper for container {cid[:12]}"
@@ -233,11 +237,14 @@ async def serve_forwards(
                 in_task = asyncio.create_task(_pump_to_proc(reader, proc.stdin))
                 try:
                     await _pump_to_client(proc.stdout, writer)
-                    await proc.wait()
+                    if proc.returncode is None and proc.stdout.at_eof():
+                        await asyncio.wait_for(proc.wait(), timeout=5.0)
                 finally:
                     in_task.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await in_task
+            except TimeoutError:
+                print("docker-port-forward: Docker command timed out", file=sys.stderr)
             except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
                 print(f"docker-port-forward: {exc}", file=sys.stderr)
             finally:
@@ -245,20 +252,28 @@ async def serve_forwards(
                     with contextlib.suppress(ProcessLookupError):
                         proc.terminate()
                     try:
-                        await asyncio.wait_for(proc.wait(), timeout=5.0)
-                    except (TimeoutError, OSError):
+                        async with asyncio.timeout(5.0):
+                            while await proc.stdout.read(65536):
+                                pass
+                            await proc.wait()
+                    except (OSError, asyncio.CancelledError):
                         with contextlib.suppress(ProcessLookupError):
                             proc.kill()
                         with contextlib.suppress(OSError):
                             await proc.wait()
                 writer.close()
-                with contextlib.suppress(OSError):
-                    await writer.wait_closed()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+                except (OSError, asyncio.CancelledError):
+                    writer.transport.abort()
 
         def make_handler(cid: str, dst_ip: str, dst_port: int):
             def _on_connect(
                 reader: asyncio.StreamReader, writer: asyncio.StreamWriter
             ) -> None:
+                if closing:
+                    writer.close()
+                    return
                 task = asyncio.create_task(
                     handle_connection(reader, writer, cid, dst_ip, dst_port)
                 )
@@ -267,13 +282,12 @@ async def serve_forwards(
 
             return _on_connect
 
-        managed_signals = stop_event is None
         if stop_event is None:
             stop_event = asyncio.Event()
-        loop = asyncio.get_running_loop()
-        if managed_signals:
+            loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
                 loop.add_signal_handler(sig, stop_event.set)
+                signals.callback(loop.remove_signal_handler, sig)
 
         try:
             for name, cid, host_ip, host_port, dst_ip, dst_port in mappings:
@@ -301,11 +315,10 @@ async def serve_forwards(
             await stop_event.wait()
             return 0
         finally:
-            if managed_signals:
-                for sig in (signal.SIGINT, signal.SIGTERM):
-                    loop.remove_signal_handler(sig)
+            closing = True
             for srv in servers:
                 srv.close()
+                srv.close_clients()  # A cancelled task may never enter handle_connection.
             # Cancel active streams before waiting for servers to close their connections.
             tasks = list(active_tasks)
             for task in tasks:

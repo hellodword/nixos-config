@@ -55,6 +55,14 @@ def record(kind, peer, data, **details):
         append_record(handle, kind, peer, data, **details)
 
 
+@contextlib.contextmanager
+def active_tcp_handler():
+    # A handler can hold a probe in memory while waiting for the log lock.
+    with OBSERVATIONS.with_suffix(".tcp.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        yield
+
+
 class UDPObserver(socketserver.UDPServer):
     allow_reuse_address = True
 
@@ -174,6 +182,7 @@ def main():
                                         hostname="dns.test.nix", address="0.0.0.0", port=base + branch))
         else:
             class HTTP(socketserver.BaseRequestHandler):
+                @active_tcp_handler()
                 def handle(self):
                     self.request.settimeout(3)
                     try:
@@ -194,6 +203,7 @@ def main():
                         record("udp", self.client_address, data)
                     sock.sendto(self.client_address[0].encode(), self.client_address)
             class PersistentTCP(socketserver.StreamRequestHandler):
+                @active_tcp_handler()
                 def handle(self):
                     stream = uuid.uuid4().hex
                     self.request.settimeout(60)

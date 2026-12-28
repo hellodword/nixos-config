@@ -15,14 +15,7 @@ let
       wait "$dufs_pid" ''${nginx_pid:+"$nginx_pid"} 2>/dev/null || true
     }
     trap cleanup EXIT INT TERM HUP
-    for ((i = 0; i < 150; i++)); do
-      if [[ -S /tmp/dufs.sock ]]; then
-        break
-      fi
-      kill -0 "$dufs_pid" 2>/dev/null
-      ${pkgs.coreutils}/bin/sleep 0.02
-    done
-    [[ -S /tmp/dufs.sock ]]
+    # The host probes Dufs through nginx before advertising the share.
     ${pkgs.nginx}/bin/nginx -e stderr -c /etc/nginx/nginx.conf -g 'daemon off;' &
     nginx_pid=$!
     wait -n "$dufs_pid" "$nginx_pid" || true

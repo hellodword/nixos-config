@@ -206,18 +206,32 @@ class LifecycleTest(ShareTest):
         self.assertEqual(list(self.runtime.glob("share-*")), [])
 
     def test_wait_timeout_still_removes_name_id_and_socket(self):
+        import socket as socklib
+        import threading
+
         cid = "b" * 64
+        listener = socklib.socket(socklib.AF_UNIX)
+
+        def serve_once():
+            conn, _ = listener.accept()
+            with conn:
+                conn.recv(512)
+                conn.sendall(b"HTTP/1.0 200 OK\r\n\r\n")
 
         def spawn(command, **kwargs):
             Path(command[command.index("--cidfile") + 1]).write_text(cid)
-            self.socket.touch()
+            listener.bind(str(self.socket))
+            listener.listen(1)
+            threading.Thread(target=serve_once, daemon=True).start()
             return self.process
 
+        self.addCleanup(listener.close)
         self.start.side_effect = spawn
         self.process.wait.side_effect = subprocess.TimeoutExpired("docker", 5)
-        with mock.patch.object(httpserver, "describe_share", side_effect=KeyboardInterrupt):
+        with mock.patch.object(httpserver, "describe_share", side_effect=KeyboardInterrupt) as describe:
             with self.assertRaises(subprocess.TimeoutExpired):
                 self.share()
+        describe.assert_called_once()
         command = self.start.call_args.args[0]
         name = command[command.index("--name") + 1]
         self.assertEqual(self.run.call_args.args[0], ["docker", "rm", "--force", name, cid])

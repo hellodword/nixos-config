@@ -63,24 +63,30 @@ def xwayland_init(satellite, immodules_cache, cmd):
     tmp = Path(os.environ.get("BWRAP_XWAYLAND_TMP", "/tmp"))
     (tmp / ".X11-unix").mkdir(mode=0o1777, exist_ok=True)
     (tmp / ".X11-unix").chmod(0o1777)
-    notify_path = str(tmp / f".xwls-notify-{os.getpid()}.sock")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
-        notify.bind(notify_path)
-        notify.settimeout(15.0)
-        sat = subprocess.Popen([satellite, ":0", "-nolisten", "tcp", "-nolisten", "local", "-ac"], env={**os.environ, "NOTIFY_SOCKET": notify_path})
-        while sat.poll() is None and b"READY=1" not in notify.recv(1024).splitlines():
-            pass
-    Path(notify_path).unlink(missing_ok=True)
-    if sat.poll() is not None:
-        raise RuntimeError("xwayland-satellite exited before READY=1")
-    drop = {"WAYLAND_DISPLAY", "NIXOS_OZONE_WL", "NOTIFY_SOCKET", "BWRAP_XWAYLAND_TMP"}
-    env = {**{k: v for k, v in os.environ.items() if k not in drop}, "DISPLAY": f"unix:{tmp / '.X11-unix/X0'}", "GTK_IM_MODULE": "fcitx", "GTK_IM_MODULE_FILE": immodules_cache}
+    notify_path, sat = str(tmp / f".xwls-notify-{os.getpid()}.sock"), None
     try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
+            notify.bind(notify_path)
+            notify.settimeout(15.0)
+            sat = subprocess.Popen([satellite, ":0", "-nolisten", "tcp", "-nolisten", "local", "-ac"], env={**os.environ, "NOTIFY_SOCKET": notify_path})
+            while sat.poll() is None and b"READY=1" not in notify.recv(1024).splitlines():
+                pass
+        Path(notify_path).unlink(missing_ok=True)
+        if sat.poll() is not None:
+            raise RuntimeError("xwayland-satellite exited before READY=1")
+        drop = {"WAYLAND_DISPLAY", "NIXOS_OZONE_WL", "NOTIFY_SOCKET", "BWRAP_XWAYLAND_TMP"}
+        env = {**{k: v for k, v in os.environ.items() if k not in drop}, "DISPLAY": f"unix:{tmp / '.X11-unix/X0'}", "GTK_IM_MODULE": "fcitx", "GTK_IM_MODULE_FILE": immodules_cache}
         rc = subprocess.run(cmd, env=env).returncode
         return rc if rc >= 0 else 128 - rc
     finally:
-        sat.terminate()
-        sat.wait()
+        Path(notify_path).unlink(missing_ok=True)
+        if sat is not None:
+            sat.terminate()
+            try:
+                sat.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                sat.kill()
+                sat.wait()
 
 def static_etc_mounts(directory, static, store):
     def trace(path, refs):

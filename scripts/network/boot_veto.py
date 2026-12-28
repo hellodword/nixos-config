@@ -48,10 +48,7 @@ def _apply_locked(root, mode, *, rules_dir=None, nft="nft", runner=None):
     previous = nft_path.read_bytes() if not nft_path.is_symlink() and nft_path.is_file() else None
     policy_state.save_bytes(nft_path, ruleset.encode())
     try:
-        if runner is not None:
-            runner("-f", "-", data=ruleset)
-        else:
-            subprocess.run([nft, "-f", str(nft_path)], check=True, capture_output=True, text=True, timeout=30)
+        runner("-f", "-", data=ruleset) if runner is not None else subprocess.run([nft, "-f", str(nft_path)], check=True, capture_output=True, text=True, timeout=30)
     except Exception:
         nft_path.unlink(missing_ok=True) if previous is None else policy_state.save_bytes(nft_path, previous)
         raise
@@ -77,6 +74,16 @@ def downgrade_from_protect(root=ROOT, *, rules_dir=None, nft="nft", runner=None)
         _apply_locked(root, "lock", rules_dir=rules_dir, nft=nft, runner=runner)
     refresh_status(root)
     return True
+
+
+def restore(root=ROOT, *, nft="nft", runner=None):
+    root, nft_path = Path(root), Path(root) / "veto-state.nft"
+    if not root.is_symlink() and root.is_dir():
+        with policy_state.locked(root / ".veto.lock"):
+            if not root.is_symlink() and root.is_dir() and not nft_path.is_symlink() and nft_path.is_file():
+                runner("-f", "-", data=nft_path.read_text(encoding="utf-8")) if runner is not None else subprocess.run([nft, "-f", str(nft_path)], check=True, capture_output=True, text=True, timeout=30)
+                return True
+    return False
 
 
 def sync_if_managed(root, mode, *, rules_dir=None, nft="nft", runner=None):
@@ -117,15 +124,13 @@ def reconcile(root=ROOT, *, rules_dir=None, dns_port=None, underlay_path=UNDERLA
         apply(root, "lock", rules_dir=rules_dir, nft=nft, runner=runner)
         return "lock"
 
-    if not policy_state.connected(root):
-        lock()
-        if require_protect:
-            raise RuntimeError("connection intent is disconnected")
-        return "lock"
-    if not require_protect and (policy_state.read(underlay_path) is None or not (root / "current/provider.json").is_file()):
-        return lock()
     deadline, last_reason = time.monotonic() + max(0.0, timeout), "readiness deadline reached"
+    if not require_protect and policy_state.connected(root) and (policy_state.read(underlay_path) is None or not (root / "current/provider.json").is_file()):
+        return lock()
     while True:
+        if not policy_state.connected(root):
+            last_reason = "connection intent is disconnected"
+            break
         states = {u: unit_state_fn(u) for u in CRITICAL_UNITS}
         if not require_protect and any(s not in {"active", "activating", "reloading", "deactivating"} for s in states.values()):
             return lock()
@@ -137,9 +142,13 @@ def reconcile(root=ROOT, *, rules_dir=None, dns_port=None, underlay_path=UNDERLA
             for domain in PROBE_DOMAINS:
                 rem = deadline - time.monotonic()
                 if probe_fn(domain, min(2.0, max(0.1, rem if rem > 0 else 0.2))):
-                    if policy_state.connected(root) and all(unit_state_fn(u) == "active" for u in CRITICAL_UNITS):
-                        apply(root, "protect", rules_dir=rules_dir, nft=nft, runner=runner)
+                    with policy_state.locked(root / ".veto.lock"):
+                        if ok := (policy_state.connected(root) and all(unit_state_fn(u) == "active" for u in CRITICAL_UNITS)):
+                            _apply_locked(root, "protect", rules_dir=rules_dir, nft=nft, runner=runner)
+                    if ok:
+                        refresh_status(root)
                         return "protect"
+                    break
             last_reason = f"DNS probe failed on 127.0.0.1:{resolved_port}"
         if (rem := deadline - time.monotonic()) <= 0:
             break
@@ -156,7 +165,7 @@ def reconcile_if_managed(root, **kwargs):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["apply", "downgrade-lock", "reconcile"])
+    parser.add_argument("action", choices=["apply", "downgrade-lock", "reconcile", "restore"])
     parser.add_argument("mode", nargs="?", choices=MODES)
     parser.add_argument("--root", type=Path, default=ROOT)
     parser.add_argument("--nft", default="nft")
@@ -165,10 +174,8 @@ def main():
         parser.exit(1, "boot-veto requires root\n")
     if args.action == "apply":
         apply(args.root, args.mode, nft=args.nft) if args.mode else parser.error("apply requires a mode")
-    elif args.action == "downgrade-lock":
-        downgrade_from_protect(args.root, nft=args.nft)
     else:
-        reconcile(args.root, nft=args.nft)
+        {"downgrade-lock": downgrade_from_protect, "restore": restore, "reconcile": reconcile}[args.action](args.root, nft=args.nft)
     return 0
 
 

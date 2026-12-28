@@ -48,11 +48,12 @@ static const int userns_deny[] = {
 
 static struct {
     const char *cleanup_dir;
-    int secctx_fd, dbus_fd;
-    pid_t dbus_pid;
+    int signal_fd, secctx_fd, dbus_fd;
+    pid_t dbus_pid, bwrap_pid;
+    sigset_t pending;
     const char **secret_keys;
     char **dbus_args;
-} state = {.secctx_fd = -1, .dbus_fd = -1, .dbus_pid = -1};
+} state = {.signal_fd = -1, .secctx_fd = -1, .dbus_fd = -1, .dbus_pid = -1, .bwrap_pid = -1};
 
 static void set_handlers(void (*handler)(int)) {
     struct sigaction action = {.sa_handler = handler};
@@ -80,19 +81,21 @@ static void cleanup_dir_at(int parent_dfd, const char *name) {
 }
 
 static void release_resources(void) {
-    if (state.secctx_fd >= 0) close(state.secctx_fd);
-    if (state.dbus_fd >= 0) close(state.dbus_fd);
-    state.secctx_fd = state.dbus_fd = -1;
-    if (state.dbus_pid > 1) {
-        for (int tries = 0; tries < 400; tries++) {
-            pid_t r = waitpid(state.dbus_pid, NULL, WNOHANG);
-            if (r == state.dbus_pid || (r < 0 && errno != EINTR)) goto reaped;
+    int *fds[3] = {&state.secctx_fd, &state.dbus_fd, &state.signal_fd};
+    for (int i = 0; i < 3; i++) if (*fds[i] >= 0) { close(*fds[i]); *fds[i] = -1; }
+    for (int k = 0; k < 2; k++) {
+        pid_t *pp = k ? &state.dbus_pid : &state.bwrap_pid, p = *pp, r = 0;
+        if (p <= 1) continue;
+        if (!k) (void)kill(-p, SIGTERM);
+        (void)kill(p, SIGTERM);
+        for (int t = 0; t < 40 && (r = waitpid(p, NULL, WNOHANG)) != p && (r >= 0 || errno == EINTR); t++)
             nanosleep(&(struct timespec){0, 5000000}, NULL);
+        if (r != p && (r >= 0 || errno == EINTR)) {
+            if (!k) (void)kill(-p, SIGKILL);
+            (void)kill(p, SIGKILL);
+            while (waitpid(p, NULL, 0) < 0 && errno == EINTR) {}
         }
-        (void)kill(state.dbus_pid, SIGKILL);
-        while (waitpid(state.dbus_pid, NULL, 0) < 0 && errno == EINTR) {}
-    reaped:
-        state.dbus_pid = -1;
+        *pp = -1;
     }
     if (state.cleanup_dir && *state.cleanup_dir) cleanup_dir_at(AT_FDCWD, state.cleanup_dir);
     free(state.secret_keys);
@@ -124,7 +127,45 @@ static void registry_global(void *data, struct wl_registry *reg, uint32_t name, 
         *mgr = wl_registry_bind(reg, name, &wp_security_context_manager_v1_interface, 1);
 }
 
+static long long now_ms(void) { struct timespec t; return clock_gettime(CLOCK_MONOTONIC, &t), (long long)t.tv_sec * 1000LL + t.tv_nsec / 1000000LL; }
+
+static int drain_signals(void) {
+    errno = EAGAIN;
+    for (struct signalfd_siginfo ev; state.signal_fd >= 0 && read(state.signal_fd, &ev, sizeof(ev)) == sizeof(ev);)
+        if (ev.ssi_signo != SIGCHLD) sigaddset(&state.pending, (int)ev.ssi_signo);
+    if (errno != EAGAIN && errno != EINTR) fail("read(signalfd)");
+    for (size_t i = 0; i < 4; i++) if (sigismember(&state.pending, signals[i])) return signals[i];
+    return 0;
+}
+
+static int wait_fd(int fd, long long deadline) {
+    for (int sig, rem, r;;) {
+        if ((sig = drain_signals())) { release_resources(); _exit(128 + sig); }
+        if ((rem = (int)(deadline - now_ms())) <= 0) return -1;
+        struct pollfd pfds[2] = {{fd, POLLIN, 0}, {state.signal_fd, POLLIN, 0}};
+        if ((r = poll(pfds, 2, rem)) < 0 && errno != EINTR) fail("poll");
+        if (r > 0 && !pfds[1].revents && pfds[0].revents) return pfds[0].revents;
+    }
+}
+
 static void registry_remove(void *data, struct wl_registry *reg, uint32_t name) { (void)data; (void)reg; (void)name; }
+static void sync_done(void *d, struct wl_callback *cb, uint32_t s) { (void)s; wl_callback_destroy(cb); *(bool *)d = true; }
+
+static int wl_roundtrip(struct wl_display *d) {
+    static const struct wl_callback_listener l = {sync_done};
+    bool done = false;
+    struct wl_callback *cb = wl_display_sync(d);
+    if (cb && wl_callback_add_listener(cb, &l, &done) == 0)
+        for (long long end = now_ms() + 5000; !done;) {
+            while (!done && wl_display_prepare_read(d) != 0) if (wl_display_dispatch_pending(d) < 0) goto err;
+            if (done) return 0;
+            if (wl_display_flush(d) < 0 || wait_fd(wl_display_get_fd(d), end) < 0) { wl_display_cancel_read(d); break; }
+            if (wl_display_read_events(d) < 0 || wl_display_dispatch_pending(d) < 0) break;
+        }
+err:
+    if (!done && cb) wl_callback_destroy(cb);
+    return done ? 0 : -1;
+}
 
 static void setup_secctx(const char *listen_path, const char *app_id, const char *instance_id) {
     const char *wl = getenv("WAYLAND_DISPLAY"), *rt = getenv("XDG_RUNTIME_DIR");
@@ -140,8 +181,8 @@ static void setup_secctx(const char *listen_path, const char *app_id, const char
     struct wp_security_context_manager_v1 *mgr = NULL;
     static const struct wl_registry_listener listener = {registry_global, registry_remove};
     struct wl_registry *reg = wl_display_get_registry(display);
-    if (!reg || wl_registry_add_listener(reg, &listener, &mgr) < 0 || wl_display_roundtrip(display) < 0 || !mgr)
-        failx(1, "Wayland compositor does not advertise wp_security_context_manager_v1");
+    if (!reg || wl_registry_add_listener(reg, &listener, &mgr) < 0 || wl_roundtrip(display) < 0 || !mgr)
+        { wl_display_disconnect(display); failx(1, "Wayland compositor does not advertise wp_security_context_manager_v1"); }
 
     struct sockaddr_un addr = {.sun_family = AF_UNIX};
     if (strlen(listen_path) >= sizeof(addr.sun_path)) failx(1, "Wayland socket path too long: %s", listen_path);
@@ -157,7 +198,7 @@ static void setup_secctx(const char *listen_path, const char *app_id, const char
     if (app_id && *app_id) wp_security_context_v1_set_app_id(ctx, app_id);
     if (instance_id && *instance_id) wp_security_context_v1_set_instance_id(ctx, instance_id);
     wp_security_context_v1_commit(ctx);
-    int rc = wl_display_roundtrip(display);
+    int rc = wl_roundtrip(display);
     wp_security_context_v1_destroy(ctx);
     wp_security_context_manager_v1_destroy(mgr);
     wl_registry_destroy(reg);
@@ -165,11 +206,11 @@ static void setup_secctx(const char *listen_path, const char *app_id, const char
     close(cpipe[0]);
     close(lfd);
     wl_display_disconnect(display);
-    if (rc < 0) { close(cpipe[1]); failx(1, "wp_security_context_v1 commit failed"); }
+    if (rc < 0) { close(cpipe[1]); (void)unlink(listen_path); failx(1, "wp_security_context_v1 commit failed"); }
     state.secctx_fd = cpipe[1];
 }
 
-static void setup_dbus_proxy(const char *proxy_bin, const char *sock_path, size_t arg_count) {
+static void setup_dbus_proxy(const char *proxy_bin, const char *sock_path, size_t arg_count, const sigset_t *orig_mask) {
     const char *addr = getenv("DBUS_SESSION_BUS_ADDRESS");
     if (!addr || !*addr) return;
     int spipe[2];
@@ -177,7 +218,7 @@ static void setup_dbus_proxy(const char *proxy_bin, const char *sock_path, size_
     pid_t parent = getpid(), pid = fork();
     if (pid < 0) fail("fork(dbus)");
     if (pid == 0) {
-        if (prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || fcntl(spipe[1], F_SETFD, 0) < 0) err(1, "dbus child");
+        if (sigprocmask(SIG_SETMASK, orig_mask, NULL) < 0 || prctl(PR_SET_PDEATHSIG, SIGTERM) < 0 || fcntl(spipe[1], F_SETFD, 0) < 0) err(1, "dbus child");
         if (getppid() != parent) _exit(128 + SIGTERM);
         char fd_flag[32], **pargv = calloc(arg_count + 5, sizeof(*pargv));
         if (!pargv) err(1, "calloc");
@@ -194,8 +235,8 @@ static void setup_dbus_proxy(const char *proxy_bin, const char *sock_path, size_
     state.dbus_fd = spipe[0];
     state.dbus_pid = pid;
     char ready;
-    ssize_t n;
-    do { n = read(spipe[0], &ready, 1); } while (n < 0 && errno == EINTR);
+    ssize_t n = -1;
+    if (wait_fd(spipe[0], now_ms() + 10000) > 0) do { n = read(spipe[0], &ready, 1); } while (n < 0 && errno == EINTR);
     struct stat sb;
     if (n != 1 || stat(sock_path, &sb) < 0 || !S_ISSOCK(sb.st_mode))
         failx(1, "xdg-dbus-proxy failed before signaling readiness on %s", sock_path);
@@ -386,14 +427,14 @@ int main(int argc, char **argv) {
     if (bwrap_argc < 1 || ((dbus_bin != NULL) != (dbus_sock != NULL)))
         failx(2, "usage: bwrap-exec [OPTION...] BWRAP [BWRAP_OPTION...] -- COMMAND [ARG...]");
 
-    sigset_t mask, orig_mask, pending;
+    sigset_t mask, orig_mask;
     sigemptyset(&mask);
-    sigemptyset(&pending);
     for (size_t i = 0; i < SIGNAL_COUNT; i++) sigaddset(&mask, signals[i]);
     if (sigprocmask(SIG_BLOCK, &mask, &orig_mask) < 0) fail("sigprocmask");
     set_handlers(SIG_DFL);
+    if ((state.signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK)) < 0) fail("signalfd");
 
-    bool linked = false, as_pid_1 = false;
+    bool linked = false, as_pid_1 = false, parsed = false;
     for (int i = 1; i < bwrap_argc && strcmp(bwrap_argv[i], "--") != 0; i++) {
         if (is_two_arg_flag(bwrap_argv[i])) i += 2;
         else if (!strcmp(bwrap_argv[i], "--die-with-parent")) linked = true;
@@ -401,7 +442,7 @@ int main(int argc, char **argv) {
     }
     if (linked) die_with_parent(getppid());
     if (secctx_sock) setup_secctx(secctx_sock, app_id, inst_id);
-    if (dbus_bin) setup_dbus_proxy(dbus_bin, dbus_sock, dbus_cnt);
+    if (dbus_bin) setup_dbus_proxy(dbus_bin, dbus_sock, dbus_cnt, &orig_mask);
 
     int secret_mfd = build_secret_memfd(secret_cnt);
     int seccomp_mfd = build_seccomp_memfd(allow_userns);
@@ -410,11 +451,12 @@ int main(int argc, char **argv) {
     state.secret_keys = NULL;
     state.dbus_args = NULL;
 
-    int info_pipe[2], signal_fd = signalfd(-1, &mask, SFD_CLOEXEC | SFD_NONBLOCK);
-    if (signal_fd < 0 || pipe2(info_pipe, O_CLOEXEC) < 0) fail("signalfd/pipe2");
-    pid_t supervisor = getpid(), bwrap = fork();
-    if (bwrap < 0) fail("fork");
-    if (bwrap == 0) {
+    int info_pipe[2], child_fd = -1, init_sig = drain_signals();
+    if (init_sig) { release_resources(); return 128 + init_sig; }
+    if (pipe2(info_pipe, O_CLOEXEC) < 0) fail("pipe2");
+    pid_t supervisor = getpid(), child = 0;
+    if ((state.bwrap_pid = fork()) < 0) fail("fork");
+    if (state.bwrap_pid == 0) {
         if (linked) die_with_parent(supervisor);
         exec_bwrap(bwrap_argc, bwrap_argv, info_pipe[1], seccomp_mfd, secret_mfd, &orig_mask);
     }
@@ -422,14 +464,12 @@ int main(int argc, char **argv) {
     if (seccomp_mfd >= 0) close(seccomp_mfd);
     if (secret_mfd >= 0) close(secret_mfd);
 
-    struct pollfd fds[] = {{info_pipe[0], POLLIN, 0}, {signal_fd, POLLIN, 0}};
+    struct pollfd fds[] = {{info_pipe[0], POLLIN, 0}, {state.signal_fd, POLLIN, 0}};
     char info[4096];
     size_t used = 0;
-    pid_t child = 0;
-    bool parsed = false;
-    int child_fd = -1;
+    long long term_deadline = 0;
     for (;;) {
-        if (poll(fds, 2, (!sigisemptyset(&pending) || (child > 0 && child_fd < 0)) ? 5 : -1) < 0) {
+        if (poll(fds, 2, (!sigisemptyset(&state.pending) || (child > 0 && child_fd < 0)) ? 5 : -1) < 0) {
             if (errno == EINTR) continue;
             fail("poll");
         }
@@ -443,31 +483,31 @@ int main(int argc, char **argv) {
                 else if (used == sizeof(info) - 1) failx(1, "missing child-pid in bwrap info");
             }
         }
-        if (fds[1].revents) {
-            struct signalfd_siginfo ev;
-            while (read(signal_fd, &ev, sizeof(ev)) == sizeof(ev))
-                if (ev.ssi_signo != SIGCHLD) sigaddset(&pending, (int)ev.ssi_signo);
-            if (errno != EAGAIN && errno != EINTR) fail("read(signalfd)");
-        }
-        int status;
+        if (fds[1].revents) (void)drain_signals();
+        int status, exit_code = -1, tsig = 0;
         pid_t reaped;
-        do { reaped = waitpid(bwrap, &status, WNOHANG); } while (reaped < 0 && errno == EINTR);
+        do { reaped = waitpid(state.bwrap_pid, &status, WNOHANG); } while (reaped < 0 && errno == EINTR);
         if (reaped < 0) fail("waitpid");
-        if (reaped == bwrap) {
-            if (child_fd >= 0) close(child_fd);
-            if (fds[0].fd >= 0) close(fds[0].fd);
-            close(signal_fd);
-            release_resources();
-            return WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
+        if (reaped == state.bwrap_pid) {
+            state.bwrap_pid = -1;
+            exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
         }
-        if (child > 0 && child_fd < 0 && open_child_pidfd(child, bwrap, &child_fd) < 0) child = 0;
-        if (child_fd >= 0)
+        if (exit_code < 0 && child > 0 && child_fd < 0 && open_child_pidfd(child, state.bwrap_pid, &child_fd) < 0) child = 0;
+        if (exit_code < 0 && child_fd >= 0)
             for (size_t i = 0; i < SIGNAL_COUNT; i++) {
                 int sig = signals[i];
-                if (sigismember(&pending, sig) && (!as_pid_1 || pid1_ready(child, sig))) {
+                if (sigismember(&state.pending, sig) && (!as_pid_1 || pid1_ready(child, sig))) {
                     forward(child_fd, child, sig, as_pid_1);
-                    sigdelset(&pending, sig);
+                    sigdelset(&state.pending, sig);
                 }
             }
+        if (exit_code < 0 && !sigisemptyset(&state.pending) && (tsig = drain_signals()) &&
+            (child <= 0 || (term_deadline && now_ms() >= term_deadline))) exit_code = 128 + tsig;
+        if (exit_code >= 0) {
+            if (child_fd >= 0) close(child_fd);
+            if (fds[0].fd >= 0) close(fds[0].fd);
+            return release_resources(), exit_code;
+        }
+        term_deadline = tsig ? (term_deadline ? term_deadline : now_ms() + 1000) : 0;
     }
 }

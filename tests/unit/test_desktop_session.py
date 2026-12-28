@@ -80,13 +80,19 @@ class BwrapExecTests(unittest.TestCase):
                 f"#!{sys.executable}\n"
                 "import os, subprocess, sys, time\n"
                 "info_fd = int(sys.argv[sys.argv.index('--info-fd') + 1])\n"
-                "child = subprocess.Popen([sys.executable, '-c',\n"
-                "    'import os, signal, sys, time\\n'\n"
-                "    'os.setsid()\\n'\n"
-                "    'signal.signal(signal.SIGWINCH, lambda s, f: print(\"WINCH\", flush=True))\\n'\n"
-                "    'signal.signal(signal.SIGTERM, lambda s, f: (print(\"TERM\", flush=True), sys.exit(0)))\\n'\n"
-                "    'print(\"READY\", flush=True)\\n'\n"
-                "    'while True: time.sleep(0.02)\\n'])\n"
+                "child = subprocess.Popen([sys.executable, '-c', r'''\n"
+                "import os, signal, sys\n"
+                "os.setsid()\n"
+                "signals = {signal.SIGWINCH, signal.SIGTERM}\n"
+                "signal.pthread_sigmask(signal.SIG_BLOCK, signals)\n"
+                "os.write(1, b'READY\\n')\n"
+                "while True:\n"
+                "    sig = signal.sigwait(signals)\n"
+                "    if sig == signal.SIGTERM:\n"
+                "        os.write(1, b'TERM\\n')\n"
+                "        sys.exit(0)\n"
+                "    os.write(1, b'WINCH\\n')\n"
+                "'''])\n"
                 "payload = f'{{\"child-pid\": {child.pid}, \"padding\": \"' + ('x' * 2048) + '\"}}'\n"
                 "for part in (payload[:15], payload[15:40], payload[40:]):\n"
                 "    os.write(info_fd, part.encode()); time.sleep(0.02)\n"
@@ -100,7 +106,6 @@ class BwrapExecTests(unittest.TestCase):
                 try:
                     self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                     self.assertEqual(proc.stdout.readline().strip(), "READY")
-                    time.sleep(0.05)
                     os.kill(proc.pid, signal.SIGWINCH)
                     self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
                     self.assertEqual(proc.stdout.readline().strip(), "WINCH")

@@ -18,19 +18,29 @@ let
   hardened = import ../../lib/service-hardening.nix;
   reload = pkgs.writeShellScript "reload-vps-certificate" ''
     set -eu
-    for unit in site-vps-proxy.service ${lib.optionalString (web != { }) "nginx.service"}; do
-      state="$(${pkgs.systemd}/bin/systemctl show -P ActiveState "$unit")"
-      if [ -f ${certState}/changed ]; then
-        ${pkgs.systemd}/bin/systemctl reset-failed "$unit" || true
-        ${pkgs.systemd}/bin/systemctl restart "$unit"
-      elif [ "$state" = "failed" ] || [ "$state" = "inactive" ]; then
-        if [ -f ${certificate}/tls.crt ] && [ -f ${certificate}/tls.key ]; then
-          ${pkgs.systemd}/bin/systemctl reset-failed "$unit" || true
-          ${pkgs.systemd}/bin/systemctl start "$unit"
+    ${pkgs.coreutils}/bin/mkdir -p -m 0700 ${certState}
+    exec 9>>${certState}/.lock
+    ${pkgs.util-linux}/bin/flock 9
+    while true; do
+      generation=$(readlink ${certificate} || true)
+      action=start
+      if [ -f ${certState}/changed ]; then action=restart; fi
+      ${pkgs.util-linux}/bin/flock -u 9
+      for unit in site-vps-proxy.service ${lib.optionalString (web != { }) "nginx.service"}; do
+        if [ "$action" = start ]; then
+          state=$(${pkgs.systemd}/bin/systemctl show -P ActiveState "$unit")
+          [ "$state" = failed ] || [ "$state" = inactive ] || continue
+          [ -f ${certificate}/tls.crt ] && [ -f ${certificate}/tls.key ] || continue
         fi
-      fi
+        ${pkgs.systemd}/bin/systemctl reset-failed "$unit" || true
+        ${pkgs.systemd}/bin/systemctl "$action" "$unit"
+      done
+      ${pkgs.util-linux}/bin/flock 9
+      [ "$(readlink ${certificate} || true)" = "$generation" ] || continue
+      if [ "$action" = start ] && [ -f ${certState}/changed ]; then continue; fi
+      rm -f ${certState}/changed ${certState}/pending
+      break
     done
-    rm -f ${certState}/changed ${certState}/pending
   '';
 in
 {

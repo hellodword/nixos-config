@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prune unreferenced VPS release credentials and certificate state directories."""
 import argparse
+import fcntl
 from pathlib import Path
 import re
 import shutil
@@ -77,19 +78,21 @@ def prune_directory(base, keep, *, grace_seconds=900, now=None):
 def prune_certificate_bundles(cert_dir, *, grace_seconds=900, now=None):
     if not cert_dir.is_dir() or cert_dir.is_symlink():
         return []
-    keep = {"changed"}
-    for name in ("current", "previous", "pending"):
-        keep.update((name, f".{name}-next"))
-        link = cert_dir / name
-        if not link.is_symlink():
-            if name == "current":
+    with (cert_dir / ".lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        keep = {".lock", "changed"}
+        for name in ("current", "previous", "pending"):
+            keep.update((name, f".{name}-next"))
+            link = cert_dir / name
+            if not link.is_symlink():
+                if name == "current":
+                    return []
+                continue
+            target = link.readlink()
+            if target.is_absolute() or len(target.parts) != 1 or target.name in {".", ".."}:
                 return []
-            continue
-        target = link.readlink()
-        if target.is_absolute() or len(target.parts) != 1 or target.name in {".", ".."}:
-            return []
-        keep.add(target.name)
-    return prune_directory(cert_dir, keep, grace_seconds=grace_seconds, now=now)
+            keep.add(target.name)
+        return prune_directory(cert_dir, keep, grace_seconds=grace_seconds, now=now)
 
 
 def main():

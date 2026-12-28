@@ -648,7 +648,6 @@ class NetworkHarness:
         if callable(resume):
             command_started = time.monotonic()
             resume()
-            self.pending_window.replace(self.window)
         # A synchronous network operation has its own execution limit. All
         # senders and receiver checks then share one observation interval.
         if resume is not None:
@@ -800,10 +799,12 @@ class NetworkHarness:
         if not hold:
             self.traffic_checkpoint("transition")
 
-    def arrival_count(self):
-        return int(self.target.succeed(
-            "flock --shared /run/observations.jsonl grep -cF '/continuous/' /run/observations.jsonl"
-        ))
+    def arrival_count(self, *, publish_window=False):
+        command = "grep -cF /continuous/ /run/observations.jsonl"
+        if publish_window:
+            # No append may land between the recovery offset and the new marker.
+            command += " && " + self.publish_window
+        return int(self.target.succeed("flock --shared /run/observations.jsonl -c " + shlex.quote(command)))
 
     def disconnect(self, command):
         self.window_id = None
@@ -853,9 +854,9 @@ class NetworkHarness:
             return
 
         def restore_carrier():
-            outage["resume"] = self.arrival_count()
             outage["eth1"] = self.eth1_counters()
             verify_carrier_loss(eth1, outage["eth1"])
+            outage["resume"] = self.arrival_count(publish_window=True)
             command()
 
         try:
@@ -870,6 +871,7 @@ class NetworkHarness:
         for node, _, unit in senders:
             node.succeed(f"systemctl stop {unit}")
         self.target.succeed(
+            "flock --exclusive --timeout 75 /run/observations.tcp.lock "
             "flock --shared /run/observations.jsonl cp /run/observations.jsonl /run/observations-final.jsonl"
         )
         self.target.copy_from_machine("/run/observations-final.jsonl", "network")

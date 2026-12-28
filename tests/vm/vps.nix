@@ -481,8 +481,8 @@ in
             controller.wait_until_succeeds(remote(machine, "systemctl is-active " + unit), timeout=120)
 
         def poweroff(machine):
-            # Return the SSH acknowledgement before shutdown closes its connection.
-            succeed(machine, "systemd-run --unit=vps-test-poweroff --on-active=2s --timer-property=AccuracySec=100ms systemctl poweroff")
+            # The raw images have logind but no test-driver shell.
+            machine.send_monitor_command("system_powerdown")
             machine.wait_for_shutdown(timeout=datetime.timedelta(seconds=60))
 
         def powercycle(machine):
@@ -695,18 +695,18 @@ in
             fingerprint = "openssl x509 -noout -sha256 -fingerprint"
             expected = controller.succeed(f"{fingerprint} -in {certificate}").strip()
             for source, target in (("192.0.2.30", "192.0.2.11"), ("[2001:db8:1::30]", "[2001:db8:1::11]")):
+                for name in ("app.test.nix", "west.test.nix"):
+                    controller.wait_until_succeeds(
+                        f"set -o pipefail; timeout 10 openssl s_client -bind '{source}:0' -connect '{target}:443' "
+                        f"-servername {name} -verify_hostname {name} -verify_return_error -CAfile ${tls.ca.cert} "
+                        f"</dev/null 2>/dev/null | {fingerprint} | grep -Fx {shlex.quote(expected)}",
+                        timeout=30,
+                    )
                 body = controller.succeed(
                     f"curl --fail -sS --max-time 10 --cacert ${tls.ca.cert} --interface {source.strip('[]')} "
                     f"--resolve 'app.test.nix:443:{target}' https://app.test.nix"
                 )
                 assert body.strip() == "vps application", (target, body)
-                for name in ("app.test.nix", "west.test.nix"):
-                    actual = controller.succeed(
-                        f"set -o pipefail; timeout 10 openssl s_client -bind '{source}:0' -connect '{target}:443' "
-                        f"-servername {name} -verify_hostname {name} -verify_return_error -CAfile ${tls.ca.cert} "
-                        f"</dev/null 2>/dev/null | {fingerprint}"
-                    ).strip()
-                    assert actual == expected, (target, name, actual, expected)
             return expected
 
         def refresh_with_stopped_unit(unit):
@@ -737,6 +737,7 @@ in
 
         with subtest("An unchanged certificate restores the inactive proxy"):
             refresh_with_stopped_unit("site-vps-proxy.service")
+            check_west_tls("/run/leaf.crt")
             request(west_path, addresses["west"])
 
         with subtest("Each entry reaches native and userspace exits through both protocols"):

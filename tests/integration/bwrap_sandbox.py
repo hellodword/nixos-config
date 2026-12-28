@@ -62,19 +62,23 @@ def invoke_pty(command, *, input_text, cwd, env, input_after=None, timeout=20):
                         pending = pending[os.write(master, pending):]
                     except BlockingIOError:
                         pass
-                if readable:
+                done = False
+                while readable or (not pending and proc.poll() is not None and select.select([master], [], [], 0)[0]):
+                    readable = False
                     try:
                         data = os.read(master, 4096)
                     except OSError as exc:
-                        if exc.errno == errno.EIO:
+                        if exc.errno in (errno.EIO, errno.EAGAIN):
+                            done = exc.errno == errno.EIO
                             break
                         raise
                     if not data:
+                        done = True
                         break
                     chunks.append(data)
                     if not ready and input_after in b"".join(chunks):
                         ready = True
-                elif not pending and proc.poll() is not None:
+                if done or (not pending and proc.poll() is not None):
                     break
             returncode = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
     finally:
@@ -702,14 +706,16 @@ function {config["systemctl"]} {{
         sway_env = self.env | {"WLR_BACKENDS": "headless", "WLR_RENDERER": "pixman", "LIBGL_ALWAYS_SOFTWARE": "1"}
         with subprocess.Popen([config["sway"], "-c", "/dev/null"], env=sway_env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE) as sway:
             try:
-                deadline, host_sock = time.monotonic() + 10, None
-                while time.monotonic() < deadline and not host_sock:
+                deadline, host_sock, host_info = time.monotonic() + 10, None, ""
+                while time.monotonic() < deadline and not host_info:
                     self.assertIsNone(sway.poll(), "headless sway exited unexpectedly")
                     host_sock = next((p for p in self.runtime.glob("wayland-*") if p.is_socket()), None)
-                    time.sleep(0.05)
-                self.assertIsNotNone(host_sock, "headless sway did not create Wayland socket")
-
-                host_info = invoke([config["waylandInfo"]], env=self.env | {"WAYLAND_DISPLAY": host_sock.name}, text=True, timeout=10)
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        if host_sock and s.connect_ex(str(host_sock)) == 0:
+                            res = subprocess.run([config["waylandInfo"]], env=self.env | {"WAYLAND_DISPLAY": host_sock.name}, capture_output=True, text=True, timeout=5)
+                            host_info = res.stdout if res.returncode == 0 and "wp_security_context_manager_v1" in res.stdout else ""
+                    select.select([], [], [], 0 if host_info else 0.02)
+                self.assertTrue(host_info, "headless sway Wayland handshake did not become ready")
                 restricted_globals = (
                     "wp_security_context_manager_v1",
                     "zwlr_screencopy_manager_v1",
@@ -778,10 +784,15 @@ function {config["systemctl"]} {{
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         ) as daemon:
             try:
-                deadline = time.monotonic() + 10
-                while not host_bus.exists() and time.monotonic() < deadline:
-                    time.sleep(0.02)
-                self.assertTrue(host_bus.exists())
+                deadline, bus_ready = time.monotonic() + 10, False
+                while time.monotonic() < deadline and not bus_ready:
+                    self.assertIsNone(daemon.poll(), "dbus-daemon exited unexpectedly")
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                        bus_ready = host_bus.is_socket() and s.connect_ex(str(host_bus)) == 0 and subprocess.run(
+                            [config["gdbus"], "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.Peer.Ping"],
+                            env=self.env | {"DBUS_SESSION_BUS_ADDRESS": dbus_addr}, capture_output=True, timeout=5).returncode == 0
+                    select.select([], [], [], 0 if bus_ready else 0.02)
+                self.assertTrue(bus_ready)
 
                 _, _, dargv = self.record(wrapper, env=self.env | {"DBUS_SESSION_BUS_ADDRESS": dbus_addr})
                 dargs = Arguments(dargv[:-2])

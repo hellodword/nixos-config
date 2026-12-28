@@ -21,10 +21,7 @@ let
   };
   restoreBootVeto = pkgs.writeShellScript "restore-site-boot-veto" ''
     set -eu
-    state=/run/site-network-policy/veto-state.nft
-    if [ ! -L /run/site-network-policy ] && [ -f "$state" ] && [ ! -L "$state" ]; then
-      exec ${pkgs.nftables}/bin/nft -f "$state"
-    fi
+    exec ${bootVeto} restore
   '';
   dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto" ''
     set -eu
