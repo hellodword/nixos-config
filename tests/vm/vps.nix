@@ -511,15 +511,29 @@ in
                 print(succeed(machine, "free -m; lsblk -o NAME,SIZE,FSTYPE,MOUNTPOINTS; df -h / /boot; ip -4 address show eth0"))
         with subtest("System DNS uses cached DoT and time is authenticated with NTS"):
             for machine in (edge, west):
-                controller.wait_until_succeeds(remote(machine, "chronyc -n ntpdata 192.0.2.30 | grep -Eq '^Authenticated *: Yes$'"), timeout=90)
+                succeed(
+                    machine,
+                    "chronyc -n waitsync 300 0 0 0.2"
+                    " && chronyc -n ntpdata 192.0.2.30 | grep -Eq '^Authenticated *: Yes$'"
+                    " && chronyc -n sources | grep -Eq '^\\^\\* 192\\.0\\.2\\.30\\b'"
+                    " && chronyc makestep 0.1 0"
+                    " && resolvectl flush-caches"
+                    " && resolvectl reset-statistics",
+                    timeout=90,
+                )
                 print(succeed(machine, "chronyc -n sources; chronyc -n authdata; resolvectl status"))
                 succeed(machine, "getent ahostsv4 cached-" + machine.name + ".fixture.example")
                 count = controller.succeed("cat /run/vps-dns-*.jsonl | grep -c cached-" + machine.name)
                 succeed(machine, "getent ahostsv4 cached-" + machine.name + ".fixture.example")
                 repeated = controller.succeed("cat /run/vps-dns-*.jsonl | grep -c cached-" + machine.name)
-                assert repeated == count, (
+                stats = succeed(machine, "resolvectl statistics")
+                hits = [int(line.split(":", 1)[1]) for line in stats.splitlines() if "Cache Hits:" in line]
+                assert repeated == count and hits and hits[0] >= 1, (
+                    repeated,
+                    count,
                     controller.succeed("cat /run/vps-dns-*.jsonl"),
-                    succeed(machine, "resolvectl statistics; resolvectl show-cache"),
+                    stats,
+                    succeed(machine, "resolvectl show-cache"),
                 )
             controller.succeed("systemctl stop vps-dns-0.service")
             for machine in (edge, west):

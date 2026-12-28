@@ -392,8 +392,9 @@ jobs:
         id: merge
         env:
           GH_TOKEN: ${{ github.token }}
-          NIX_CI_DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-        run: bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" merge-candidate
+        run: >-
+          bash "$RUNNER_TEMP/nix-ci-transfer/infra/ci/runner.sh" merge-candidate
+          --target-branch "${{ github.event.repository.default_branch }}"
 
       - name: Run release hook
         if: steps.merge.outputs.merged == 'true' && inputs.release != ''

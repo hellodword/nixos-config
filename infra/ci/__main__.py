@@ -253,6 +253,11 @@ def build_parser():
         default=None,
         help="Expected candidate commit SHA when applying a git bundle",
     )
+    update_parser.add_argument(
+        "--target-branch",
+        default=None,
+        help="Target branch to fast-forward when merging a verified candidate",
+    )
 
     return parser
 
@@ -415,6 +420,7 @@ def main(argv=None):
                 project_dir=args.project_dir,
                 state=state,
                 timings=args.timings,
+                target_branch=args.target_branch,
             )
             return 0
 

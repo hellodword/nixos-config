@@ -891,15 +891,14 @@ class UpdateContractAndCandidates(unittest.TestCase):
             )
             fake_gh.chmod(fake_gh.stat().st_mode | stat.S_IEXEC)
 
-            base_env = {
-                k: v for k, v in os.environ.items() if k not in ("NIX_CI_DEFAULT_BRANCH", "GITHUB_REF_NAME")
+            base_env = os.environ | {
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "GITHUB_REPOSITORY": "owner/repo",
+                "GITHUB_RUN_ID": "42",
+                "GITHUB_RUN_ATTEMPT": "1",
+                "NIX_CI_DEFAULT_BRANCH": "ambient-ignored",
+                "GITHUB_REF_NAME": "ambient-ignored",
             }
-            base_env.update(
-                PATH=f"{fake_bin}:{base_env.get('PATH', '')}",
-                GITHUB_REPOSITORY="owner/repo",
-                GITHUB_RUN_ID="42",
-                GITHUB_RUN_ATTEMPT="1",
-            )
 
             def run_prepare(checkout, lane, tag):
                 st, out = work / f"state-{lane}-{tag}" / "update", work / f"out-{lane}-{tag}"
@@ -1016,7 +1015,7 @@ class UpdateContractAndCandidates(unittest.TestCase):
             # The earlier lane is still merged after another verified fast-forward.
             git(project, "push", "--quiet", "origin", f"HEAD:refs/heads/{rec_remote['branch']}")
             retry_out = work / "retry-output"
-            with patch.dict(os.environ, merge_env | {"GITHUB_OUTPUT": str(retry_out)}):
+            with patch.dict(os.environ, merge_env | {"GITHUB_OUTPUT": str(retry_out)}, clear=True):
                 retry = update_mod.merge(project_dir=project, state=st_remote, timings=st_remote.parent / "timings.jsonl")
             self.assertTrue(retry["merged"])
             self.assertEqual(retry["pr"], m1_vals["pr"])
@@ -1070,9 +1069,9 @@ class UpdateContractAndCandidates(unittest.TestCase):
                 gh_state_path.write_text(json.dumps(data | {"patchAdvance": advance}))
                 race_out, race_summary = work / f"{target}-out", work / f"{target}-summary"
                 raced = subprocess.run(
-                    [*NIX_CI, "update", "merge", "--project-dir", str(checkout_3), "--state", str(st_3)],
+                    [*NIX_CI, "update", "merge", "--project-dir", str(checkout_3), "--state", str(st_3), "--target-branch", target],
                     env=base_env | {
-                        "NIX_CI_DEFAULT_BRANCH": target, "GITHUB_OUTPUT": str(race_out),
+                        "GITHUB_OUTPUT": str(race_out),
                         "GITHUB_STEP_SUMMARY": str(race_summary),
                     }, capture_output=True, text=True,
                 )

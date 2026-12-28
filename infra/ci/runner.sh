@@ -771,7 +771,7 @@ cmd_exec_hook() {
 }
 
 cmd_merge_candidate() {
-  local -a args=()
+  local -a args=("$@")
   if [[ "${INPUT_UPGRADE:-false}" == true ]]; then
     args+=(--timings "$NIX_CI_STATE/timings.jsonl")
   fi

@@ -430,9 +430,9 @@ def _resolve_local_origin_head(project_dir, remote_name="origin"):
     return None
 
 
-def resolve_target_branch(project_dir, repository=None):
-    if env_branch := os.environ.get("NIX_CI_DEFAULT_BRANCH", "").strip():
-        return env_branch
+def resolve_target_branch(project_dir, repository=None, *, target_branch=None):
+    if branch := (target_branch or "").strip():
+        return branch
     repo_slug = (repository or os.environ.get("GITHUB_REPOSITORY") or "").strip()
     local_remote = is_local_git_remote(project_dir, "origin")
     if repo_slug and not local_remote:
@@ -444,8 +444,6 @@ def resolve_target_branch(project_dir, repository=None):
             return queried
     if local_head := _resolve_local_origin_head(project_dir, "origin"):
         return local_head
-    if ref_name := os.environ.get("GITHUB_REF_NAME", "").strip():
-        return ref_name
     return "master"
 
 
@@ -560,12 +558,12 @@ def _confirm_existing_merge(project_dir, repository, pulls, head, current):
     return merged or next(iter(duplicates), "")
 
 
-def merge(*, project_dir, state, timings=None):
+def merge(*, project_dir, state, timings=None, target_branch=None):
     project_dir = Path(project_dir).resolve()
     state = Path(state).resolve()
     record = json.loads((state / "update.json").read_text(encoding="utf-8"))
     repository = os.environ["GITHUB_REPOSITORY"]
-    target = resolve_target_branch(project_dir, repository)
+    target = resolve_target_branch(project_dir, repository, target_branch=target_branch)
     head = record["head"]
     base = record["base"]
     branch = record["branch"]
