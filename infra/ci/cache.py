@@ -1,14 +1,10 @@
-#!/usr/bin/env python3
 """Classify store paths via local Ed25519 signature provenance and publish signed OCI caches."""
 
 import base64
-from contextlib import contextmanager
 import errno
-from functools import cache
 import json
 import netrc
 import os
-from pathlib import Path
 import re
 import socket
 import stat
@@ -18,13 +14,19 @@ import tempfile
 import threading
 import time
 import traceback
-from urllib.error import HTTPError
 import urllib.parse
 import urllib.request
 import uuid
+from contextlib import contextmanager
+from functools import cache
+from pathlib import Path
+from urllib.error import HTTPError
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 try:
     from .build import valid_paths
@@ -39,7 +41,6 @@ BACKGROUND_BATCH = 16
 DRAIN_BATCH = 64
 PUSH_TIMEOUT_SECONDS = 1800
 FINALIZE_DRAIN_SECONDS = 720
-NIX32_ALPHABET = "0123456789abcdfghijklmnpqrsvwxyz"
 
 
 def output(command, **kwargs):
@@ -82,24 +83,24 @@ def parse_trusted_public_keys(keys):
     return parsed
 
 
+@cache
+def sri_to_nix32(nar_hash):
+    digest = output(["nix", "hash", "convert", "--hash-algo", "sha256", "--to", "nix32", nar_hash])
+    return "sha256:" + digest
+
+
 def normalize_nar_hash(nar_hash):
     if not isinstance(nar_hash, str) or not nar_hash:
         raise ValueError("missing narHash")
     if nar_hash.startswith("sha256:") and len(nar_hash) == 59:
+        if not re.fullmatch("[0-9abcdfghijklmnpqrsvwxyz]+", nar_hash[7:]):
+            raise ValueError("invalid nix32 sha256 digest")
         return nar_hash
     if nar_hash.startswith("sha256-"):
-        raw = base64.b64decode(nar_hash.removeprefix("sha256-"))
+        raw = base64.b64decode(nar_hash.removeprefix("sha256-"), validate=True)
         if len(raw) != 32:
             raise ValueError(f"unexpected sha256 byte length {len(raw)}")
-        chars = []
-        for idx in range(51, -1, -1):
-            bit = idx * 5
-            byte_idx, bit_offset = bit // 8, bit % 8
-            val = (raw[byte_idx] >> bit_offset) | (
-                0 if byte_idx >= 31 else (raw[byte_idx + 1] << (8 - bit_offset))
-            )
-            chars.append(NIX32_ALPHABET[val & 0x1F])
-        return "sha256:" + "".join(chars)
+        return sri_to_nix32(nar_hash)
     raise ValueError(f"unsupported narHash format: {nar_hash!r}")
 
 
@@ -109,7 +110,7 @@ def classify_path_info_signature(store_path, info, trusted_keys):
         return ("MALFORMED", "entry is not an object")
     try:
         nar_hash = normalize_nar_hash(info.get("narHash"))
-    except Exception as error:
+    except (ValueError, OSError, subprocess.CalledProcessError) as error:
         return ("MALFORMED", str(error))
     nar_size = info.get("narSize")
     if not isinstance(nar_size, int) or nar_size < 0:
@@ -523,13 +524,12 @@ class Publisher:
         self.configuration = configuration
         self.upgrade = manifest.get("upgrade")
         self.dry_run = target_unreachable(self.state, manifest, tier)
-        if self.dry_run:
-            if (
-                configuration["registry"] != cfg["registry"] or configuration["repository"] != cfg["repository"]
-                or configuration["public_key"] != cfg["publicKey"] or configuration.get("no_ssl")
-                or not os.environ.get("ORANC_USERNAME") or not os.environ.get("ORANC_PASSWORD")
-            ):
-                raise RuntimeError("Missing or inconsistent registry publication settings")
+        if self.dry_run and (
+            configuration["registry"] != cfg["registry"] or configuration["repository"] != cfg["repository"]
+            or configuration["public_key"] != cfg["publicKey"] or configuration.get("no_ssl")
+            or not os.environ.get("ORANC_USERNAME") or not os.environ.get("ORANC_PASSWORD")
+        ):
+            raise RuntimeError("Missing or inconsistent registry publication settings")
         self.inventory = configuration["inventory"]
         self.outputs = set(self.inventory["outputs"])
         self.derivations = set(self.inventory["derivations"])
@@ -584,14 +584,8 @@ class Publisher:
 
         excluded = set(infos) & self.excluded
         candidates = {p: i for p, i in infos.items() if p not in excluded}
-        self.record(
-            {
-                "stage": "selection",
-                "paths": sorted(candidates),
-                "excluded": sorted(excluded),
-            },
-            "publication-paths.jsonl",
-        )
+        self.record({"stage": "selection", "paths": sorted(candidates), "excluded": sorted(excluded)},
+                    "publication-paths.jsonl")
 
         upstream_hits = set()
         target_hits = set()
@@ -619,30 +613,23 @@ class Publisher:
                 newly_pending[path] = candidates[path]
 
         self.pending.update(newly_pending)
-        self.record(
-            {
-                "kind": "publication",
-                "candidates": len(infos),
-                "excluded": len(excluded),
-                "upstreamHits": len(upstream_hits),
-                "targetHits": len(target_hits),
-                "pending": len(newly_pending),
-                "narBytes": sum(info["narSize"] for info in newly_pending.values()),
-            },
-        )
-        self.record(
-            {
-                "stage": "upload",
-                "upstreamHits": sorted(upstream_hits),
-                "targetHits": sorted(target_hits),
-                "pending": {path: info["narSize"] for path, info in newly_pending.items()},
-            },
-            "publication-paths.jsonl",
-        )
+        self.record({
+            "kind": "publication", "candidates": len(infos), "excluded": len(excluded),
+            "upstreamHits": len(upstream_hits), "targetHits": len(target_hits),
+            "pending": len(newly_pending), "narBytes": sum(info["narSize"] for info in newly_pending.values()),
+        })
+        self.record({
+            "stage": "upload", "upstreamHits": sorted(upstream_hits), "targetHits": sorted(target_hits),
+            "pending": {path: info["narSize"] for path, info in newly_pending.items()},
+        }, "publication-paths.jsonl")
 
     def reconcile(self, *, deadline=None):
         paths = valid_paths(sorted(self.outputs - self.seen), timeout=remaining_timeout(deadline))
         self.discover(paths, deadline=deadline)
+
+    def retry_later(self):
+        self.retry_failures += 1
+        self.next_background_upload = time.monotonic() + min(30.0, 2.0 ** self.retry_failures)
 
     def upload(self, *, drain, deadline=None):
         settings = self.configuration
@@ -693,7 +680,8 @@ class Publisher:
         upload_env = os.environ | {"ORANC_SIGNING_KEY": self.signing_key}
         for batch in batches:
             parallel = max(1, min(UPLOAD_PARALLEL, len(batch)))
-            nar_bytes = sum(self.pending[p]["narSize"] for p in batch)
+            event = {"kind": "cache-upload", "paths": len(batch),
+                     "narBytes": sum(self.pending[p]["narSize"] for p in batch)}
             started = time.monotonic()
             if self.dry_run:
                 subprocess.run(
@@ -705,47 +693,22 @@ class Publisher:
                 result = subprocess.run(
                     [*command, "--parallel", str(parallel)],
                     input="".join(path + "\n" for path in batch),
-                    text=True,
-                    env=upload_env,
+                    text=True, check=False, env=upload_env,
                     timeout=timeout,
                 )
             except subprocess.TimeoutExpired as error:
-                self.record(
-                    {
-                        "kind": "cache-upload",
-                        "paths": len(batch),
-                        "narBytes": nar_bytes,
-                        "seconds": time.monotonic() - started,
-                        "returncode": 124,
-                        "timedOut": True,
-                    },
-                )
+                self.record(event | {"seconds": time.monotonic() - started, "returncode": 124, "timedOut": True})
                 if drain or self.upgrade:
-                    raise TimeoutError(
-                        f"oranc push timed out after {timeout}s ({len(batch)} paths)"
-                    ) from error
-                self.retry_failures += 1
-                self.next_background_upload = time.monotonic() + min(
-                    30.0, 2.0 ** self.retry_failures
-                )
+                    raise TimeoutError(f"oranc push timed out after {timeout}s ({len(batch)} paths)") from error
+                self.retry_later()
                 return
-            self.record(
-                {
-                    "kind": "cache-upload",
-                    "paths": len(batch),
-                    "narBytes": nar_bytes,
-                    "seconds": time.monotonic() - started,
-                    "returncode": result.returncode,
-                    **({"dryRun": True, "candidate": self.upgrade["head"]} if self.dry_run else {}),
-                },
-            )
+            if self.dry_run:
+                event.update(dryRun=True, candidate=self.upgrade["head"])
+            self.record(event | {"seconds": time.monotonic() - started, "returncode": result.returncode})
             if result.returncode != 0:
                 if drain or self.upgrade:
                     result.check_returncode()
-                self.retry_failures += 1
-                self.next_background_upload = time.monotonic() + min(
-                    30.0, 2.0 ** self.retry_failures
-                )
+                self.retry_later()
                 return
             self.retry_failures = 0
             self.next_background_upload = 0.0

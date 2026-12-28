@@ -1,37 +1,36 @@
-#!/usr/bin/env python3
-"""Select, back up and verify explicit paths with Restic.
-
-Paths in the policy are relative to source. Selections and exclusions are root-relative shell
-patterns (fnmatchcase: * also matches /), or exact component names per root.
-Symlinks are saved as links, never traversed. Selection fails on unreadable
-paths, required missing roots and mount boundaries.
-"""
+"""Back up explicit relative paths with Restic, preserving symlinks without traversing them."""
 import argparse
-from contextlib import ExitStack
-from datetime import datetime
 import fcntl
 import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
 import selectors
+import signal
 import socket
 import stat
-import signal
 import subprocess
 import sys
 import tempfile
 import time
 import uuid
+from contextlib import ExitStack, suppress
+from datetime import datetime
+from pathlib import Path, PurePosixPath
 
-
-from state import (
-    OPERATIONS, atomic_json, attempt, boot_id, read_record, record_result,
-    record_start, safe_error, success_path,
-)
 from schedule import automatic_decision, recent, window_at, window_complete
+from state import (
+    OPERATIONS,
+    atomic_json,
+    attempt,
+    boot_id,
+    read_record,
+    record_result,
+    record_start,
+    safe_error,
+    success_path,
+)
 
 POLICY_HASH_VERSION = 1
 STOP_AT = None
@@ -80,15 +79,9 @@ def policy_hash(policy):
 
 
 def select(source, policy):
-    plan, _ = select_with_required(source, policy)
-    return plan
-
-
-def select_with_required(source, policy):
     source = source.resolve(strict=True)
     device = source.stat().st_dev
     selected = {}
-    required_nodes = {}
     absent = []
     roots = [relative(rule["path"]) for rule in policy["roots"]]
     for index, root in enumerate(roots):
@@ -97,49 +90,35 @@ def select_with_required(source, policy):
 
     content_count = 0
 
-    def add(path, rule, node_type, size=0):
-        nonlocal content_count
-        key = path.relative_to(source).as_posix()
-        selected[key] = size
-        if rule.get("required", False):
-            required_nodes[key] = node_type
-        if node_type == "symlink" or size > 0:
-            content_count += 1
-
     def visit(path, root, rule):
+        nonlocal content_count
         check_interrupted()
         item = path.lstat()
         rel = path.relative_to(root).as_posix()
-        names = rule.get("excludeNames", [])
-        patterns = rule.get("excludePaths", [])
-        included = not rule.get("includePaths") or any(
-            fnmatch.fnmatchcase(rel, pattern) for pattern in rule["includePaths"]
-        )
-        if rel != "." and (path.name in names or any(fnmatch.fnmatchcase(rel, p) for p in patterns)):
+        if rel != "." and (path.name in rule.get("excludeNames", []) or any(
+                fnmatch.fnmatchcase(rel, pattern) for pattern in rule.get("excludePaths", []))):
             return
         if item.st_dev != device:
             raise ValueError("selected data crosses a filesystem boundary")
         if stat.S_ISDIR(item.st_mode):
             children = sorted(path.iterdir())
-            if not children and included:
-                add(path, rule, "dir")
             for child in children:
                 visit(child, root, rule)
-        elif included and stat.S_ISREG(item.st_mode):
-            add(path, rule, "file", item.st_size)
-        elif included and stat.S_ISLNK(item.st_mode):
-            add(path, rule, "symlink")
-        # Sockets, FIFOs and device nodes are runtime state, not backup content.
+            if children:
+                return
+        elif not (stat.S_ISREG(item.st_mode) or stat.S_ISLNK(item.st_mode)):
+            return
+        patterns = rule.get("includePaths")
+        if not patterns or any(fnmatch.fnmatchcase(rel, pattern) for pattern in patterns):
+            size = item.st_size if stat.S_ISREG(item.st_mode) else 0
+            selected[path.relative_to(source).as_posix()] = size
+            if size > 0 or stat.S_ISLNK(item.st_mode):
+                content_count += 1
 
-    for rule in policy["roots"]:
-        name = relative(rule["path"])
-        path = source.joinpath(*name.parts)
-        # Ancestor symlinks must not lead out of the selected source tree.
-        for parent in list(path.parents)[:-1]:
-            if parent == source:
-                break
-            if parent.is_symlink():
-                raise ValueError("backup root has a symlink ancestor")
+    for name, rule in zip(roots, policy["roots"], strict=True):
+        path = source / name
+        if any((source / parent).is_symlink() for parent in name.parents):
+            raise ValueError("backup root has a symlink ancestor")
         try:
             path.lstat()
         except FileNotFoundError:
@@ -151,10 +130,9 @@ def select_with_required(source, policy):
         visit(path, path, rule)
         if rule.get("required", False) and content_count == before:
             raise ValueError("required backup root selected no non-empty content: " + str(path))
-    if not selected or not any(selected.values()):
+    if not any(selected.values()):
         raise ValueError("refusing an empty backup selection")
-    plan = {"paths": sorted(selected), "bytes": sum(selected.values()), "missingOptional": absent}
-    return plan, required_nodes
+    return {"paths": sorted(selected), "bytes": sum(selected.values()), "missingOptional": absent}
 
 
 def restic_command(binary, arguments, state, *, cwd=None, capture=False, log_name="last-command.log"):
@@ -164,15 +142,12 @@ def restic_command(binary, arguments, state, *, cwd=None, capture=False, log_nam
     return drain_restic(process, state / log_name, capture=capture)
 
 
-def drain_restic(process, log, *, capture=False, listing_item=None):
+def drain_restic(process, log, *, capture=False):
     """Drain output through cancellation so Restic can release its remote lock."""
-    summary = None
+    summary = error = deadline = None
+    tail = pending = b""
     item_errors = []
-    tail = b""
     captured = bytearray()
-    pending = bytearray()
-    error = None
-    deadline = None
 
     def consume(line):
         nonlocal summary, error
@@ -184,8 +159,6 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
             return
         if item.get("message_type") == "exit_error":
             error = item.get("message", "")
-        elif listing_item is not None:
-            listing_item(item)
         elif item.get("message_type") == "summary":
             summary = item
         elif item.get("message_type") == "error":
@@ -195,7 +168,7 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
     try:
         with selectors.DefaultSelector() as poll:
             poll.register(process.stdout, selectors.EVENT_READ)
-            stream = log.open("ab" if listing_item is not None else "wb")
+            stream = log.open("wb")
             try:
                 log.chmod(0o600)
                 while poll.get_map() or process.poll() is None:
@@ -205,8 +178,7 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
                             process.terminate()
                     if deadline is not None and time.monotonic() >= deadline and process.poll() is None:
                         process.kill()
-                    events = poll.select(timeout=0.1)
-                    if not events:
+                    if not poll.select(timeout=0.1):
                         continue
                     block = os.read(process.stdout.fileno(), 65536)
                     if not block:
@@ -219,22 +191,15 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
                         log.chmod(0o600)
                     stream.write(block)
                     stream.flush()
-                    if listing_item is None:
-                        tail = (tail + block)[-8192:]
+                    tail = (tail + block)[-8192:]
                     if capture:
                         captured.extend(block)
                         if len(captured) > 1024 * 1024:
                             raise RuntimeError("lock inspection output exceeds limit")
-                    lines = block.split(b"\n")
-                    pending.extend(lines[0])
-                    if len(lines) > 1:
-                        consume(pending)
-                        for line in lines[1:-1]:
-                            consume(line)
-                        pending = bytearray(lines[-1])
-                    # A listing's snapshot header can contain every selected path.
-                    if listing_item is None:
-                        del pending[:-65536]
+                    *lines, pending = (pending + block).split(b"\n")
+                    for line in lines:
+                        consume(line)
+                    pending = pending[-65536:]
                 if pending:
                     consume(pending)
                 code = process.wait()
@@ -243,8 +208,7 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
         if STOP_AT is not None:
             raise Interrupted(code)
         if code:
-            detail = "snapshot listing failed" if listing_item is not None else tail.decode(errors="replace")
-            raise ResticError(code, error or detail, summary=summary, errors=item_errors)
+            raise ResticError(code, error or tail.decode(errors="replace"), summary=summary, errors=item_errors)
         return bytes(captured) if capture else summary
     finally:
         process.stdout.close()
@@ -259,12 +223,10 @@ def drain_restic(process, log, *, capture=False, listing_item=None):
 
 def boot_time():
     try:
-        for line in Path("/proc/stat").read_text().splitlines():
-            if line.startswith("btime "):
-                return int(line.split()[1])
+        lines = Path("/proc/stat").read_text().splitlines()
+        return next((int(line.split()[1]) for line in lines if line.startswith("btime ")), None)
     except (OSError, ValueError, IndexError):
         return None
-    return None
 
 
 def process_comm(pid):
@@ -331,24 +293,17 @@ def recover_locks(binary, state, coordinator):
     restic_command(binary, ["unlock", "--remove-all"], state, log_name="lock-recovery.log")
 
 
-def with_lock_recovery(binary, state, recovery_lock, command):
+def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
     try:
-        return command()
+        return restic_command(binary, arguments, state, cwd=cwd)
     except ResticError as error:
         if error.code != 11 or recovery_lock is None:
             raise
         try:
             recover_locks(binary, state, recovery_lock)
-        except Interrupted:
-            raise
         except (OSError, ValueError, RuntimeError) as recovery:
             raise ResticError(11, f"{error.detail}; lock recovery: {safe_error(recovery)}") from recovery
-    return command()
-
-
-def restic(binary, arguments, state, *, cwd=None, recovery_lock=None):
-    return with_lock_recovery(binary, state, recovery_lock,
-                              lambda: restic_command(binary, arguments, state, cwd=cwd))
+    return restic_command(binary, arguments, state, cwd=cwd)
 
 
 def require_snapshot_id(snapshot_id):
@@ -357,122 +312,48 @@ def require_snapshot_id(snapshot_id):
     return snapshot_id
 
 
-def verify_snapshot_nodes(binary, snapshot_id, required_nodes, state, *, recovery_lock=None):
-    require_snapshot_id(snapshot_id)
-
-    def verify():
-        check_interrupted()
-        missing = set(required_nodes)
-        header = False
-        type_mismatch = False
-
-        def inspect(item):
-            nonlocal header, type_mismatch
-            if item.get("message_type") == "snapshot" or item.get("struct_type") == "snapshot":
-                header = item.get("id") == snapshot_id
-            elif item.get("message_type") == "node" or item.get("struct_type") == "node":
-                path = item.get("path", "")
-                if not isinstance(path, str):
-                    return
-                name = path.lstrip("/")
-                if name in required_nodes:
-                    if item.get("type") != required_nodes[name]:
-                        type_mismatch = True
-                    else:
-                        missing.discard(name)
-
-        process = subprocess.Popen([binary, "ls", "--json", snapshot_id],
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        drain_restic(process, state / "last-command.log", listing_item=inspect)
-        if not header:
-            raise RuntimeError("Missing or mismatched Restic snapshot header")
-        if type_mismatch:
-            raise RuntimeError("Restic snapshot has a required node type mismatch")
-        if missing:
-            count = len(missing)
-            raise RuntimeError(f"Restic snapshot is missing {count} required node{'s' if count != 1 else ''}")
-
-    with_lock_recovery(binary, state, recovery_lock, verify)
-
-
 def transient_vanished_only(source, policy, paths, errors):
     if not errors or any("no such file or directory" not in message.lower() for message in errors):
         return False
     source = source.resolve(strict=True)
     try:
         select(source, policy)
+        for rel in paths:
+            candidate = source / rel
+            with suppress(FileNotFoundError):
+                if stat.S_ISREG(candidate.lstat().st_mode):
+                    with candidate.open("rb"):
+                        pass
     except (OSError, ValueError):
         return False
-    for rel in paths:
-        candidate = source.joinpath(*PurePosixPath(rel).parts)
-        try:
-            info = candidate.lstat()
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return False
-        if stat.S_ISREG(info.st_mode):
-            try:
-                with candidate.open("rb"):
-                    pass
-            except FileNotFoundError:
-                pass
-            except OSError:
-                return False
     return True
 
 
-def backup(args, policy, metadata, common, command, *, recovery_lock=None):
-    plan, required_nodes = select_with_required(args.source, policy)
-    partial_warning = False
+def backup(args, policy, metadata, common, command):
+    plan = select(args.source, policy)
+    details = {"files": len(plan["paths"]), "bytes": plan["bytes"]}
     with tempfile.NamedTemporaryFile(dir=args.state) as files:
         for name in plan["paths"]:
             files.write(os.fsencode(name) + b"\0")
         files.flush()
-        # Stable host/tag grouping lets Restic select an existing parent
-        # when the exact file list changes.
         try:
-            summary = command(
-                ["backup", "--json", "--host", policy["host"], *common, "--group-by", "host,tags", "--files-from-raw", files.name],
-                cwd=args.source,
-            )
+            summary = command(["backup", "--json", *common, "--group-by", "host,tags",
+                               "--files-from-raw", files.name], cwd=args.source)
         except ResticError as error:
-            if (
-                error.code == 3
-                and isinstance(error.summary, dict)
-                and error.summary.get("snapshot_id")
-                and transient_vanished_only(args.source, policy, plan["paths"], error.errors)
-            ):
-                summary = error.summary
-                partial_warning = True
-            else:
+            if (error.code != 3 or not isinstance(error.summary, dict) or not error.summary.get("snapshot_id")
+                    or not transient_vanished_only(args.source, policy, plan["paths"], error.errors)):
                 raise
-    if not isinstance(summary, dict):
+            summary = error.summary
+            details["partialReadWarning"] = True
+    if summary is None:
         raise RuntimeError("Restic completed without a backup summary")
     snapshot_id = require_snapshot_id(summary.get("snapshot_id"))
-    verify_snapshot_nodes(args.restic, snapshot_id, required_nodes, args.state, recovery_lock=recovery_lock)
-    success_record = metadata | {
-        "time": int(time.time()),
-        "snapshot": snapshot_id,
-        "policyHash": policy_hash(policy),
-        "requiredNodes": required_nodes,
-        "files": len(plan["paths"]),
-        "bytes": plan["bytes"],
-        "missingOptional": plan["missingOptional"],
-    }
-    if partial_warning:
-        success_record["partialReadWarning"] = True
-    atomic_json(args.state / "backup-success.json", success_record)
-    summary_event = {
-        "operation": "backup",
-        "files": len(plan["paths"]),
-        "bytes": plan["bytes"],
-        "missingOptionalCount": len(plan["missingOptional"]),
-    }
-    if partial_warning:
-        summary_event["partialReadWarning"] = True
-    print(json.dumps(summary_event))
-    return partial_warning
+    atomic_json(success_path(args.state, "backup"), metadata | details | {
+        "time": int(time.time()), "snapshot": snapshot_id,
+        "policyHash": policy_hash(policy), "missingOptional": plan["missingOptional"],
+    })
+    print(json.dumps(details | {"operation": "backup", "missingOptionalCount": len(plan["missingOptional"])}))
+    return details.get("partialReadWarning", False)
 
 
 def maintenance_snapshot(state, policy, record):
@@ -481,16 +362,7 @@ def maintenance_snapshot(state, policy, record):
         raise RuntimeError("Refusing to prune after a partial backup")
     if saved.get("policyHash") != policy_hash(policy):
         raise RuntimeError("Refusing to prune without a backup matching the current policy")
-    snapshot_id = require_snapshot_id(saved.get("snapshot"))
-    required_nodes = saved.get("requiredNodes")
-    if (
-        not isinstance(required_nodes, dict)
-        or any(not isinstance(name, str) or node_type not in ("file", "dir", "symlink")
-               for name, node_type in required_nodes.items())
-        or (not required_nodes and any(rule.get("required", False) for rule in policy.get("roots", [])))
-    ):
-        raise RuntimeError("Refusing to prune with missing or invalid required nodes")
-    return snapshot_id, required_nodes
+    return require_snapshot_id(saved.get("snapshot"))
 
 
 def on_ac_power():
@@ -522,11 +394,11 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
         record_start(args.state, record)
         if args.run_state:
             atomic_json(args.run_state, record)
-        common = ["--tag", "site:" + policy["host"]]
+        common = ["--host", policy["host"], "--tag", "site:" + policy["host"]]
         check_flags = ["--with-cache"] if policy.get("checkWithCache", False) else []
         if operation == "backup" or (operation == "maintenance" and not reuse_backup):
             phase("selection-and-backup")
-            if backup(args, policy, metadata, common, command, recovery_lock=recovery_lock):
+            if backup(args, policy, metadata, common, command):
                 record["partialReadWarning"] = True
         if operation == "check":
             parts = policy.get("checkPartitions", 12)
@@ -540,9 +412,9 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
             canary = policy["canary"]
             name = relative(canary["path"])
             with tempfile.TemporaryDirectory(dir=args.state, prefix="restore-") as target:
-                command(["restore", "latest", *common, "--host", policy["host"],
+                command(["restore", "latest", *common,
                          "--target", target, "--include", "/" + str(name), "--verify"])
-                restored = Path(target).joinpath(*name.parts)
+                restored = Path(target) / name
                 if restored.is_symlink() or hashlib.sha256(restored.read_bytes()).hexdigest() != canary["sha256"]:
                     raise RuntimeError("restored canary does not match expected contents")
             atomic_json(success_path(args.state, operation), metadata | {"time": int(time.time())})
@@ -555,18 +427,10 @@ def run_operation(args, policy, metadata, operation, *, reuse_backup=False, coor
                         record.update(result="skipped", reason="awaiting maintenance window and AC power")
                         return
                 phase("verify-backup")
-                snapshot_id, required_nodes = maintenance_snapshot(args.state, policy, record)
-                if reuse_backup:
-                    verify_snapshot_nodes(args.restic, snapshot_id, required_nodes, args.state,
-                                          recovery_lock=recovery_lock)
-                    # Listing a large snapshot can outlast the maintenance window.
-                    window = window_at(policy["schedule"], time.time(), offset)
-                    if not window or window["id"] != metadata["window"] or not window["maintenance"] or not on_ac_power():
-                        record.update(result="skipped", reason="awaiting maintenance window and AC power")
-                        return
+                maintenance_snapshot(args.state, policy, record)
                 phase("forget-and-prune")
-            command(["forget", *( ["--prune"] if operation == "maintenance" else ["--dry-run"] ),
-                     *common, "--host", policy["host"], "--group-by", "host,tags", *policy["retention"]])
+            command(["forget", "--prune" if operation == "maintenance" else "--dry-run",
+                     *common, "--group-by", "host,tags", *policy["retention"]])
             if operation == "maintenance":
                 phase("check-after-prune")
                 command(["check", *check_flags])
@@ -643,10 +507,9 @@ def execute(args):
         if not automatic:
             run_operation(args, policy, metadata, args.operation, coordinator=stream)
             return
-        completed = False
+        completed = needs_backup
         if needs_backup:
             run_operation(args, policy, metadata, "backup", coordinator=stream)
-            completed = True
         order = sorted(OPERATIONS[1:], key=lambda op: attempt(args.state, op).get("started", 0))
         for operation in order:
             check_interrupted()

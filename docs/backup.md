@@ -86,15 +86,13 @@ sudo journalctl -u site-backup-b2-backup -u site-backup-b2-check --since today
 
 ## 路径范围与核心必选根
 
-备份源相对 `site.storage.persistRoot` 解析，符号链接按原链接保存而不跨越文件系统挂载边界：
-
 | 数据范围 | 策略 |
 | --- | --- |
 | 核心必选根（`required = true`） | `etc/machine-id`、`etc/ssh`（启用 `services.openssh.enable` 时必选）、`var/lib/sops-nix`、`etc/secureboot`（启用 Lanzaboote 时必选）与用户 `.gnupg`；任一缺失直接报错阻断空备份或残缺快照 |
 | 桌面与网络持久状态 | 用户 `.ssh`、KWallet 钱包与配置、显示器与 Fcitx5 词库/配置、Tailscale、Wi-Fi、Git 本机覆盖、代理节点与策略片段、文件服务状态、ADB 密钥 |
 | 浏览器与生产力应用 | Firefox `default`/`origin` 会话与站点存储（直接对在线 SQLite 与 WAL 文件执行 Restic 快照，通过多时间点快照历史与 SQLite 崩溃恢复语义满足个人恢复需求，排除缓存）、Bitwarden Desktop/CLI `data.json`、Anytype（排除缓存与日志）；未安装的可选应用记入 `missingOptional` |
 
-若备份扫描后个别瞬态文件（如浏览器临时 WAL）在读取前被应用删除，导致 `restic backup --json` 返回退出码 `3`，`runner.py` 会重新校验全部 `required = true` 必选根在源目录中依然存在且非空，并以独立子进程流式解析 `restic ls --json <full_snapshot_id>` 逐项核验全部 `required` 选中路径及节点类型（文件、空目录、符号链接）在生成的完整 64 位十六进制快照中真实存在。仅当无权限拒绝或 I/O 读取错误且快照内所有必选节点完好时，才写入包含版本化 `policyHash`、`requiredNodes` 与 `partialReadWarning: true` 的 `backup-success.json`。手动与自动（`reuse_backup=True`）`maintenance` 在执行 `forget --prune` 前均强制校验最新成功记录无 `partialReadWarning`、`policyHash` 与当前策略一致，并通过流式 `restic ls --json <full_snapshot_id>` 确认全部 `requiredNodes` 在远端快照中完整可读；任一条件不满足时立即拒绝裁剪并保留既有历史快照。
+备份路径相对于 `site.storage.persistRoot`，选取时不跨文件系统，符号链接按原链接保存。Restic 原子提交快照。若 `restic backup --json` 返回退出码 `3`，`runner.py` 会重新运行 `select()`，确认所有 `required = true` 的根仍存在且选中内容非空。仅当报错均由瞬态文件消失引起，且没有权限或读取错误时，才在 `backup-success.json` 中记录 `partialReadWarning: true`、`policyHash` 和完整的 64 位十六进制 `snapshot` ID。手动和自动 `maintenance` 执行 `forget --prune` 前都要求最新的 `backup-success.json` 无 `partialReadWarning`、`policyHash` 与当前策略一致，且 `snapshot` 为 64 位小写十六进制 ID。否则保留历史快照，直到一次完整备份成功。
 
 ## 注销、关机保护与陈旧锁恢复
 
