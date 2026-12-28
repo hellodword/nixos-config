@@ -241,10 +241,7 @@ in
       ipv6.mode = "underlay";
       purposeRouting.enable = true;
       clash.enable = true;
-      exclude = {
-        dns = [ "tls://dns.test.nix:24003" ];
-        bootstrap = [ "192.168.1.20" ];
-      };
+      exclude.dns = [ "tls://dns.test.nix:24003" ];
       providerFile = "/run/provider.json";
       directNetworks = [
         "192.0.2.30/32"

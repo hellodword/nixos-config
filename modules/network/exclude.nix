@@ -22,14 +22,15 @@ let
     builtins.toJSON {
       inherit state address;
       upstreams = cfg.exclude.dns;
-      bootstrap = cfg.exclude.bootstrap;
       tailnet = config.services.tailscale.enable;
       user = "site-exclude-dns";
       python = "${pkgs.python3}/bin/python3";
       dnsdist = "${pkgs.dnsdist}/bin/dnsdist";
-      curl = "${pkgs.curl}/bin/curl";
       caStore = "${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt";
-      knownUpstreams = upstreams.direct ++ upstreams.proxy;
+      knownUpstreams =
+        upstreams.direct
+        ++ upstreams.proxy
+        ++ lib.concatMap (g: g.upstreams or [ ]) (lib.attrValues (cfg.dnsPolicy.groups or { }));
       setpriv = "${pkgs.util-linux}/bin/setpriv";
       mount = "${pkgs.util-linux}/bin/mount";
       sudo = "/run/wrappers/bin/sudo";
@@ -52,11 +53,6 @@ in
       type = lib.types.listOf lib.types.str;
       default = directDNS;
       description = "Default real-address DNS upstreams for excluded applications and site-direct containers.";
-    };
-    bootstrap = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
-      default = directDNS;
-      description = "IP-addressed DNS upstreams used to resolve excluded DNS server hostnames.";
     };
   };
   config = lib.mkIf (cfg.enable or false) {

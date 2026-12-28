@@ -6,10 +6,6 @@
 }:
 let
   cfg = config.site.network;
-  dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto-sing-box" ''
-    set -eu
-    exec ${pkgs.python3}/bin/python3 ${../../scripts/network}/boot_veto.py --nft ${pkgs.nftables}/bin/nft downgrade-lock
-  '';
   render = pkgs.writeShellScript "render-split-network" ''
     umask 077
     export PATH=${lib.makeBinPath [ pkgs.hujsonfmt ]}:$PATH
@@ -114,7 +110,7 @@ in
         ExecStartPost = [
           "+${pkgs.systemd}/bin/systemctl --no-block start site-network-veto-reconcile.service"
         ];
-        ExecStopPost = [ "+${dropBootVeto}" ];
+        ExecStopPost = [ "+${cfg.dropBootVeto}" ];
         Restart = "on-failure";
         RestartSec = "5s";
         UMask = "0077";

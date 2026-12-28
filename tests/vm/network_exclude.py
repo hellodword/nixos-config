@@ -1,4 +1,4 @@
-"""User commands, shared and private DNS, agent SSH and Docker on native egress."""
+"""User commands, shared real-address DNS, agent SSH and Docker on native egress."""
 import shlex
 
 
@@ -18,10 +18,8 @@ def run(client, target, container_request):
     assert observed == "192.168.1.10", observed
     observed = user("net direct " + request.replace("curl -4", "curl -6")).strip()
     assert observed == "2001:db8:10::10", observed
-    assert user("net direct --dns " + cn_dns + " -- " + query).strip() == "192.0.2.30"
     shell_input = query + "; exit\n"
-    assert "192.0.2.30" in user("printf %s " + shlex.quote(shell_input) +
-                                " | net direct --dns " + cn_dns)
+    assert "198.51.100.30" in user("printf %s " + shlex.quote(shell_input) + " | net direct")
 
     client.succeed("docker run -d --name excluded --network site-direct network-workflow:test")
     client.succeed("docker run -d --name excluded-web --network site-direct network-workflow:test httpd -f -p 8080 -h /www")
@@ -34,22 +32,12 @@ def run(client, target, container_request):
     assert client.succeed("docker run --rm --network site-direct --dns 192.168.1.20 "
                           "network-workflow:test " + query).strip() == "192.168.1.20"
 
-    # Keep a temporary environment alive while changing the shared resolver.
-    script = ("set -eu; " + query + " > /home/desktop/private-before; "
-              "touch /home/desktop/private-ready; "
-              "while ! test -e /home/desktop/private-go; do sleep 0.1; done; "
-              "net direct " + query + " > /home/desktop/private-after")
-    client.succeed("systemd-run --unit=exclude-private --property=User=desktop "
-                   "--setenv=HOME=/home/desktop --setenv=PATH=/run/current-system/sw/bin "
-                   "net direct --dns " + cn_dns + " -- bash -c " + shlex.quote(script))
-    client.wait_until_succeeds("test -e /home/desktop/private-ready", timeout=30)
     user("net direct dns set " + cn_dns)
     assert client.succeed("docker exec excluded " + query).strip() == "192.0.2.30"
     assert user("net direct " + query).strip() == "192.0.2.30"
+    assert user("net direct net direct " + query).strip() == "192.0.2.30"
     user("net direct dns set " + global_dns)
-    user("touch /home/desktop/private-go")
-    client.wait_until_succeeds("test $(systemctl show exclude-private -p ActiveState --value) = inactive")
-    assert user("cat ~/private-before ~/private-after").splitlines() == ["192.0.2.30"] * 2
+    assert user("net direct " + query).strip() == "198.51.100.30"
 
     # The public key selects a signing identity in the caller's GPG agent.
     user("mkdir -p -m700 ~/.gnupg; printf 'enable-ssh-support\\n' > ~/.gnupg/gpg-agent.conf; "

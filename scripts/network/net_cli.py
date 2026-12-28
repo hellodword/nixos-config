@@ -69,13 +69,7 @@ def human_status(data, color=False):
 
 
 def _escape_html(text):
-    return (
-        text.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-        .replace("'", "&#x27;")
-    )
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;").replace("'", "&#x27;")
 
 
 def status(flags):
@@ -99,12 +93,8 @@ def parse(argv):
     import argparse
     import math
 
-    parser = argparse.ArgumentParser(
-        prog="net",
-        description=__doc__,
-        epilog="Run `net` with no arguments for an instant unprivileged status overview.",
-        allow_abbrev=False,
-    )
+    parser = argparse.ArgumentParser(prog="net", description=__doc__, allow_abbrev=False,
+                                     epilog="Run `net` with no arguments for an instant unprivileged status overview.")
     commands = parser.add_subparsers(dest="command", required=True, metavar="COMMAND")
 
     def command(name, help_text):
@@ -117,7 +107,7 @@ def parse(argv):
     command("protect", "Enable protected egress and verify tunnel, DNS, and proxy readiness")
     command("lock", "Block ordinary WAN egress while keeping Tailnet and `net direct` available")
     command("direct", "Run a command or shell on native physical egress, or manage direct DNS")
-    trace = command("trace", "Trace matched policy rules and compare :5302 FakeIP vs :5300 real DNS")
+    trace = command("trace", "Compare :5302 FakeIP vs :5300 real DNS and probe live :10800 routing")
     trace.add_argument("--connect", action="store_true", help="Test live SOCKS5h/TLS handshake via :10800")
     trace.add_argument("target", metavar="DOMAIN|IP|URL", help="Target domain, IP, host:port, or URL")
     watch = command("watch", "Stream active connections, matched rules, outbound chains, and transfer rates")
@@ -130,17 +120,11 @@ def parse(argv):
     pin = actions.add_parser("set", help="Pin a purpose group to an authorized exit and hot-apply")
     pin.add_argument("purpose", metavar="PURPOSE")
     pin.add_argument("exit", metavar="EXIT")
-    actions.add_parser("reset", help="Clear a pinned exit (`all` clears every pin) and hot-apply").add_argument(
-        "purpose", metavar="PURPOSE|all"
-    )
-    command("dns", "Inspect per-group DoH/DoT health and cache hit rates, or flush local caches").add_argument(
-        "action", choices=["status", "flush"], nargs="?", default="status"
-    )
+    actions.add_parser("reset", help="Clear a pinned exit (`all` clears every pin) and hot-apply").add_argument("purpose", metavar="PURPOSE|all")
+    command("dns", "Inspect per-group DoH/DoT health and cache hit rates, or flush local caches").add_argument("action", choices=["status", "flush"], nargs="?", default="status")
     command("check", "Validate candidate fragments and provider configuration in an offline sandbox")
     command("apply", "Validate and atomically activate candidate policy with automatic rollback")
-    command("ipv6", "Inspect or atomically switch the runtime IPv6 mode (`on`, `underlay`, `off`)").add_argument(
-        "action", choices=["status", "on", "underlay", "off"], nargs="?", default="status"
-    )
+    command("ipv6", "Inspect or atomically switch the runtime IPv6 mode (`on`, `underlay`, `off`)").add_argument("action", choices=["status", "on", "underlay", "off"], nargs="?", default="status")
     logs = command("logs", "Aggregate journald and Mullvad daemon logs by subsystem")
     logs.add_argument("group", choices=["all", *LOG_UNITS], nargs="?", default="all")
     logs.add_argument("-f", "--follow", action="store_true", help="Follow live log output")

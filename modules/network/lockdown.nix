@@ -13,7 +13,12 @@ let
     MULLVAD_CACHE_DIR = "/run/site-network/mullvad-cache";
     MULLVAD_RPC_SOCKET_PATH = "/run/site-network-control/mullvad.sock";
   };
-  bootVeto = "${pkgs.python3}/bin/python3 ${../../scripts/network}/boot_veto.py --nft ${pkgs.nftables}/bin/nft";
+  python = pkgs.python3.withPackages (p: [ p.dnspython ]);
+  bootVeto = "${python}/bin/python3 ${../../scripts/network}/boot_veto.py --nft ${pkgs.nftables}/bin/nft";
+  vetoRulesets = lockdown.bootVetoRulesets {
+    tailscale = config.services.tailscale.enable;
+    tailscaleInterface = config.services.tailscale.interfaceName;
+  };
   restoreBootVeto = pkgs.writeShellScript "restore-site-boot-veto" ''
     set -eu
     state=/run/site-network-policy/veto-state.nft
@@ -35,7 +40,18 @@ let
 in
 {
   imports = [ ../core/reserved-ports.nix ];
+  options.site.network.dropBootVeto = lib.mkOption {
+    type = lib.types.path;
+    internal = true;
+    readOnly = true;
+  };
   config = lib.mkIf (config.site.network.enable or false) {
+    site.network.dropBootVeto = dropBootVeto;
+    environment.etc = {
+      "site-network/veto/closed.nft".text = vetoRulesets.closed;
+      "site-network/veto/lock.nft".text = vetoRulesets.lock;
+      "site-network/veto/protect.nft".text = vetoRulesets.protect;
+    };
     site.reservedPorts = [ lockdown.peer.port ];
     networking.firewall = {
       enable = true;
@@ -57,27 +73,7 @@ in
     ];
     networking.nftables.tables.site_boot_veto = {
       family = "inet";
-      content = ''
-        chain input {
-          type filter hook input priority 5; policy drop;
-          iifname "lo" accept
-          meta nfproto ipv4 udp sport 67 udp dport 68 accept
-          ip6 saddr fe80::/10 ip6 daddr fe80::/10 udp sport 547 udp dport 546 accept
-          ip6 hoplimit 255 icmpv6 type { nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert, nd-redirect } accept
-          ip6 saddr { ::, fe80::/10 } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept
-        }
-        chain output {
-          type filter hook output priority 5; policy drop;
-          oifname "lo" accept
-          meta nfproto ipv4 udp sport 68 udp dport 67 accept
-          ip6 saddr fe80::/10 ip6 daddr { fe80::/10, ff02::1:2, ff05::1:3 } udp sport 546 udp dport 547 accept
-          ip6 hoplimit 255 icmpv6 type { nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert } accept
-          ip6 saddr { ::, fe80::/10 } icmpv6 type { mld-listener-query, mld-listener-report, mld-listener-done, mld2-listener-report } accept
-        }
-        chain forward {
-          type filter hook forward priority 5; policy drop;
-        }
-      '';
+      content = vetoRulesets.closedChains;
     };
     networking.nftables.tables.site-source-guard = {
       family = "inet";

@@ -547,6 +547,30 @@ rec {
         python3 -m tests.integration.secrets -v
       '';
   network =
+    let
+      mkVetoDir =
+        name: opts:
+        let
+          rules = (import ../lib/lockdown.nix).bootVetoRulesets opts;
+        in
+        pkgs.linkFarm name (
+          map
+            (mode: {
+              name = "${mode}.nft";
+              path = pkgs.writeText "${name}-${mode}.nft" rules.${mode};
+            })
+            [
+              "closed"
+              "lock"
+              "protect"
+            ]
+        );
+      vetoNoTs = mkVetoDir "veto-rules-no-ts" { tailscale = false; };
+      vetoTs = mkVetoDir "veto-rules-ts" {
+        tailscale = true;
+        tailscaleInterface = "tailscale0";
+      };
+    in
     mixedPythonCheck
       {
         job = "network";
@@ -580,6 +604,7 @@ rec {
       [
         python
         pkgs.curl
+        pkgs.jq
         pkgs.hujsonfmt
         pkgs.sing-box
         (import ./route-regex.nix { inherit pkgs; })
@@ -594,7 +619,7 @@ rec {
       ''
         report=$out
         if [[ -d $out ]]; then report=$out/protocols; fi
-        PATH=${pkgs.bashInteractive}/bin:$PATH python3 -m tests.unit.test_network -v
+        VETO_RULES_NO_TS=${vetoNoTs} VETO_RULES_TS=${vetoTs} PATH=${pkgs.bashInteractive}/bin:$PATH python3 -m tests.unit.test_network -v
         python3 -m tests.integration.dns --dnsdist ${pkgs.dnsdist}/bin/dnsdist > "$report"
         python3 -m tests.integration.network --sing-box ${pkgs.sing-box}/bin/sing-box --template ${policy} --purpose-policy ${purposePolicy} --dnsdist ${pkgs.dnsdist}/bin/dnsdist >> "$report"
       '';

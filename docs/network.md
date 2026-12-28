@@ -16,7 +16,7 @@ flowchart LR
   DD -->|private/reject: NXDOMAIN · HTTPS/SVCB: 空 NOERROR · *.ts.net: 100.100.100.100| DD
   DD -->|仅 :5302 公共域名 A/AAAA (零缓存, TTL 1~5s)| Fake["sing-box alloc-in (127.0.0.1:5303 -> FakeIP)"]
   DD -->|非 A/AAAA · fakeip-exclude · :5300 真实解析 · :5301 bootstrap| Up["DoH(1,2) + DoT(3,4) 顺序回退上游池"]
-  Direct["net direct / *-direct 浏览器 / br-site-direct"] -->|169.254.53.54 / 127.53.x.y| DirectDD["site-network-exclude-dns (直连 dnsdist)"]
+  Direct["net direct / *-direct 浏览器 / br-site-direct"] -->|169.254.53.54| DirectDD["site-network-exclude-dns (直连 dnsdist)"]
 ```
 
 网络栈按三层职责运行：
@@ -39,9 +39,9 @@ net                                    # 免 sudo (<30ms) 查看门禁态、物�
 net status --json                      # 输出与 Waybar 共用的结构化公开状态快照
 net protect                            # 请求进入日常保护态（对账隧道、DNS 与代理并通过探针后切入 Protect）
 net lock                               # 主动锁死普通出网流量（保留 Tailnet 与 net direct，门禁切入 Lock）
-net direct [--dns URL] [CMD...]        # 在排除 cgroup 与私有挂载命名空间中运行直连命令或交互 shell
+net direct [CMD...]                    # 在排除 cgroup 与私有挂载命名空间中运行直连命令或交互 shell
 net direct dns [show|set URL...|reset] # 查看、临时覆盖或恢复本次开机排除环境与 site-direct 共用 DNS
-net trace [--connect] <DOMAIN|IP|URL>  # 静态命中规则序号 + :5302 FakeIP 与 :5300 真实解析对比 + :10800 握手实测
+net trace [--connect] <DOMAIN|IP|URL>  # 对比 :5302 FakeIP 与 :5300 真实解析，--connect 经 :10800 实测路由与出口链
 net watch [FILTER]                     # 自动读取 clash-secret 流式展示实时连接、命中规则、出口节点与上下行速率
 net exit [set <PURPOSE> <EXIT>|reset <PURPOSE>] # 查看各用途测速并原子更新 selections.json 热切换出口
 net dns [status|flush]                 # 查看各组 DoH/DoT UP/DOWN、切备计数与缓存命中率，或清空本机 DNS 缓存
@@ -74,7 +74,7 @@ Sway 状态栏 Waybar 的 `custom/net` 模块共用同一数据源（`net status
 | 症状 | 首查命令 | 重点观察与下一步 |
 | --- | --- | --- |
 | 切换 Wi-Fi 后无法出网 | `net`、`nmcli device status` | 核对门禁态（若为 `intent: lock` 运行 `net protect`）、物理网卡地址与网关、隧道及探针异常提示 |
-| 单个域名失败或走错出口 | `net trace --connect <域名或URL>` | 同屏核对静态命中片段与规则序号、`:5302` FakeIP 与 `:5300` 真实解析结果及 `:10800` 实际握手连通性 |
+| 单个域名失败或走错出口 | `net trace --connect <域名或URL>` | 同屏对比 `:5302` FakeIP 与 `:5300` 真实解析结果，并经 `:10800` 实测连通性、Clash 实时命中规则与出口链 |
 | DNS 解析慢或上游异常 | `net dns status`、`net logs dns` | 查看各组跨服务商 DoH/DoT `UP`/`DOWN` 状态、同请求顺序切备计数与缓存命中率，必要时 `net dns flush` |
 | 修改节点或规则未生效 | `net check`、`net apply` | 直接查看终端打印的校验报错或规则差异；激活回滚时用 `net logs proxy` 核对守护进程输出 |
 
@@ -105,15 +105,14 @@ Sway 状态栏 Waybar 的 `custom/net` 模块共用同一数据源（`net status
 ```sh
 net direct                                                   # 进入当前用户的直连排除 shell（提示符显示 [DIRECT]）
 net direct curl https://example.com/
-net direct --dns tls://1.1.1.1 -- curl https://example.com/  # 仅当次命令使用独立临时解析器（127.53.x.y）
 
-# 管理本次开机期间排除环境与 site-direct 容器网桥共用的上游 DNS
+# 管理本次开机期间排除环境与 site-direct 容器网桥共用的上游 DNS（支持数字 IP 或已声明目录域名）
 net direct dns show
 net direct dns set tls://223.5.5.5 https://120.53.53.53/dns-query
 net direct dns reset
 ```
 
-桌面同时提供 `firefox-direct` 与 `google-chrome-direct`（均支持重复传入 `--dns SERVER`），使用独立持久化的配置与缓存目录，在应用沙箱内经 `net direct` 直接访问物理网络，可与受保护的常规浏览器并行运行；无终端鉴权失败或已有实例占用同一配置锁时通过桌面通知提示。
+桌面同时提供 `firefox-direct` 与 `google-chrome-direct`，使用独立持久化的配置与缓存目录，在应用沙箱内经 `net direct` 直接访问物理网络与 `169.254.53.54:53`，可与受保护的常规浏览器并行运行；无终端鉴权失败或已有实例占用同一配置锁时通过桌面通知提示。
 
 ## 地址族与运行时切换
 

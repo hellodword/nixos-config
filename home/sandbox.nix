@@ -267,25 +267,16 @@ let
       preLaunch ? "",
     }:
     (pkgs.writeShellScriptBin name ''
-      dns=()
-      while [[ "''${1:-}" == --dns ]]; do
-        if [[ $# -lt 2 ]]; then
-          echo 'Usage: ${name} [--dns SERVER]... [--] [browser arguments...]' >&2
-          exit 2
-        fi
-        dns+=(--dns "$2")
-        shift 2
-      done
       if [[ "''${1:-}" == -- ]]; then shift; fi
       exec 9>"''${XDG_RUNTIME_DIR:?}/${name}.lock"
       if ! ${pkgs.util-linux}/bin/flock --nonblock 9; then
-        message='${name} is running; close its window before starting another DNS environment.'
+        message='${name} is already running; close its existing window first.'
         [[ -t 2 ]] || ${pkgs.libnotify}/bin/notify-send -u normal "${name}" "$message" || true
         echo "$message" >&2
         exit 1
       fi
       ${preLaunch}
-      /run/current-system/sw/bin/net direct "''${dns[@]}" -- ${command} "$@" || {
+      /run/current-system/sw/bin/net direct -- ${command} "$@" || {
         status=$?
         [[ -t 2 ]] || ${pkgs.libnotify}/bin/notify-send -u critical "${name}" "Failed to launch excluded browser (exit $status)." || true
         exit "$status"

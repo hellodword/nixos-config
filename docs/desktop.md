@@ -118,7 +118,7 @@ Sway 登录时自动启动 Fcitx5。默认使用美式键盘和全拼，每个�
 
 `firefox` 和桌面入口读取 `~/.config/mozilla/firefox/default`。默认资料使用 Arkenfox 加项目覆盖项，保留会话、cookie 和登录资料，并安装 Violentmonkey。`firefox-origin` 使用独立的空白 `origin` 资料，显式传入 `--profile` 或 `-P` 可选择其他资料。
 
-启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 与 `google-chrome-direct` 使用各自独立持久化的配置与缓存目录，经 `net direct` 访问物理网络与排除环境 DNS。见[网络指南](network.md#直连排除环境net-direct)。
+启用 `site.network.enable` 时，默认 Firefox、`firefox-origin` 和 Chrome 使用系统透明分流与 DNS。`firefox-direct` 与 `google-chrome-direct` 使用各自独立持久化的配置与缓存目录，经 `net direct` 访问物理网络与排除环境 DNS（`169.254.53.54`）。见[网络指南](network.md#直连排除环境net-direct)。
 
 VS Code 支持声明式扩展和界面安装，扩展数据与编辑器运行状态持久化，并启用 `remote.containers.mountWaylandSocket = true` 向 Dev Containers 转发宿主 Wayland 套接字。
 
@@ -196,7 +196,7 @@ Kitty 中 Ctrl+Shift+N / Ctrl+Shift+T 从当前目录打开新窗口 / 标签。
 
 | 标记 | 含义 |
 | --- | --- |
-| `[DIRECT]` | 当前 shell 位于[直连排除 cgroup](network.md#临时排除应用与-shell)，以粗体红色提醒 |
+| `[DIRECT]` | 当前 shell 位于[直连排除 cgroup](network.md#直连排除环境net-direct)，以粗体红色提醒 |
 | `[BW]` | 当前 shell 的 `BW_SESSION` 非空，实际解锁状态以 Bitwarden 的响应为准 |
 | `[NO BACKUP]` | 在 Git 工作树中，`laptop-git-backup` 缺少推送地址或对应的本地目录不存在。目录存在也无法确认提交已备份 |
 | `↕ 2` | 嵌套 shell 的 `SHLVL`，从 2 开始显示 |

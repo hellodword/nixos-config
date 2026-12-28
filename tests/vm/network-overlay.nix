@@ -354,7 +354,7 @@ in
                 assert peer.succeed(f"curl -4 --noproxy '*' --max-time 8 -sSf http://{name}:18080/exit-domain").strip() == source
 
         exit_dns()
-        harness.check_log(checks, "net trace exit.direct.test", "40-fixture.json/rules/0", retry=retry)
+        harness.check_log(checks, "net trace --connect http://exit.direct.test:18080", "route(direct)", retry=retry)
         harness.intercepted_dns(peer, "exit.proxy.test", [""], dual=True)
 
         # Force DERP relay fallback by dropping peer UDP 41641 while keeping control/STUN alive.

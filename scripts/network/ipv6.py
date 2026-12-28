@@ -365,7 +365,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
         status = tailscale_status()
         tail_running = (status is not None and status.get("BackendState") == "Running") or tailscale_routed(False)
     guard("off", allow_loopback=target != "off")
-    boot_veto.sync_if_managed(root, "closed", tailscale=tailscale)
+    boot_veto.sync_if_managed(root, "closed")
     policy_state.save(root / "ipv6-state.json", current)
     step = "stopping network services"
     try:
@@ -378,7 +378,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
         online = apply_policy()
         if target != "off":
             guard(target)
-        boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
+        boot_veto.sync_if_managed(root, "lock")
         if tail_active:
             run("systemctl", "start", "tailscaled.service")
         if active("systemd-resolved.service"):
@@ -392,7 +392,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
                 step = "waiting for Tailscale"
                 wait_tailscale(target != "on")
             step = "verifying protected DNS readiness"
-            boot_veto.reconcile_if_managed(root, tailscale=tailscale, underlay_path=underlay.STATE, require_protect=True)
+            boot_veto.reconcile_if_managed(root, underlay_path=underlay.STATE, require_protect=True)
         current["phase"] = "ready"
         policy_state.save(root / "ipv6-state.json", current)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
@@ -401,7 +401,7 @@ def transition(root, target, disconnect, apply_policy, tailscale=False):
                        phase="incomplete", failed_step=step)
         policy_state.save(root / "ipv6-state.json", current)
         try:
-            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale)
+            boot_veto.sync_if_managed(root, "lock")
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as veto_recovery:
             error.add_note("Restoring boot veto lock: " + error_summary(veto_recovery))
         try:

@@ -508,7 +508,7 @@ class NetworkHarness:
             self.user(query, fail=True)
             assert self.client.succeed(query).strip() == "192.0.2.30"
         trace = self.client.succeed("net trace --connect http://web.direct.test:18080")
-        assert all(part in trace for part in ("40-fixture.json/rules/0", "FakeIP=allocated", ":5302",
+        assert all(part in trace for part in ("route(direct)", "Chains", "FakeIP=allocated", ":5302",
                                                ":5300", "192.0.2.30", "SOCKS5h")), trace
         self.client.succeed("net watch --once", "net exit status")
         self.boot_underlay(checks)

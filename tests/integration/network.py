@@ -217,10 +217,10 @@ def purpose_paths(args, templates):
                 assert {"west", "east"} <= set(bound["exits"]) and bound["active"] == "path-" + chosen, bound
                 assert "synthetic-clash-token" not in json.dumps(snapshot)
                 with contextlib.redirect_stdout(io.StringIO()) as report:
-                    assert trace.trace(trace.parse_target("binance.com"), False, {
-                        "clash_port": api_port, "sing_box": args.sing_box, "regexTool": "route-regex"
+                    assert trace.trace(trace.parse_target(f"http://binance.com:{origin}"), True, {
+                        "clash_port": api_port, "curl": "curl"
                     }, root) == 0
-                for marker in ("40-purpose-", "cryptocurrency", "path-" + chosen, "223.5.5.5",
+                for marker in ("cryptocurrency", "path-" + chosen, "223.5.5.5", "SOCKS5h",
                                f"real :{front}", f"client :{policy['clientPort']}", "TTL=", "ms"):
                     assert marker in report.getvalue(), report.getvalue()
                 cases = [

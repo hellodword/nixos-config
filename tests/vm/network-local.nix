@@ -563,7 +563,7 @@ in
         )
         client.succeed("dig @127.0.0.1 -p 5300 +short cache.nixos.org A | grep -Fx 198.51.100.30")
         assert harness.http("cache.nixos.org") in {"192.168.1.20", "2001:db8:10::20"}
-        harness.check_log(checks, "net trace cache.nixos.org", "40-purpose-", retry=retry)
+        harness.check_log(checks, "net trace --connect http://cache.nixos.org:18080", "downloads", retry=retry)
 
         container_start()
         runpy.run_path("${./network_exclude.py}")["run"](client, target, container_request)
@@ -851,7 +851,7 @@ in
         client.succeed("printf '%s\\n' backup-history-fixture | systemd-cat -t backup-history-fixture")
         client.succeed("printf '%s\\n' network-history-fixture | systemd-cat -t network-history-fixture")
         client.succeed("dig @127.0.0.1 -p 5300 +short direct.test A | grep -Fx 192.0.2.30")
-        harness.check_log(checks, "net trace direct.test", "40-fixture.json/rules/0", retry=retry)
+        harness.check_log(checks, "net trace --connect http://direct.test:18080", "route(direct)", retry=retry)
         client.succeed(
             "python3 -c 'import dns.message,dns.query; "
             "r=dns.query.tcp(dns.message.make_query(\"large.direct.test\",\"TXT\"),\"127.0.0.1\",port=5300); "

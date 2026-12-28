@@ -1,27 +1,22 @@
-// Compile the preimage of a Go regexp under ASCII lowercasing. dnsdist's
-// RE2Rule sees the original QNAME, while sing-box matches its lowercase form.
+// Compile ASCII-lowercased Go regexp preimages for dnsdist RE2Rule.
 package main
 
 import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"regexp"
 	"regexp/syntax"
 	"unicode"
 )
 
-func lower(c rune) rune {
-	if c >= 'A' && c <= 'Z' {
-		return c + ('a' - 'A')
-	}
-	return c
-}
-
 func characterClass(matches func(rune) bool) *syntax.Regexp {
 	var ranges []rune
 	for c := rune(0); c < 128; c++ {
-		if !matches(lower(c)) {
+		lc := c
+		if lc >= 'A' && lc <= 'Z' {
+			lc += 'a' - 'A'
+		}
+		if !matches(lc) {
 			continue
 		}
 		if len(ranges) > 0 && ranges[len(ranges)-1] == c-1 {
@@ -79,26 +74,6 @@ func main() {
 	if err := json.NewDecoder(os.Stdin).Decode(&patterns); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
-	}
-	// Trace the same RE2 expressions as the active policy, including Go
-	// syntax and case folding that other regular expression engines lack.
-	if len(os.Args) == 3 && os.Args[1] == "--match" {
-		matched := []string{}
-		for _, pattern := range patterns {
-			expression, err := regexp.Compile(pattern)
-			if err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			if expression.MatchString(os.Args[2]) {
-				matched = append(matched, pattern)
-			}
-		}
-		if err := json.NewEncoder(os.Stdout).Encode(matched); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		return
 	}
 	result := make(map[string]string, len(patterns))
 	for _, pattern := range patterns {

@@ -8,6 +8,7 @@
 let
   cfg = config.site.network;
   json = pkgs.formats.json { };
+  python = pkgs.python3.withPackages (p: [ p.dnspython ]);
   scripts = ../../scripts/network;
   effective = lib.recursiveUpdate options.site.network.dnsPolicy.default cfg.dnsPolicy;
   tunnelGroups = [
@@ -82,10 +83,6 @@ let
     "site-dns.service"
     "sing-box.service"
   ];
-  dropBootVeto = pkgs.writeShellScript "drop-site-boot-veto-policy" ''
-    set -eu
-    exec ${pkgs.python3}/bin/python3 ${scripts}/boot_veto.py --nft ${pkgs.nftables}/bin/nft downgrade-lock
-  '';
   runtimeConfig = json.generate "runtime-config.json" {
     inherit policy base;
     root = runtimeRoot;
@@ -170,7 +167,7 @@ let
     if [ "$EUID" -ne 0 ]; then echo 'Network policy operations require root' >&2; exit 1; fi
     ${pkgs.coreutils}/bin/install -d -m 0755 -g site-network-policy ${runtimeRoot}
     ${pkgs.coreutils}/bin/install -d -m 0755 ${runtimeRoot}/sandbox
-    exec ${pkgs.python3}/bin/python3 ${scripts}/runtime_policy.py "$@" --config ${runtimeConfig}
+    exec ${python}/bin/python3 ${scripts}/runtime_policy.py "$@" --config ${runtimeConfig}
   '';
 
   dnsClient = pkgs.writeText "dnsdist-client.conf" ''
@@ -188,7 +185,7 @@ let
     systemctl = "${pkgs.systemd}/bin/systemctl";
     resolvectl = "${pkgs.systemd}/bin/resolvectl";
     tail = "${pkgs.coreutils}/bin/tail";
-    regexTool = "${import ../../nix/route-regex.nix { inherit pkgs; }}/bin/route-regex";
+    curl = "${pkgs.curl}/bin/curl";
   };
   net = pkgs.runCommand "net" { nativeBuildInputs = [ pkgs.shellcheck ]; } ''
     mkdir -p "$out/bin" "$out/lib" "$out/share/bash-completion/completions"
@@ -204,8 +201,9 @@ let
     PY
     substituteInPlace "$out/bin/net" --replace-fail '@lib@' "$out/lib"
     chmod +x "$out/bin/net"
-    shellcheck --shell=bash ${scripts}/net-completion.bash
     cp ${scripts}/net-completion.bash "$out/share/bash-completion/completions/net"
+    substituteInPlace "$out/share/bash-completion/completions/net" --replace-fail '@jq@' "${pkgs.jq}/bin/jq"
+    shellcheck --shell=bash "$out/share/bash-completion/completions/net"
   '';
 
 in
@@ -401,7 +399,7 @@ in
       ExecStartPost = [
         "+${pkgs.systemd}/bin/systemctl --no-block start site-network-veto-reconcile.service"
       ];
-      ExecStopPost = [ "+${dropBootVeto}" ];
+      ExecStopPost = [ "+${cfg.dropBootVeto}" ];
     };
     systemd.services.site-network-veto-reconcile = {
       description = "Converge early-boot network veto after protected services start";

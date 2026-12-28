@@ -124,22 +124,22 @@ def test_local(config, all_resolvers, allocator):
 
 
 def test_excluded(args, root, known, cert, upstreams):
-    # Resolve the DoT endpoint via a numeric bootstrap, preserving its TLS name.
-    bootstrap = Resolver("bootstrap", 1)
-    bootstrap.ipv4 = "127.0.0.1"
-    with plain_server(bootstrap) as bootstrap_port, PortReservations() as ports:
-        port = ports.reserve(TCP, UDP)
-        policy = {"knownUpstreams": known, "tailnet": True,
-                  "bootstrap": [f"127.0.0.1:{bootstrap_port}"]}
-        upstream = f"tls://resolver.test:{upstreams[2]['port']}"
-        config = exclude.resolver_config(policy, "127.0.0.1", [upstream], str(cert), port)
-        assert calls(bootstrap, "resolver.test")
-        (root / "dnsdist.conf").write_text(config)
-        with running(args.dnsdist, root, [port], ports):
-            assert marker(query(port, "excluded.test")) == "192.0.2.13"
-        policy["bootstrap"] = [f"tcp://127.0.0.1:{bootstrap_port}"]
-        assert exclude.bootstrap_address(policy, "another.test", str(cert)) == "127.0.0.1"
-        assert calls(bootstrap, "another.test")
+    policy = {"knownUpstreams": [*known, *upstreams], "tailnet": True}
+    for upstream, expected in (
+        (f"tls://resolver.test:{upstreams[2]['port']}", "192.0.2.13"),
+        (f"https://127.0.0.1:{upstreams[1]['port']}/dns-query", "192.0.2.12"),
+    ):
+        with PortReservations() as ports:
+            port = ports.reserve(TCP, UDP)
+            (root / "dnsdist.conf").write_text(exclude.resolver_config(policy, "127.0.0.1", [upstream], str(cert), port))
+            with running(args.dnsdist, root, [port], ports):
+                assert marker(query(port, "excluded.test")) == expected
+    try:
+        exclude.resolver_config(policy, "127.0.0.1", ["tls://unknown.test"], str(cert), 53)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unconfigured catalog hostname was accepted")
 
 
 def main():

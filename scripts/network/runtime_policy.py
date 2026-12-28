@@ -290,7 +290,7 @@ def wait_dns(generation, *, started=False):
 
 
 def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, bootstrap=False, dns_ready=False,
-                      update_veto=True, tailscale=None, tailscale_interface=None, dns_port=None):
+                      update_veto=True, dns_port=None):
     """Converge the tunnel and its credential binding while holding the policy lock."""
     intent = root / "intent.json"
     if mode is not None or not intent.exists():
@@ -329,14 +329,12 @@ def reconcile_runtime(root, *, mode=None, restart_proxy=False, reconnect=False, 
         if wanted:
             boot_veto.reconcile_if_managed(
                 root,
-                tailscale=tailscale,
-                tailscale_interface=tailscale_interface,
                 dns_port=dns_port,
                 underlay_path=underlay.STATE,
                 require_protect=True,
             )
         else:
-            boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
+            boot_veto.sync_if_managed(root, "lock")
     baseline = 0 if replace else n_restarts
     return wanted, {PROXY: baseline} if wanted else {}
 
@@ -366,8 +364,6 @@ def activate(args, stage, consumers):
             start.append(unit)
 
     proxy_changed = family_change or before.get(PROXY) != after[PROXY]
-    tailscale = getattr(args, "tailscale", None)
-    tailscale_interface = getattr(args, "tailscale_interface", None)
     dns_port = getattr(args, "front_port", None)
 
     def switch():
@@ -387,14 +383,12 @@ def activate(args, stage, consumers):
             if proxy:
                 boot_veto.reconcile_if_managed(
                     root,
-                    tailscale=tailscale,
-                    tailscale_interface=tailscale_interface,
                     dns_port=dns_port,
                     underlay_path=underlay.STATE,
                     require_protect=True,
                 )
             else:
-                boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
+                boot_veto.sync_if_managed(root, "lock")
         return proxy
 
     try:
@@ -421,12 +415,10 @@ def activate(args, stage, consumers):
             if proxy:
                 ready(previous, [PROXY], command, restarts=restarts)
             if family_change or not proxy:
-                boot_veto.sync_if_managed(root, "lock", tailscale=tailscale, tailscale_interface=tailscale_interface)
+                boot_veto.sync_if_managed(root, "lock")
             else:
                 boot_veto.reconcile_if_managed(
                     root,
-                    tailscale=tailscale,
-                    tailscale_interface=tailscale_interface,
                     dns_port=dns_port,
                     underlay_path=underlay.STATE,
                     require_protect=False,
@@ -617,8 +609,6 @@ def main():
                 elif args.action == "reconcile-veto":
                     boot_veto.reconcile_if_managed(
                         args.root,
-                        tailscale=getattr(args, "tailscale", None),
-                        tailscale_interface=getattr(args, "tailscale_interface", None),
                         dns_port=getattr(args, "front_port", None),
                         underlay_path=underlay.STATE,
                         require_protect=False,
@@ -627,8 +617,6 @@ def main():
                     reconcile_runtime(
                         args.root,
                         mode=args.mode,
-                        tailscale=getattr(args, "tailscale", None),
-                        tailscale_interface=getattr(args, "tailscale_interface", None),
                         dns_port=getattr(args, "front_port", None),
                     )
             return 0
@@ -661,12 +649,7 @@ def main():
                         current = args.root / "current"
                         previous = current.resolve(strict=True) if current.is_symlink() else None
                         publish(args.root, stage)
-                        boot_veto.sync_if_managed(
-                            args.root,
-                            "lock",
-                            tailscale=getattr(args, "tailscale", None),
-                            tailscale_interface=getattr(args, "tailscale_interface", None),
-                        )
+                        boot_veto.sync_if_managed(args.root, "lock")
                         try:
                             # Both services are ordered after this oneshot. Waiting for
                             # their jobs here would deadlock the boot transaction.
