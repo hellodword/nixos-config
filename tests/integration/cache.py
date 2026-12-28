@@ -729,7 +729,7 @@ def check_runner(state, bootstrap, secret, public):
     (state / "cache").mkdir()
     (state / "build").mkdir()
     (state / "bin").mkdir()
-    for tool in ("nix", "python3", "jq", "cat", "find", "rm", "chown", "chmod", "stat", "mktemp", "cmp"):
+    for tool in ("nix", "python3", "jq", "cat", "find", "rm", "chown", "chmod", "stat", "mktemp"):
         (state / "bin" / tool).symlink_to(shutil.which(tool))
     (state / "tools").write_text(str(state))
     (state / "oranc-root").write_text(bootstrap["path"])
@@ -759,8 +759,7 @@ chown() {
   command chown "$@"
 }
 check_key() {
-  [[ "$(stat -c %a "$1")" == 600 ]]
-  cmp "$EXPECTED_KEY_FILE" "$1"
+  [[ "$(stat -c %a "$1")" == 600 && "$(<"$EXPECTED_KEY_FILE")" == "$(<"$1")" ]]
 }
 nix() {
   if [[ "$1" == build ]]; then
