@@ -559,7 +559,7 @@ def check_failed_drain(state, secret, public):
     def push(command, *, input, env, timeout, **kwargs):
         assert command[:2] == ["oranc", "push"] and env["ORANC_SIGNING_KEY"] == secret.read_text().strip()
         assert not (state / "cache/post-build-hook").exists()
-        assert 0 < timeout <= 720
+        assert 0 < timeout <= min(cache.PUSH_TIMEOUT_SECONDS, cache.FINALIZE_DRAIN_SECONDS)
         attempts.append((input.splitlines(), command[-1]))
         if len(attempts) == 2:
             raise subprocess.TimeoutExpired(command, timeout)
